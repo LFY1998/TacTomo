@@ -88,8 +88,9 @@ def test_parallel_beam_no_grad():
     geometry = ParallelBeamGeometry(
         image_size=256,
         n_angles=360,
-        n_detectors=384,
-        detector_spacing=1.0
+        n_detectors=584,
+        detector_spacing=0.25,
+        pixel_size=0.5,
     )
 
     simulator = CTSimulator(
@@ -98,7 +99,7 @@ def test_parallel_beam_no_grad():
         filter_type=FilterType.RAMP,
         backend='torch',
         device=torch.device('cuda' if torch.cuda.is_available() else 'cpu'),
-        grad_enabled=False  # ✓ 无梯度模式
+        grad_enabled=False,  # ✓ 无梯度模式
     )
 
     phantom = create_shepp_logan(256)
@@ -192,8 +193,8 @@ def test_conebeam_fdk_no_grad():
 
     geometry = ConeBeamGeometry(
         volume_size=(128, 128, 128),
-        n_angles=180,
-        detector_size=(192, 192),
+        n_angles=360,
+        detector_size=(384, 384),
         detector_spacing=(1.0, 1.0),
         source_distance=500.0,
         detector_distance=500.0
