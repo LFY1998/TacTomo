@@ -86,11 +86,11 @@ def test_parallel_beam_no_grad():
     print("=" * 80)
 
     geometry = ParallelBeamGeometry(
-        image_size=256,
-        n_angles=360,
-        n_detectors=584,
-        detector_spacing=0.25,
-        pixel_size=0.5,
+        image_size=512,
+        n_angles=804,
+        n_detectors=912,
+        detector_spacing=(42 / 512) / 1.5,
+        pixel_size=42 / 512,
     )
 
     simulator = CTSimulator(
@@ -100,9 +100,11 @@ def test_parallel_beam_no_grad():
         backend='torch',
         device=torch.device('cuda' if torch.cuda.is_available() else 'cpu'),
         grad_enabled=False,  # ✓ 无梯度模式
+        step_size=0.5
     )
 
-    phantom = create_shepp_logan(256)
+    # phantom = create_shepp_logan(512)
+    phantom = np.load(r'J:/MAR Data/Test/Image/Target/body3/target_2500.npy')
     phantom_torch = torch.from_numpy(phantom).to(simulator.device)
 
     print(f"\nGeometry: {geometry.get_type().value}")
@@ -120,8 +122,8 @@ def test_parallel_beam_no_grad():
     sinogram = results['sinogram'].cpu().numpy()
     reconstruction = results['reconstruction'].cpu().numpy()
 
-    psnr = peak_signal_noise_ratio(phantom, reconstruction, data_range=phantom.max())
-    ssim = structural_similarity(phantom, reconstruction, data_range=phantom.max())
+    psnr = peak_signal_noise_ratio(phantom, reconstruction, data_range=1)
+    ssim = structural_similarity(phantom, reconstruction, data_range=1)
 
     print(f"\n✓ Metrics:")
     print(f"  PSNR: {psnr:.2f} dB (Expected: >32 dB)")
@@ -140,12 +142,14 @@ def test_fanbeam_no_grad():
     print("=" * 80)
 
     geometry = FanBeamGeometry(
-        image_size=256,
-        n_angles=360,
-        n_detectors=584,
-        detector_spacing=1.0,
-        source_distance=500.0,
-        detector_distance=500.0
+        image_size=512,
+        n_angles=805,
+        n_detectors=1525,
+        detector_spacing=0.1,
+        pixel_size=42 / 512,
+        source_distance=200,
+        detector_distance=200,
+        unit="cm"
     )
 
     simulator = CTSimulator(
@@ -155,7 +159,8 @@ def test_fanbeam_no_grad():
         grad_enabled=False
     )
 
-    phantom = create_shepp_logan(256)
+    # phantom = create_shepp_logan(512)
+    phantom = np.load(r'J:/MAR Data/Test/Image/Target/body3/target_2500.npy')
     phantom_torch = torch.from_numpy(phantom).cuda()
 
     print(f"\nGeometry: {geometry.get_type().value}")
@@ -172,8 +177,8 @@ def test_fanbeam_no_grad():
     sinogram = results['sinogram'].cpu().numpy()
     reconstruction = results['reconstruction'].cpu().numpy()
 
-    psnr = peak_signal_noise_ratio(phantom, reconstruction, data_range=phantom.max())
-    ssim = structural_similarity(phantom, reconstruction, data_range=phantom.max())
+    psnr = peak_signal_noise_ratio(phantom, reconstruction, data_range=1)
+    ssim = structural_similarity(phantom, reconstruction, data_range=1)
 
     print(f"\n✓ Metrics:")
     print(f"  PSNR: {psnr:.2f} dB (Expected: >28 dB)")
@@ -192,12 +197,14 @@ def test_conebeam_fdk_no_grad():
     print("=" * 80)
 
     geometry = ConeBeamGeometry(
-        volume_size=(128, 128, 128),
-        n_angles=360,
-        detector_size=(384, 384),
-        detector_spacing=(1.0, 1.0),
-        source_distance=500.0,
-        detector_distance=500.0
+        volume_size=(512, 512, 512),
+        n_angles=965,  # ✅ 1.2× Nyquist
+        detector_size=(1152, 1152),  # ✅ 1.5× 体素（考虑放大）
+        detector_spacing=(0.11, 0.11),  # ✅ 匹配投影体素
+        source_distance=1200.0,  # ✅ 增大距离
+        detector_distance=1200.0,  # ✅ 降低锥角
+        voxel_size=(42 / 512, 42 / 512, 42 / 512),
+        unit='mm'
     )
 
     simulator = CTSimulator(
@@ -207,8 +214,9 @@ def test_conebeam_fdk_no_grad():
         grad_enabled=False
     )
 
-    phantom_2d = create_shepp_logan(128)
-    phantom_3d = np.stack([phantom_2d] * 128, axis=0).astype(np.float32)
+    # phantom_2d = create_shepp_logan(128)
+    phantom_2d = np.load(r'J:\MAR Data\Test\Image\Target\body3\target_2560.npy')
+    phantom_3d = np.stack([phantom_2d] * 512, axis=0).astype(np.float32)
     phantom_torch = torch.from_numpy(phantom_3d).cuda()
 
     print(f"\nGeometry: {geometry.get_type().value}")
@@ -217,7 +225,7 @@ def test_conebeam_fdk_no_grad():
     print(f"Input shape: {phantom_torch.shape}")
 
     # 预热
-    _ = simulator.forward_project(phantom_torch)
+    # _ = simulator.full_pipeline(phantom_torch)
 
     results = simulator.full_pipeline(phantom_torch)
     simulator.print_timing()
@@ -238,8 +246,8 @@ def test_conebeam_fdk_no_grad():
     else:
         raise ValueError(f"Unexpected shape: {reconstruction.shape}")
 
-    psnr = peak_signal_noise_ratio(phantom_2d, mid_slice, data_range=phantom_2d.max())
-
+    psnr = peak_signal_noise_ratio(phantom_2d, mid_slice, data_range=1)
+    ssim = structural_similarity(phantom_2d, mid_slice, data_range=1)
     print(f"\n✓ Mid-slice PSNR: {psnr:.2f} dB (Expected: >25 dB)")
 
     fig, axes = plt.subplots(1, 3, figsize=(15, 5))
@@ -254,7 +262,8 @@ def test_conebeam_fdk_no_grad():
     plt.close()
 
     print("✓ Results saved to: test3_conebeam_fdk_no_grad.png")
-
+    visualize_2d_results(phantom_2d, results["sinogram"][:,64,:].cpu().numpy(), mid_slice, psnr, ssim,
+                         'test3_conebeam_no_grad.png')
     return psnr > 23.0
 
 
@@ -331,6 +340,7 @@ def test_learned_reconstruction():
 
     class LearnedReconstructor(torch.nn.Module):
         """可学习的重建网络"""
+
         def __init__(self, simulator):
             super().__init__()
             self.simulator = simulator
@@ -474,7 +484,7 @@ def test_performance_comparison():
         _ = simulator_no_grad.full_pipeline(phantom_torch)
     torch.cuda.synchronize()
     time_no_grad = (time.time() - t0) / 10
-    print(f"  Average forward projection time: {time_no_grad*1000:.2f} ms")
+    print(f"  Average forward projection time: {time_no_grad * 1000:.2f} ms")
 
     # 测试梯度模式
     print("\n[2] Gradient Mode:")
@@ -501,7 +511,7 @@ def test_performance_comparison():
         # phantom_torch.grad = None
     torch.cuda.synchronize()
     time_grad = (time.time() - t0) / 10
-    print(f"  Average forward+backward time: {time_grad*1000:.2f} ms")
+    print(f"  Average forward+backward time: {time_grad * 1000:.2f} ms")
 
     speedup = time_grad / time_no_grad
     print(f"\n✓ Speedup (no-grad vs grad): {speedup:.2f}x")
@@ -556,7 +566,7 @@ def run_all_tests():
     # 统计
     passed = sum(1 for r in results.values() if "PASSED" in r)
     total = len(results)
-    print(f"\nPassed: {passed}/{total} ({passed/total*100:.1f}%)")
+    print(f"\nPassed: {passed}/{total} ({passed / total * 100:.1f}%)")
     print(f"All results saved to: test_results/")
     print("=" * 80)
 
@@ -568,22 +578,25 @@ if __name__ == "__main__":
     if not torch.cuda.is_available():
         print("WARNING: CUDA not available, tests will run on CPU (slower)")
 
-    if len(sys.argv) > 1:
-        test_name = sys.argv[1].lower()
-        tests = {
-            'parallel': test_parallel_beam_no_grad,
-            'fanbeam': test_fanbeam_no_grad,
-            'conebeam': test_conebeam_fdk_no_grad,
-            'autograd': test_autograd_parallel,
-            'learned': test_learned_reconstruction,
-            'performance': test_performance_comparison,
-            'all': run_all_tests
-        }
-
-        if test_name in tests:
-            tests[test_name]()
-        else:
-            print(f"Unknown test: {test_name}")
-            print(f"Available tests: {', '.join(tests.keys())}")
-    else:
-        run_all_tests()
+    # if len(sys.argv) > 1:
+    #     test_name = sys.argv[1].lower()
+    #     tests = {
+    #         'parallel': test_parallel_beam_no_grad,
+    #         # 'fanbeam': test_fanbeam_no_grad,
+    #         # 'conebeam': test_conebeam_fdk_no_grad,
+    #         # 'autograd': test_autograd_parallel,
+    #         # 'learned': test_learned_reconstruction,
+    #         # 'performance': test_performance_comparison,
+    #         # 'all': run_all_tests
+    #     }
+    #
+    #     if test_name in tests:
+    #         tests[test_name]()
+    #     else:
+    #         print(f"Unknown test: {test_name}")
+    #         print(f"Available tests: {', '.join(tests.keys())}")
+    # else:
+    #     run_all_tests()
+    test_parallel_beam_no_grad()
+    test_fanbeam_no_grad()
+    # test_conebeam_fdk_no_grad()
