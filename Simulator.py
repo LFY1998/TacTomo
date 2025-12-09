@@ -996,7 +996,8 @@ def parallel_forward_kernel(
     n_angles = angles.shape[0]
     n_det = sinogram.shape[1]
     img_size = image.shape[0]
-    half_size = img_size * pixel_size * 0.5  # ✅ 使用物理尺寸
+    half_extent = (img_size - 1) * pixel_size * 0.5  # 图像覆盖的半跨度（以中心像素为原点）
+    center_offset = (img_size - 1) * 0.5  # 像素坐标系中心
 
     for angle_idx, det_idx in ti.ndrange(n_angles, n_det):
         angle = angles[angle_idx]
@@ -1006,17 +1007,17 @@ def parallel_forward_kernel(
         t = (det_idx - det_center) * det_spacing
         start_x, start_y = t * cos_a, t * sin_a
 
-        t_min, t_max = -half_size * 2.0, half_size * 2.0
+        t_min, t_max = -half_extent * 2.0, half_extent * 2.0
 
         if ti.abs(ray_dir_x) > 1e-6:
-            t1 = (-half_size - start_x) / ray_dir_x
-            t2 = (half_size - start_x) / ray_dir_x
+            t1 = (-half_extent - start_x) / ray_dir_x
+            t2 = (half_extent - start_x) / ray_dir_x
             t_min = ti.max(t_min, ti.min(t1, t2))
             t_max = ti.min(t_max, ti.max(t1, t2))
 
         if ti.abs(ray_dir_y) > 1e-6:
-            t1 = (-half_size - start_y) / ray_dir_y
-            t2 = (half_size - start_y) / ray_dir_y
+            t1 = (-half_extent - start_y) / ray_dir_y
+            t2 = (half_extent - start_y) / ray_dir_y
             t_min = ti.max(t_min, ti.min(t1, t2))
             t_max = ti.min(t_max, ti.max(t1, t2))
 
@@ -1031,8 +1032,8 @@ def parallel_forward_kernel(
                 # ✅ 物理坐标转像素坐标
                 x_phys = start_x + s * ray_dir_x
                 y_phys = start_y + s * ray_dir_y
-                x = (x_phys + half_size) / pixel_size
-                y = (y_phys + half_size) / pixel_size
+                x = x_phys / pixel_size + center_offset
+                y = y_phys / pixel_size + center_offset
 
                 if 0 <= x < img_size  and 0 <= y < img_size:
                     v = cubic_interpolate(image, x, y)
@@ -1056,12 +1057,12 @@ def parallel_backward_kernel(
     n_angles = angles.shape[0]
     n_det = sinogram.shape[1]
     img_size = image.shape[0]
-    half_size = img_size * pixel_size * 0.5
+    center_offset = (img_size - 1) * 0.5
 
     for x, y in ti.ndrange(img_size, img_size):
         # ✅ 像素坐标转物理坐标
-        pixel_x = (x - img_size * 0.5) * pixel_size
-        pixel_y = (y - img_size * 0.5) * pixel_size
+        pixel_x = (x - center_offset) * pixel_size
+        pixel_y = (y - center_offset) * pixel_size
         sum_val = 0.0
 
         for angle_idx in range(n_angles):
@@ -1100,7 +1101,8 @@ def fanbeam_forward_kernel(
     n_angles = angles.shape[0]
     n_det = sinogram.shape[1]
     img_size = image.shape[0]
-    half_size = img_size * pixel_size * 0.5
+    half_extent = (img_size - 1) * pixel_size * 0.5
+    center_offset = (img_size - 1) * 0.5
 
     for angle_idx, det_idx in ti.ndrange(n_angles, n_det):
         angle = angles[angle_idx]
@@ -1122,14 +1124,14 @@ def fanbeam_forward_kernel(
         t_min, t_max = 0.0, ray_length
 
         if ti.abs(ray_dir_x) > 1e-6:
-            t1 = (-half_size - source_x) / ray_dir_x
-            t2 = (half_size - source_x) / ray_dir_x
+            t1 = (-half_extent - source_x) / ray_dir_x
+            t2 = (half_extent - source_x) / ray_dir_x
             t_min = ti.max(t_min, ti.min(t1, t2))
             t_max = ti.min(t_max, ti.max(t1, t2))
 
         if ti.abs(ray_dir_y) > 1e-6:
-            t1 = (-half_size - source_y) / ray_dir_y
-            t2 = (half_size - source_y) / ray_dir_y
+            t1 = (-half_extent - source_y) / ray_dir_y
+            t2 = (half_extent - source_y) / ray_dir_y
             t_min = ti.max(t_min, ti.min(t1, t2))
             t_max = ti.min(t_max, ti.max(t1, t2))
 
@@ -1143,8 +1145,8 @@ def fanbeam_forward_kernel(
 
                 x_phys = source_x + s * ray_dir_x
                 y_phys = source_y + s * ray_dir_y
-                x = (x_phys + half_size) / pixel_size
-                y = (y_phys + half_size) / pixel_size
+                x = x_phys / pixel_size + center_offset
+                y = y_phys / pixel_size + center_offset
 
                 if 0 <= x < img_size  and 0 <= y < img_size:
                     v = cubic_interpolate(image, x, y)
@@ -1171,14 +1173,14 @@ def fanbeam_backward_kernel(
     n_angles = angles.shape[0]
     n_det = sinogram.shape[1]
     img_size = image.shape[0]
-    half_size = img_size * pixel_size * 0.5
+    center_offset = (img_size - 1) * 0.5
 
     SID = source_dist + detector_dist
     magnification = SID / source_dist  # ✅ 添加
 
     for x, y in ti.ndrange(img_size, img_size):
-        pixel_x = (x - img_size * 0.5) * pixel_size
-        pixel_y = (y - img_size * 0.5) * pixel_size
+        pixel_x = (x - center_offset) * pixel_size
+        pixel_y = (y - center_offset) * pixel_size
         sum_val = 0.0
 
         for angle_idx in range(n_angles):
@@ -1253,9 +1255,12 @@ def conebeam_forward_kernel(
     n_angles = angles.shape[0]
     nu, nv = projection.shape[1], projection.shape[2]
     nx, ny, nz = volume.shape
-    half_x = nx * voxel_size_x * 0.5
-    half_y = ny * voxel_size_y * 0.5
-    half_z = nz * voxel_size_z * 0.5
+    half_x = (nx - 1) * voxel_size_x * 0.5
+    half_y = (ny - 1) * voxel_size_y * 0.5
+    half_z = (nz - 1) * voxel_size_z * 0.5
+    center_x = (nx - 1) * 0.5
+    center_y = (ny - 1) * 0.5
+    center_z = (nz - 1) * 0.5
 
     for angle_idx, u_idx, v_idx in ti.ndrange(n_angles, nu, nv):
         angle = angles[angle_idx]
@@ -1312,9 +1317,9 @@ def conebeam_forward_kernel(
                 y_phys = source_y + s * ray_dir_y
                 z_phys = source_z + s * ray_dir_z
 
-                x = (x_phys + half_x) / voxel_size_x
-                y = (y_phys + half_y) / voxel_size_y
-                z = (z_phys + half_z) / voxel_size_z
+                x = x_phys / voxel_size_x + center_x
+                y = y_phys / voxel_size_y + center_y
+                z = z_phys / voxel_size_z + center_z
 
                 if 0 <= x < nx - 1 and 0 <= y < ny - 1 and 0 <= z < nz - 1:
                     x0, y0, z0 = int(ti.floor(x)), int(ti.floor(y)), int(ti.floor(z))
@@ -1354,18 +1359,21 @@ def conebeam_backward_kernel(
     n_angles = angles.shape[0]
     nu, nv = projection.shape[1], projection.shape[2]
     nx, ny, nz = volume.shape
-    half_x = nx * voxel_size_x * 0.5
-    half_y = ny * voxel_size_y * 0.5
-    half_z = nz * voxel_size_z * 0.5
+    half_x = (nx - 1) * voxel_size_x * 0.5
+    half_y = (ny - 1) * voxel_size_y * 0.5
+    half_z = (nz - 1) * voxel_size_z * 0.5
+    center_x = (nx - 1) * 0.5
+    center_y = (ny - 1) * 0.5
+    center_z = (nz - 1) * 0.5
 
     SID = source_dist + detector_dist
 
     for x, y, z in ti.ndrange(nx, ny, nz):
         sum_val = 0.0
 
-        voxel_x = (x - nx * 0.5) * voxel_size_x
-        voxel_y = (y - ny * 0.5) * voxel_size_y
-        voxel_z = (z - nz * 0.5) * voxel_size_z
+        voxel_x = (x - center_x) * voxel_size_x
+        voxel_y = (y - center_y) * voxel_size_y
+        voxel_z = (z - center_z) * voxel_size_z
 
         for angle_idx in range(n_angles):
             angle = angles[angle_idx]
