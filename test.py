@@ -102,11 +102,12 @@ def test_parallel_beam_no_grad():
         backend='torch',
         device=torch.device('cuda' if torch.cuda.is_available() else 'cpu'),
         grad_enabled=False,  # ✓ 无梯度模式
-        step_size=0.5
+        step_size=0.5,
+        ray_mode= 'siddon'
     )
 
     # phantom = create_shepp_logan(512)
-    phantom = np.load(r'J:/MAR Data/Test/Image/Target/body3/target_2500.npy')
+    phantom = np.load(r'J:/MAR Data/Train/Image/Target/body3/target_2500.npy')
     phantom_torch = torch.from_numpy(phantom).to(simulator.device)
 
     print(f"\nGeometry: {geometry.get_type().value}")
@@ -145,13 +146,13 @@ def test_fanbeam_no_grad():
 
     geometry = FanBeamGeometry(
         image_size=512,
-        n_angles=1160,
-        n_detectors=736,
-        detector_spacing=1.0857,
-        pixel_size=0.5,
-        source_distance=595,
-        detector_distance=1085.6-595,
-        unit="mm"
+        n_angles=805,
+        n_detectors=1525,
+        detector_spacing=0.13,
+        pixel_size=0.08203125,
+        source_distance=200,
+        detector_distance=200,
+        unit="mm",
     )
 
     simulator = CTSimulator(
@@ -163,7 +164,7 @@ def test_fanbeam_no_grad():
     )
 
     # phantom = create_shepp_logan(512)
-    phantom = np.load(r'J:/MAR Data/Test/Image/Target/body3/target_2500.npy')
+    phantom = np.load(r'J:/MAR Data/Train/Image/Target/body3/target_2500.npy')
     phantom_torch = torch.from_numpy(phantom).cuda()
 
     print(f"\nGeometry: {geometry.get_type().value}")

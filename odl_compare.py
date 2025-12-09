@@ -12,56 +12,7 @@ import matplotlib.pyplot as plt
 matplotlib.use('TkAgg')
 import odl
 import numpy as np
-
-
-## 640geo
-class initialization:
-    def __init__(self):
-        self.param = {}
-        self.reso = 512 / 416 * 0.03
-
-        # image
-        self.param['nx_h'] = 416
-        self.param['ny_h'] = 416
-        self.param['sx'] = self.param['nx_h']*self.reso
-        self.param['sy'] = self.param['ny_h']*self.reso
-
-        ## view
-        self.param['startangle'] = 0
-        self.param['endangle'] = 2 * np.pi
-
-        self.param['nProj'] = 640
-
-        ## detector
-        self.param['su'] = 2*np.sqrt(self.param['sx']**2+self.param['sy']**2)
-        self.param['nu_h'] = 641
-        self.param['dde'] = 1075*self.reso
-        self.param['dso'] = 1075*self.reso
-
-        self.param['u_water'] = 0.192
-
-
-def build_gemotry(param):
-    reco_space_h = odl.uniform_discr(
-        min_pt=[-param.param['sx'] / 2.0, -param.param['sy'] / 2.0],
-        max_pt=[param.param['sx'] / 2.0, param.param['sy'] / 2.0], shape=[param.param['nx_h'], param.param['ny_h']],
-        dtype='float32')
-
-    angle_partition = odl.uniform_partition(param.param['startangle'], param.param['endangle'],
-                                            param.param['nProj'])
-
-    detector_partition_h = odl.uniform_partition(-(param.param['su'] / 2.0), (param.param['su'] / 2.0),
-                                                 param.param['nu_h'])
-
-    geometry_h = odl.tomo.FanBeamGeometry(angle_partition, detector_partition_h,
-                                          src_radius=param.param['dso'],
-                                          det_radius=param.param['dde'])
-
-    ray_trafo_hh = odl.tomo.RayTransform(reco_space_h, geometry_h, impl='astra_cpu')
-    return ray_trafo_hh
-
-
-from typing import Dict, Tuple
+from typing import Any, Dict, Tuple
 
 
 # ==================== 初始化 ODL 参数 ====================
@@ -109,7 +60,7 @@ def build_gemotry(param):
                                           src_radius=param.param['dso'],
                                           det_radius=param.param['dde'])
 
-    ray_trafo_hh = odl.tomo.RayTransform(reco_space_h, geometry_h, impl='astra_cpu')
+    ray_trafo_hh = odl.tomo.RayTransform(reco_space_h, geometry_h, impl='astra_cuda')
     return ray_trafo_hh
 
 
@@ -157,6 +108,36 @@ def calculate_metrics(image1: np.ndarray, image2: np.ndarray) -> Dict[str, float
         'Correlation': correlation,
         'PSNR (dB)': psnr,
         'SSIM': ssim
+    }
+
+
+def reconstruct_cts_sino_with_odl(ray_trafo: Any, sinogram_np: np.ndarray,
+                                  phantom_np: np.ndarray) -> Dict[str, Any]:
+    """
+    使用 ODL FBP 对 CTSimulator 生成的投影进行重建。
+
+    Args:
+        ray_trafo (odl.tomo.RayTransform): 与 CTSimulator 等效的 ODL 几何。
+        sinogram_np (np.ndarray): 形状 [A, U] 的 CTS 投影数据。
+        phantom_np (np.ndarray): 原始体模，用于计算重建指标。
+
+    Returns:
+        Dict[str, Any]: 包含重建结果、耗时和质量指标。
+    """
+    odl_fbp = odl.tomo.fbp_op(ray_trafo, filter_type='Ram-Lak')
+    sinogram_odl = ray_trafo.range.element(sinogram_np)
+
+    t = time.time()
+    recon_odl = odl_fbp(sinogram_odl)
+    elapsed = time.time() - t
+
+    recon_np = np.array(recon_odl).astype(np.float32)
+    metrics = calculate_metrics(phantom_np, recon_np)
+
+    return {
+        'reconstruction': recon_np,
+        'metrics': metrics,
+        'elapsed': elapsed
     }
 
 
@@ -214,7 +195,7 @@ def test_odl_vs_ctsim_complete():
     # phantom = odl.phantom.shepp_logan(ray_trafo_odl.domain, modified=True)
     # phantom_np = np.array(phantom).astype(np.float32)
 
-    phantom_np = np.array(Image.fromarray(np.load(r'J:/MAR Data/Test/Image/Target/body3/target_2500.npy')).resize((416, 416), PIL.Image.BILINEAR))
+    phantom_np = np.array(Image.fromarray(np.load(r'J:/MAR Data/Train/Image/Target/body3/target_2500.npy')).resize((416, 416), PIL.Image.BILINEAR))
     print(f"✅ 体模范围: [{phantom_np.min():.4f}, {phantom_np.max():.4f}]")
 
     # 4. 前向投影对比
@@ -261,6 +242,14 @@ def test_odl_vs_ctsim_complete():
     cts_recon = simulator.reconstruct(torch.from_numpy(odl_sino_np))
     cts_recon_np = cts_recon.cpu().numpy().astype(np.float32)
 
+    # CTS 投影用 ODL FBP 重建
+    cts_sino_odl_result = reconstruct_cts_sino_with_odl(
+        ray_trafo_odl, cts_sino_np, phantom_np
+    )
+    cts_sino_odl_np = cts_sino_odl_result['reconstruction']
+    cts_sino_odl_metrics = cts_sino_odl_result['metrics']
+    cts_sino_odl_vs_cts_metrics = calculate_metrics(cts_recon_np, cts_sino_odl_np)
+
     # 计算重建误差（相对于原始体模）
     odl_recon_metrics = calculate_metrics(phantom_np, odl_recon_np)
     cts_recon_metrics = calculate_metrics(phantom_np, cts_recon_np)
@@ -281,6 +270,15 @@ def test_odl_vs_ctsim_complete():
 
     print(f"\nODL vs CTS 重建残差:")
     for key, value in recon_diff_metrics.items():
+        print(f"  {key:.<20}: {value:.6f}")
+
+    print(f"\nCTS 投影经 ODL FBP 重建（相对原始体模）:")
+    print(f"  Time (s)............: {cts_sino_odl_result['elapsed']:.3f}")
+    for key, value in cts_sino_odl_metrics.items():
+        print(f"  {key:.<20}: {value:.6f}")
+
+    print(f"\nCTS 投影 ODL 重建 vs CTS 重建残差:")
+    for key, value in cts_sino_odl_vs_cts_metrics.items():
         print(f"  {key:.<20}: {value:.6f}")
 
     # 6. 绘图对比
@@ -414,10 +412,13 @@ def test_odl_vs_ctsim_complete():
         'cts_sinogram': cts_sino_np,
         'odl_reconstruction': odl_recon_np,
         'cts_reconstruction': cts_recon_np,
+        'cts_sino_odl_reconstruction': cts_sino_odl_np,
         'fp_metrics': fp_metrics,
         'odl_recon_metrics': odl_recon_metrics,
         'cts_recon_metrics': cts_recon_metrics,
-        'recon_diff_metrics': recon_diff_metrics
+        'recon_diff_metrics': recon_diff_metrics,
+        'cts_sino_odl_metrics': cts_sino_odl_metrics,
+        'cts_sino_odl_vs_cts_metrics': cts_sino_odl_vs_cts_metrics
     }
 
 
@@ -435,4 +436,7 @@ if __name__ == "__main__":
     print(f"✅ CTS 重建 PSNR      : {results['cts_recon_metrics']['PSNR (dB)']:.2f} dB")
     print(f"✅ 重建残差 PSNR      : {results['recon_diff_metrics']['PSNR (dB)']:.2f} dB")
     print(f"✅ 重建方法相关系数    : {results['recon_diff_metrics']['Correlation']:.6f}")
+    print(f"✅ CTS投影-ODL FBP PSNR: {results['cts_sino_odl_metrics']['PSNR (dB)']:.2f} dB")
+    print(f"✅ CTS投影-ODL相关系数 : {results['cts_sino_odl_metrics']['Correlation']:.6f}")
+    print(f"✅ ODL重建 vs CTS投影-ODL 残差PSNR: {results['cts_sino_odl_vs_cts_metrics']['PSNR (dB)']:.2f} dB")
     print("=" * 70)
