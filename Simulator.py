@@ -975,6 +975,147 @@ def bilinear_interpolate(image: ti.template(), x: ti.f32, y: ti.f32) -> ti.f32:
 
 
 @ti.func
+def trilinear_interpolate(
+    volume: ti.template(), x: ti.f32, y: ti.f32, z: ti.f32
+) -> ti.f32:
+    """三线性插值，供 Joseph 锥束积分调用"""
+    nx, ny, nz = volume.shape[0], volume.shape[1], volume.shape[2]
+
+    x = ti.max(0.0, ti.min(ti.f32(nx - 1.001), x))
+    y = ti.max(0.0, ti.min(ti.f32(ny - 1.001), y))
+    z = ti.max(0.0, ti.min(ti.f32(nz - 1.001), z))
+
+    x0 = int(ti.floor(x))
+    y0 = int(ti.floor(y))
+    z0 = int(ti.floor(z))
+
+    x0 = ti.max(0, ti.min(nx - 2, x0))
+    y0 = ti.max(0, ti.min(ny - 2, y0))
+    z0 = ti.max(0, ti.min(nz - 2, z0))
+
+    fx = x - x0
+    fy = y - y0
+    fz = z - z0
+
+    c000 = volume[x0, y0, z0]
+    c100 = volume[x0 + 1, y0, z0]
+    c010 = volume[x0, y0 + 1, z0]
+    c001 = volume[x0, y0, z0 + 1]
+    c110 = volume[x0 + 1, y0 + 1, z0]
+    c101 = volume[x0 + 1, y0, z0 + 1]
+    c011 = volume[x0, y0 + 1, z0 + 1]
+    c111 = volume[x0 + 1, y0 + 1, z0 + 1]
+
+    c00 = c000 * (1.0 - fx) + c100 * fx
+    c01 = c001 * (1.0 - fx) + c101 * fx
+    c10 = c010 * (1.0 - fx) + c110 * fx
+    c11 = c011 * (1.0 - fx) + c111 * fx
+
+    c0 = c00 * (1.0 - fy) + c10 * fy
+    c1 = c01 * (1.0 - fy) + c11 * fy
+
+    return c0 * (1.0 - fz) + c1 * fz
+
+
+@ti.func
+def joseph_integrate_2d(
+    image: ti.template(),
+    pixel_size: ti.f32,
+    center_offset: ti.f32,
+    start_x: ti.f32,
+    start_y: ti.f32,
+    dir_x: ti.f32,
+    dir_y: ti.f32,
+    t_min: ti.f32,
+    t_max: ti.f32,
+) -> ti.f32:
+    """Joseph 2D 线积分（主轴自适应步长）"""
+    height, width = image.shape[0], image.shape[1]
+    scaled_x = ti.abs(dir_x) / pixel_size
+    scaled_y = ti.abs(dir_y) / pixel_size
+    dominant = ti.max(scaled_x, scaled_y)
+
+    sum_val = 0.0
+    if dominant >= 1e-6:
+        segment = 1.0 / dominant
+        n_segments = int(ti.ceil((t_max - t_min) / segment))
+
+        for seg in range(n_segments):
+            t_start = t_min + ti.f32(seg) * segment
+            if t_start >= t_max:
+                break
+            t_end = ti.min(t_start + segment, t_max)
+            t_mid = 0.5 * (t_start + t_end)
+
+            x_mid = start_x + t_mid * dir_x
+            y_mid = start_y + t_mid * dir_y
+            x_idx = x_mid / pixel_size + center_offset
+            y_idx = y_mid / pixel_size + center_offset
+
+            if 0 <= x_idx < width - 1 and 0 <= y_idx < height - 1:
+                sum_val += bilinear_interpolate(image, x_idx, y_idx) * (t_end - t_start)
+
+    return sum_val
+
+
+@ti.func
+def joseph_integrate_3d(
+    volume: ti.template(),
+    voxel_size_x: ti.f32,
+    voxel_size_y: ti.f32,
+    voxel_size_z: ti.f32,
+    center_x: ti.f32,
+    center_y: ti.f32,
+    center_z: ti.f32,
+    start_x: ti.f32,
+    start_y: ti.f32,
+    start_z: ti.f32,
+    dir_x: ti.f32,
+    dir_y: ti.f32,
+    dir_z: ti.f32,
+    t_min: ti.f32,
+    t_max: ti.f32,
+) -> ti.f32:
+    """Joseph 3D 线积分（主轴自适应步长 + 三线性插值）"""
+    nx, ny, nz = volume.shape[0], volume.shape[1], volume.shape[2]
+
+    scaled_x = ti.abs(dir_x) / voxel_size_x
+    scaled_y = ti.abs(dir_y) / voxel_size_y
+    scaled_z = ti.abs(dir_z) / voxel_size_z
+    dominant = ti.max(scaled_x, ti.max(scaled_y, scaled_z))
+
+    sum_val = 0.0
+    if dominant >= 1e-6:
+        segment = 1.0 / dominant
+        n_segments = int(ti.ceil((t_max - t_min) / segment))
+
+        for seg in range(n_segments):
+            t_start = t_min + ti.f32(seg) * segment
+            if t_start >= t_max:
+                break
+            t_end = ti.min(t_start + segment, t_max)
+            t_mid = 0.5 * (t_start + t_end)
+
+            x_mid = start_x + t_mid * dir_x
+            y_mid = start_y + t_mid * dir_y
+            z_mid = start_z + t_mid * dir_z
+
+            x_idx = x_mid / voxel_size_x + center_x
+            y_idx = y_mid / voxel_size_y + center_y
+            z_idx = z_mid / voxel_size_z + center_z
+
+            if (
+                0 <= x_idx < nx - 1
+                and 0 <= y_idx < ny - 1
+                and 0 <= z_idx < nz - 1
+            ):
+                sample = trilinear_interpolate(volume, x_idx, y_idx, z_idx)
+                sum_val += sample * (t_end - t_start)
+
+    return sum_val
+
+
+@ti.func
 def lanczos2_interpolate_1d(
     data: ti.template(), angle_idx: ti.i32, pos: ti.f32, n: ti.i32
 ) -> ti.f32:
@@ -1152,11 +1293,11 @@ def parallel_backward_kernel(
         image[y, x] = sum_val * angle_increment
 
 
-# ==================== parallel_forward_siddon_kernel ====================
+# ==================== parallel_forward_joseph_kernel ====================
 
 
 @ti.kernel
-def parallel_forward_siddon_kernel(
+def parallel_forward_joseph_kernel(
     image: ti.template(),
     sinogram: ti.template(),
     angles: ti.template(),
@@ -1164,7 +1305,7 @@ def parallel_forward_siddon_kernel(
     det_center: ti.f32,
     pixel_size: ti.f32,
 ):
-    """平行束前向投影（Siddon，物理单位）"""
+    """平行束前向投影（Joseph，自适应步长 / 物理单位）"""
     n_angles = angles.shape[0]
     n_det = sinogram.shape[1]
     img_size = image.shape[0]
@@ -1175,11 +1316,10 @@ def parallel_forward_siddon_kernel(
         angle = angles[angle_idx]
         cos_a, sin_a = ti.cos(angle), ti.sin(angle)
 
-        dir_x, dir_y = sin_a, -cos_a  # 单位方向
+        dir_x, dir_y = sin_a, -cos_a
         t = (det_idx - det_center) * det_spacing
         start_x, start_y = t * cos_a, t * sin_a
 
-        # 包围盒裁剪
         t_min = -INF
         t_max = INF
 
@@ -1203,52 +1343,9 @@ def parallel_forward_siddon_kernel(
 
         sum_val = 0.0
         if t_min < t_max:
-            # 入射点
-            x_entry = start_x + t_min * dir_x
-            y_entry = start_y + t_min * dir_y
-
-            ix = int(ti.floor(x_entry / pixel_size + center))
-            iy = int(ti.floor(y_entry / pixel_size + center))
-            ix = ti.max(0, ti.min(img_size - 1, ix))
-            iy = ti.max(0, ti.min(img_size - 1, iy))
-
-            step_x = 0
-            step_y = 0
-            t_next_x = INF
-            t_next_y = INF
-            t_delta_x = INF
-            t_delta_y = INF
-
-            if ti.abs(dir_x) > 1e-6:
-                step_x = 1 if dir_x > 0 else -1
-                x_boundary = -half_extent + (ix + (1 if step_x > 0 else 0)) * pixel_size
-                t_next_x = (x_boundary - start_x) / dir_x
-                t_delta_x = pixel_size / ti.abs(dir_x)
-
-            if ti.abs(dir_y) > 1e-6:
-                step_y = 1 if dir_y > 0 else -1
-                y_boundary = -half_extent + (iy + (1 if step_y > 0 else 0)) * pixel_size
-                t_next_y = (y_boundary - start_y) / dir_y
-                t_delta_y = pixel_size / ti.abs(dir_y)
-
-            t_curr = t_min
-            while t_curr < t_max - 1e-6 and 0 <= ix < img_size and 0 <= iy < img_size:
-                t_hit = ti.min(t_next_x, t_next_y, t_max)
-                length = t_hit - t_curr
-                if length > 0:
-                    sum_val += image[iy, ix] * length
-
-                if t_hit >= t_max:
-                    break
-
-                if t_hit <= t_next_x:
-                    t_next_x += t_delta_x
-                    ix += step_x
-                if t_hit <= t_next_y:
-                    t_next_y += t_delta_y
-                    iy += step_y
-
-                t_curr = t_hit
+            sum_val = joseph_integrate_2d(
+                image, pixel_size, center, start_x, start_y, dir_x, dir_y, t_min, t_max
+            )
 
         sinogram[angle_idx, det_idx] = sum_val
 
@@ -1408,11 +1505,11 @@ def fanbeam_backward_kernel(
         image[y, x] = sum_val * angle_increment
 
 
-# ==================== fanbeam_forward_siddon_kernel ====================
+# ==================== fanbeam_forward_joseph_kernel ====================
 
 
 @ti.kernel
-def fanbeam_forward_siddon_kernel(
+def fanbeam_forward_joseph_kernel(
     image: ti.template(),
     sinogram: ti.template(),
     angles: ti.template(),
@@ -1422,7 +1519,7 @@ def fanbeam_forward_siddon_kernel(
     detector_dist: ti.f32,
     pixel_size: ti.f32,
 ):
-    """扇形束前向投影（Siddon，物理单位）"""
+    """扇形束前向投影（Joseph，自适应步长 / 物理单位）"""
     n_angles = angles.shape[0]
     n_det = sinogram.shape[1]
     img_size = image.shape[0]
@@ -1469,51 +1566,17 @@ def fanbeam_forward_siddon_kernel(
 
         sum_val = 0.0
         if t_min < t_max:
-            x_entry = source_x + t_min * dir_x
-            y_entry = source_y + t_min * dir_y
-
-            ix = int(ti.floor(x_entry / pixel_size + center))
-            iy = int(ti.floor(y_entry / pixel_size + center))
-            ix = ti.max(0, ti.min(img_size - 1, ix))
-            iy = ti.max(0, ti.min(img_size - 1, iy))
-
-            step_x = 0
-            step_y = 0
-            t_next_x = INF
-            t_next_y = INF
-            t_delta_x = INF
-            t_delta_y = INF
-
-            if ti.abs(dir_x) > 1e-6:
-                step_x = 1 if dir_x > 0 else -1
-                x_boundary = -half_extent + (ix + (1 if step_x > 0 else 0)) * pixel_size
-                t_next_x = (x_boundary - source_x) / dir_x
-                t_delta_x = pixel_size / ti.abs(dir_x)
-
-            if ti.abs(dir_y) > 1e-6:
-                step_y = 1 if dir_y > 0 else -1
-                y_boundary = -half_extent + (iy + (1 if step_y > 0 else 0)) * pixel_size
-                t_next_y = (y_boundary - source_y) / dir_y
-                t_delta_y = pixel_size / ti.abs(dir_y)
-
-            t_curr = t_min
-            while t_curr < t_max - 1e-6 and 0 <= ix < img_size and 0 <= iy < img_size:
-                t_hit = ti.min(t_next_x, t_next_y, t_max)
-                length = t_hit - t_curr
-                if length > 0:
-                    sum_val += image[iy, ix] * length
-
-                if t_hit >= t_max:
-                    break
-
-                if t_hit <= t_next_x:
-                    t_next_x += t_delta_x
-                    ix += step_x
-                if t_hit <= t_next_y:
-                    t_next_y += t_delta_y
-                    iy += step_y
-
-                t_curr = t_hit
+            sum_val = joseph_integrate_2d(
+                image,
+                pixel_size,
+                center,
+                source_x,
+                source_y,
+                dir_x,
+                dir_y,
+                t_min,
+                t_max,
+            )
 
         sinogram[angle_idx, det_idx] = sum_val
 
@@ -1626,11 +1689,11 @@ def conebeam_forward_kernel(
         projection[angle_idx, u_idx, v_idx] = sum_val * step_size
 
 
-# ==================== conebeam_forward_siddon_kernel ====================
+# ==================== conebeam_forward_joseph_kernel ====================
 
 
 @ti.kernel
-def conebeam_forward_siddon_kernel(
+def conebeam_forward_joseph_kernel(
     volume: ti.template(),
     projection: ti.template(),
     angles: ti.template(),
@@ -1644,7 +1707,7 @@ def conebeam_forward_siddon_kernel(
     voxel_size_y: ti.f32,
     voxel_size_z: ti.f32,
 ):
-    """锥束前向投影（Siddon，物理单位）"""
+    """锥束前向投影（Joseph，自适应步长 / 物理单位）"""
     n_angles = angles.shape[0]
     nu, nv = projection.shape[1], projection.shape[2]
     nx, ny, nz = volume.shape
@@ -1710,68 +1773,23 @@ def conebeam_forward_siddon_kernel(
 
         sum_val = 0.0
         if t_min < t_max:
-            x_entry = source_x + t_min * dir_x
-            y_entry = source_y + t_min * dir_y
-            z_entry = source_z + t_min * dir_z
-
-            ix = int(ti.floor(x_entry / voxel_size_x + center_x))
-            iy = int(ti.floor(y_entry / voxel_size_y + center_y))
-            iz = int(ti.floor(z_entry / voxel_size_z + center_z))
-            ix = ti.max(0, ti.min(nx - 1, ix))
-            iy = ti.max(0, ti.min(ny - 1, iy))
-            iz = ti.max(0, ti.min(nz - 1, iz))
-
-            step_x = 0
-            step_y = 0
-            step_z = 0
-            t_next_x = INF
-            t_next_y = INF
-            t_next_z = INF
-            t_delta_x = INF
-            t_delta_y = INF
-            t_delta_z = INF
-
-            if ti.abs(dir_x) > 1e-6:
-                step_x = 1 if dir_x > 0 else -1
-                x_boundary = -half_x + (ix + (1 if step_x > 0 else 0)) * voxel_size_x
-                t_next_x = (x_boundary - source_x) / dir_x
-                t_delta_x = voxel_size_x / ti.abs(dir_x)
-
-            if ti.abs(dir_y) > 1e-6:
-                step_y = 1 if dir_y > 0 else -1
-                y_boundary = -half_y + (iy + (1 if step_y > 0 else 0)) * voxel_size_y
-                t_next_y = (y_boundary - source_y) / dir_y
-                t_delta_y = voxel_size_y / ti.abs(dir_y)
-
-            if ti.abs(dir_z) > 1e-6:
-                step_z = 1 if dir_z > 0 else -1
-                z_boundary = -half_z + (iz + (1 if step_z > 0 else 0)) * voxel_size_z
-                t_next_z = (z_boundary - source_z) / dir_z
-                t_delta_z = voxel_size_z / ti.abs(dir_z)
-
-            t_curr = t_min
-            while (
-                t_curr < t_max - 1e-6 and 0 <= ix < nx and 0 <= iy < ny and 0 <= iz < nz
-            ):
-                t_hit = ti.min(t_next_x, t_next_y, t_next_z, t_max)
-                length = t_hit - t_curr
-                if length > 0:
-                    sum_val += volume[ix, iy, iz] * length
-
-                if t_hit >= t_max:
-                    break
-
-                if t_hit <= t_next_x:
-                    t_next_x += t_delta_x
-                    ix += step_x
-                if t_hit <= t_next_y:
-                    t_next_y += t_delta_y
-                    iy += step_y
-                if t_hit <= t_next_z:
-                    t_next_z += t_delta_z
-                    iz += step_z
-
-                t_curr = t_hit
+            sum_val = joseph_integrate_3d(
+                volume,
+                voxel_size_x,
+                voxel_size_y,
+                voxel_size_z,
+                center_x,
+                center_y,
+                center_z,
+                source_x,
+                source_y,
+                source_z,
+                dir_x,
+                dir_y,
+                dir_z,
+                t_min,
+                t_max,
+            )
 
         projection[angle_idx, u_idx, v_idx] = sum_val
 
@@ -2603,7 +2621,7 @@ class ProjectionOperator(ABC, nn.Module):
         backend: Backend = "torch",
         grad_enabled: bool = False,
         device: Optional[torch.device] = None,
-        ray_mode: Literal["step", "siddon"] = "step",
+        ray_mode: Literal["step", "joseph"] = "step",
     ):  # ✅ 新增参数
         super().__init__()
         self.geometry = geometry
@@ -2744,8 +2762,8 @@ class ParallelBeamProjector(ProjectionOperator):
         image_field.from_numpy(image_np)
         angles_field.from_numpy(self.geometry.angles)
 
-        if self.ray_mode == "siddon":
-            parallel_forward_siddon_kernel(
+        if self.ray_mode == "joseph":
+            parallel_forward_joseph_kernel(
                 image_field,
                 sinogram_field,
                 angles_field,
@@ -2875,8 +2893,8 @@ class FanBeamProjector(ProjectionOperator):
         image_field.from_numpy(image_np)
         angles_field.from_numpy(self.geometry.angles)
 
-        if self.ray_mode == "siddon":
-            fanbeam_forward_siddon_kernel(
+        if self.ray_mode == "joseph":
+            fanbeam_forward_joseph_kernel(
                 image_field,
                 sinogram_field,
                 angles_field,
@@ -3137,11 +3155,8 @@ class ConeBeamProjector(ProjectionOperator):
         volume_field.from_numpy(volume_np)
         angles_field.from_numpy(self.geometry.angles)
 
-        # 使用平均 voxel_size 作为参考
-        avg_voxel_size = np.mean(self.geometry.voxel_size)
-
-        if self.ray_mode == "siddon":
-            conebeam_forward_siddon_kernel(
+        if self.ray_mode == "joseph":
+            conebeam_forward_joseph_kernel(
                 volume_field,
                 projection_field,
                 angles_field,
@@ -3994,7 +4009,7 @@ class CTSimulator:
         backend: Backend = "torch",
         device: Optional[torch.device] = None,
         grad_enabled: bool = False,
-        ray_mode: Literal["step", "siddon"] = "step",
+        ray_mode: Literal["step", "joseph"] = "step",
     ):
         """
         Args:

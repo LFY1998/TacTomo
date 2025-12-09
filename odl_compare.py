@@ -176,7 +176,8 @@ def test_odl_vs_ctsim_complete():
         reconstruction_method=cts.ReconstructionMethod.FBP,
         filter_type=cts.FilterType.RAMP,
         backend='torch',
-        step_size=0.4
+        step_size=0.4,
+        ray_mode='joseph'
     )
 
     print(f"✅ ODL 几何参数:")

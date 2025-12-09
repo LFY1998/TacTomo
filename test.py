@@ -103,7 +103,7 @@ def test_parallel_beam_no_grad():
         device=torch.device('cuda' if torch.cuda.is_available() else 'cpu'),
         grad_enabled=False,  # ✓ 无梯度模式
         step_size=0.5,
-        ray_mode= 'siddon'
+        ray_mode='joseph'
     )
 
     # phantom = create_shepp_logan(512)
@@ -160,7 +160,8 @@ def test_fanbeam_no_grad():
         reconstruction_method=ReconstructionMethod.FBP,
         filter_type=FilterType.RAMP,
         backend='torch',
-        grad_enabled=False
+        grad_enabled=False,
+        ray_mode='joseph'
     )
 
     # phantom = create_shepp_logan(512)

@@ -50,6 +50,7 @@ def prepare_geometries():
         filter_type=cts.FilterType.RAMP,
         backend="torch",
         step_size=0.4,
+        ray_mode='joseph'
     )
 
     return odl_param, ray_trafo, simulator
