@@ -35,7 +35,8 @@ def visualize_2d_results(phantom, sinogram, reconstruction,
     """可视化2D结果"""
     fig, axes = plt.subplots(2, 3, figsize=(15, 10))
 
-    axes[0, 0].imshow(phantom, cmap='gray')
+    axes[0, 0].imshow(phantom, cmap='gray', vmin=(-160 + 1024) / 4096,
+           vmax=(240 + 1024) / 4096)
     axes[0, 0].set_title('Original Phantom', fontsize=14, fontweight='bold')
     axes[0, 0].axis('off')
 
@@ -44,7 +45,8 @@ def visualize_2d_results(phantom, sinogram, reconstruction,
     axes[0, 1].set_xlabel('Detector')
     axes[0, 1].set_ylabel('Angle')
 
-    axes[0, 2].imshow(reconstruction, cmap='gray')
+    axes[0, 2].imshow(reconstruction, cmap='gray', vmin=(-160 + 1024) / 4096,
+           vmax=(240 + 1024) / 4096)
     axes[0, 2].set_title(f'Reconstruction\nPSNR: {psnr:.2f} dB | SSIM: {ssim:.4f}',
                          fontsize=14, fontweight='bold')
     axes[0, 2].axis('off')
@@ -87,9 +89,9 @@ def test_parallel_beam_no_grad():
 
     geometry = ParallelBeamGeometry(
         image_size=512,
-        n_angles=804,
+        n_angles=768,
         n_detectors=912,
-        detector_spacing=(42 / 512) / 1.5,
+        detector_spacing=42  * np.sqrt(2.0) / 912,
         pixel_size=42 / 512,
     )
 
@@ -143,18 +145,19 @@ def test_fanbeam_no_grad():
 
     geometry = FanBeamGeometry(
         image_size=512,
-        n_angles=805,
-        n_detectors=1525,
-        detector_spacing=0.1,
-        pixel_size=42 / 512,
-        source_distance=200,
-        detector_distance=200,
-        unit="cm"
+        n_angles=1160,
+        n_detectors=736,
+        detector_spacing=1.0857,
+        pixel_size=0.5,
+        source_distance=595,
+        detector_distance=1085.6-595,
+        unit="mm"
     )
 
     simulator = CTSimulator(
         geometry=geometry,
         reconstruction_method=ReconstructionMethod.FBP,
+        filter_type=FilterType.RAMP,
         backend='torch',
         grad_enabled=False
     )

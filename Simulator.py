@@ -941,7 +941,7 @@ def lanczos2_interpolate_1d(
     w3 = 0.0
     w4 = 0.0
 
-    pi = 3.14159265359
+    pi = PI
 
     t0 = x + 2.0
     if ti.abs(t0) < 1e-6:
