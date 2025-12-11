@@ -1288,7 +1288,7 @@ def parallel_backward_kernel(
                     det_pos,  # 位置
                     n_det,  # 探测器数量
                 )
-
+        # 角度步进量加权（d\beta，积分变量）
         angle_increment = (angles[n_angles - 1] - angles[0]) / (n_angles - 1)
         image[y, x] = sum_val * angle_increment
 
