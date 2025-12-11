@@ -604,5 +604,5 @@ if __name__ == "__main__":
     # else:
     #     run_all_tests()
     # test_parallel_beam_no_grad()
-    # test_fanbeam_no_grad()
-    test_conebeam_fdk_no_grad()
+    test_fanbeam_no_grad()
+    # test_conebeam_fdk_no_grad()

@@ -165,7 +165,7 @@ def test_odl_vs_ctsim_complete():
         source_distance=odl_param.param['dso'],
         detector_distance=odl_param.param['dde'],
         detector_spacing=detector_spacing,
-        angle_range=(2*np.pi,-2*np.pi/odl_param.param['nProj']),
+        angle_range=((2*np.pi-np.pi/odl_param.param['nProj']), np.pi/odl_param.param['nProj']),
         pixel_size=reso,
         unit='mm',
         auto_validate_sampling=False  # 关闭自动验证，避免警告

@@ -495,11 +495,20 @@ class ParallelBeamGeometry(CTGeometry):
 
     @property
     def angles(self) -> np.ndarray:
+        # 计算总扫描范围
+        total_range = self.angle_range[1] - self.angle_range[0]
+
+        # 判断是否为全圆扫描 (2*pi)
+        # 使用 np.isclose 处理浮点数比较，允许一点点误差
+        is_full_circle = np.isclose(abs(total_range), 2 * np.pi, atol=1e-4)
+
+        # 如果是全圆扫描，endpoint=False (不包含最后一个点，避免0和2pi重叠)
+        # 如果是短扫描/有限角，endpoint=True (包含最后一个点，精确覆盖范围)
         return np.linspace(
             self.angle_range[0],
-            self.angle_range[1]
-            - (self.angle_range[1] - self.angle_range[0]) / self.n_angles,
+            self.angle_range[1],
             self.n_angles,
+            endpoint=not is_full_circle,  # 关键修改
             dtype=np.float32,
         )
 
@@ -635,11 +644,20 @@ class FanBeamGeometry(CTGeometry):
 
     @property
     def angles(self) -> np.ndarray:
+        # 计算总扫描范围
+        total_range = self.angle_range[1] - self.angle_range[0]
+
+        # 判断是否为全圆扫描 (2*pi)
+        # 使用 np.isclose 处理浮点数比较，允许一点点误差
+        is_full_circle = np.isclose(abs(total_range), 2 * np.pi, atol=1e-4)
+
+        # 如果是全圆扫描，endpoint=False (不包含最后一个点，避免0和2pi重叠)
+        # 如果是短扫描/有限角，endpoint=True (包含最后一个点，精确覆盖范围)
         return np.linspace(
             self.angle_range[0],
-            self.angle_range[1]
-            - (self.angle_range[1] - self.angle_range[0]) / self.n_angles,
+            self.angle_range[1],
             self.n_angles,
+            endpoint=not is_full_circle,  # 关键修改
             dtype=np.float32,
         )
 
@@ -782,11 +800,20 @@ class ConeBeamGeometry(CTGeometry):
 
     @property
     def angles(self) -> np.ndarray:
+        # 计算总扫描范围
+        total_range = self.angle_range[1] - self.angle_range[0]
+        
+        # 判断是否为全圆扫描 (2*pi)
+        # 使用 np.isclose 处理浮点数比较，允许一点点误差
+        is_full_circle = np.isclose(abs(total_range), 2 * np.pi, atol=1e-4)
+        
+        # 如果是全圆扫描，endpoint=False (不包含最后一个点，避免0和2pi重叠)
+        # 如果是短扫描/有限角，endpoint=True (包含最后一个点，精确覆盖范围)
         return np.linspace(
             self.angle_range[0],
-            self.angle_range[1]
-            - (self.angle_range[1] - self.angle_range[0]) / self.n_angles,
+            self.angle_range[1],
             self.n_angles,
+            endpoint=not is_full_circle,  # 关键修改
             dtype=np.float32,
         )
 
@@ -1289,7 +1316,7 @@ def parallel_backward_kernel(
                     n_det,  # 探测器数量
                 )
         # 角度步进量加权（d\beta，积分变量）
-        angle_increment = (angles[n_angles - 1] - angles[0]) / (n_angles - 1)
+        angle_increment = ti.abs(angles[n_angles - 1] - angles[0]) / (n_angles - 1)
         image[y, x] = sum_val * angle_increment
 
 
@@ -1500,8 +1527,8 @@ def fanbeam_backward_kernel(
                         sum_val += v * weight
 
         # ✅ 关键修复：正确的归一化因子
-        # 对于 0~2π 扫描，归一化因子应该是 π / (magnification × n_angles)
-        angle_increment = PI / (magnification * (n_angles - 1))
+        # 对于 0~2π 扫描，权重应该是0.5（每个点被扫到两次，需要除以二）
+        angle_increment = 0.5 * ti.abs(angles[n_angles-1] - angles[0]) / (magnification * (n_angles - 1))
         image[y, x] = sum_val * angle_increment
 
 
@@ -1893,7 +1920,7 @@ def conebeam_backward_kernel(
         # ✅ 关键修复：正确的 FDK 归一化因子
         # 对于 0~2π 扫描：factor = π / (2 × n_angles)
         # 对于短扫描（π + 扇角）：factor = (π + fan_angle) / (2 × n_angles)
-        angle_range = angles[n_angles - 1] - angles[0]
+        angle_range =  ti.abs(angles[n_angles-1] - angles[0])
         normalization_factor = angle_range / (4.0 * (n_angles - 1))
 
         volume[x, y, z] = sum_val * normalization_factor
