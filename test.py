@@ -152,6 +152,7 @@ def test_fanbeam_no_grad():
         pixel_size=0.08203125,
         source_distance=200,
         detector_distance=200,
+        angle_range=(0,208*np.pi/180),
         unit="mm",
     )
 
@@ -209,7 +210,8 @@ def test_conebeam_fdk_no_grad():
         source_distance=1200.0,  # ✅ 增大距离
         detector_distance=1200.0,  # ✅ 降低锥角
         voxel_size=(42 / 512, 42 / 512, 42 / 512),
-        unit='mm'
+        unit='mm',
+        angle_range=(0, np.pi*3/2)
     )
 
     simulator = CTSimulator(
@@ -604,5 +606,5 @@ if __name__ == "__main__":
     # else:
     #     run_all_tests()
     # test_parallel_beam_no_grad()
-    test_fanbeam_no_grad()
-    # test_conebeam_fdk_no_grad()
+    # test_fanbeam_no_grad()
+    test_conebeam_fdk_no_grad()

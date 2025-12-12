@@ -168,7 +168,7 @@ def test_odl_vs_ctsim_complete():
         angle_range=((2*np.pi-np.pi/odl_param.param['nProj']), np.pi/odl_param.param['nProj']),
         pixel_size=reso,
         unit='mm',
-        auto_validate_sampling=False  # 关闭自动验证，避免警告
+        auto_validate_sampling=True  # 关闭自动验证，避免警告
     )
 
     simulator = cts.CTSimulator(

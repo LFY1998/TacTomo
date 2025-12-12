@@ -441,6 +441,7 @@ class ParallelBeamGeometry(CTGeometry):
         # ✅ 新增：采样定理验证
         if self.auto_validate_sampling:
             self._validate_sampling()
+        self._report_scan_mode()
 
     def _validate_sampling(self) -> None:
         """验证采样参数（新增方法）"""
@@ -662,6 +663,36 @@ class FanBeamGeometry(CTGeometry):
         )
 
     @property
+    def scan_range(self) -> float:
+        """实际扫描角度范围（弧度）"""
+        return float(abs(self.angle_range[1] - self.angle_range[0]))
+
+    @property
+    def fan_angle_max(self) -> float:
+        """最大扇角 γ_max（弧度）"""
+        sid = self.source_distance + self.detector_distance
+        half_detector = 0.5 * self.n_detectors * self.detector_spacing
+        return float(np.arctan(half_detector / sid))
+
+    @property
+    def min_short_scan_angle(self) -> float:
+        """Parker 短扫所需的最小角度（弧度）"""
+        return float(np.pi + 2.0 * self.fan_angle_max)
+
+    @property
+    def scan_mode(self) -> str:
+        """当前扫描类型：full/parker/adaptive/insufficient"""
+        scan = self.scan_range
+        min_angle = self.min_short_scan_angle
+        if np.isclose(scan, 2 * np.pi, atol=1e-3):
+            return "full"
+        if np.isclose(scan, min_angle, atol=1e-3):
+            return "parker"
+        if scan > min_angle:
+            return "adaptive"
+        return "insufficient"
+
+    @property
     def magnification(self) -> float:
         return (self.source_distance + self.detector_distance) / self.source_distance
 
@@ -679,10 +710,7 @@ class FanBeamGeometry(CTGeometry):
     @property
     def fan_angle(self) -> float:
         """扇角（弧度）"""
-        return 2 * np.arctan(
-            (self.n_detectors * self.detector_spacing / 2)
-            / (self.source_distance + self.detector_distance)
-        )
+        return 2.0 * self.fan_angle_max
 
     @property
     def physical_info(self) -> Dict[str, Any]:
@@ -718,6 +746,30 @@ class FanBeamGeometry(CTGeometry):
         print(f"Detector Spacing    : {self.detector_spacing} {self.unit}")
         print("=" * 70)
 
+    def _report_scan_mode(self) -> None:
+        """打印扫描范围对应的类型"""
+        mode = self.scan_mode
+        scan_deg = np.rad2deg(self.scan_range)
+        start_deg = np.rad2deg(self.angle_range[0])
+        end_deg = np.rad2deg(self.angle_range[1])
+        min_deg = np.rad2deg(self.min_short_scan_angle)
+        mapping = {
+            "full": "全扫描 (Full Scan)",
+            "parker": "标准短扫 (Parker)",
+            "adaptive": "超短扫 (Adaptive)",
+            "insufficient": "数据不足 (Insufficient)",
+        }
+        label = mapping.get(mode, mode)
+        print(
+            f"[FanBeamGeometry] 扫描角度: {scan_deg:.2f}° "
+            f"(范围 {start_deg:.2f}° → {end_deg:.2f}°) -> {label}"
+        )
+        if mode == "insufficient":
+            print(
+                f"  · 至少需要 {min_deg:.2f}° 才能满足 Parker 短扫，"
+                "建议增加角度或调整几何。"
+            )
+
 
 # ==================== ConeBeamGeometry ====================
 
@@ -746,6 +798,7 @@ class ConeBeamGeometry(CTGeometry):
         # ✅ 新增：采样定理验证
         if self.auto_validate_sampling:
             self._validate_sampling()
+        self._report_scan_mode()
 
     def _validate_sampling(self) -> None:
         """验证采样参数（新增方法）"""
@@ -818,6 +871,36 @@ class ConeBeamGeometry(CTGeometry):
         )
 
     @property
+    def scan_range(self) -> float:
+        """实际扫描角度范围（弧度）"""
+        return float(abs(self.angle_range[1] - self.angle_range[0]))
+
+    @property
+    def fan_angle_max(self) -> float:
+        """横向最大扇角 γ_max（弧度）"""
+        sid = self.source_distance + self.detector_distance
+        half_detector = 0.5 * self.detector_size[0] * self.detector_spacing[0]
+        return float(np.arctan(half_detector / sid))
+
+    @property
+    def min_short_scan_angle(self) -> float:
+        """最小 Parker 短扫角度（弧度）"""
+        return float(np.pi + 2.0 * self.fan_angle_max)
+
+    @property
+    def scan_mode(self) -> str:
+        """当前扫描类型"""
+        scan = self.scan_range
+        min_angle = self.min_short_scan_angle
+        if np.isclose(scan, 2 * np.pi, atol=1e-3):
+            return "full"
+        if np.isclose(scan, min_angle, atol=1e-3):
+            return "parker"
+        if scan > min_angle:
+            return "adaptive"
+        return "insufficient"
+
+    @property
     def magnification(self) -> float:
         return (self.source_distance + self.detector_distance) / self.source_distance
 
@@ -873,6 +956,30 @@ class ConeBeamGeometry(CTGeometry):
             f"Detector Spacing    : {self.detector_spacing[0]}×{self.detector_spacing[1]} {self.unit}²"
         )
         print("=" * 70)
+
+    def _report_scan_mode(self) -> None:
+        """打印扫描角度分类"""
+        mode = self.scan_mode
+        scan_deg = np.rad2deg(self.scan_range)
+        start_deg = np.rad2deg(self.angle_range[0])
+        end_deg = np.rad2deg(self.angle_range[1])
+        min_deg = np.rad2deg(self.min_short_scan_angle)
+        mapping = {
+            "full": "全扫描 (Full Scan)",
+            "parker": "标准短扫 (Parker)",
+            "adaptive": "超短扫 (Adaptive)",
+            "insufficient": "数据不足 (Insufficient)",
+        }
+        label = mapping.get(mode, mode)
+        print(
+            f"[ConeBeamGeometry] 扫描角度: {scan_deg:.2f}° "
+            f"(范围 {start_deg:.2f}° → {end_deg:.2f}°) -> {label}"
+        )
+        if mode == "insufficient":
+            print(
+                f"  · 至少需要 {min_deg:.2f}° 才能满足 Parker 短扫，"
+                "建议增加角度或调整几何。"
+            )
 
 
 # ==================== Utility Functions ====================
@@ -1491,6 +1598,7 @@ def fanbeam_backward_kernel(
             ray_length = ti.sqrt(dx**2 + dy**2)
             ray_dir_x = dx / ray_length
             ray_dir_y = dy / ray_length
+            U = dx * cos_a + dy * sin_a
 
             det_center_x = detector_dist * cos_a
             det_center_y = detector_dist * sin_a
@@ -1523,12 +1631,10 @@ def fanbeam_backward_kernel(
                         )
 
                         # ✅ 修复：使用 SID 的距离权重
-                        weight = (SID / ray_length) ** 2
+                        weight = (SID / U) ** 2
                         sum_val += v * weight
 
-        # ✅ 关键修复：正确的归一化因子
-        # 对于 0~2π 扫描，权重应该是0.5（每个点被扫到两次，需要除以二）
-        angle_increment = 0.5 * ti.abs(angles[n_angles-1] - angles[0]) / (magnification * (n_angles - 1))
+        angle_increment = ti.abs(angles[n_angles-1] - angles[0]) / (magnification * (n_angles - 1))
         image[y, x] = sum_val * angle_increment
 
 
@@ -1872,7 +1978,7 @@ def conebeam_backward_kernel(
             dz = voxel_z - source_z
 
             ray_length = ti.sqrt(dx**2 + dy**2 + dz**2)
-
+            U = dx * cos_a + dy * sin_a
             if ray_length > 1e-6:
                 ray_dir_x = dx / ray_length
                 ray_dir_y = dy / ray_length
@@ -1914,14 +2020,11 @@ def conebeam_backward_kernel(
                             )
 
                             # ✅ FDK 标准权重：距离平方反比
-                            distance_weight = (SID / ray_length) ** 2
+                            distance_weight = (SID / U) ** 2
                             sum_val += p * distance_weight
 
-        # ✅ 关键修复：正确的 FDK 归一化因子
-        # 对于 0~2π 扫描：factor = π / (2 × n_angles)
-        # 对于短扫描（π + 扇角）：factor = (π + fan_angle) / (2 × n_angles)
         angle_range =  ti.abs(angles[n_angles-1] - angles[0])
-        normalization_factor = angle_range / (4.0 * (n_angles - 1))
+        normalization_factor = angle_range / (2.0 * (n_angles - 1))
 
         volume[x, y, z] = sum_val * normalization_factor
 
@@ -3363,6 +3466,141 @@ class ParallelBeamFilter(nn.Module):
         return result
 
 
+class RedundancyWeighter:
+    """
+    冗余加权工具（Wesarg/Silverstein 自适应公式）
+
+    功能：
+        1. 全扫描 (≈2π)            -> 0.5
+        2. 标准短扫 (π + 2γ_max)   -> Parker 权重
+        3. 超短扫 (π + 2γ_max < range < 2π) -> 自适应权重
+        4. 数据不足                -> 返回 1 并发出警告
+    """
+
+    @staticmethod
+    def compute_weights(
+        sinogram: torch.Tensor, geometry: Union["FanBeamGeometry", "ConeBeamGeometry"]
+    ) -> torch.Tensor:
+        """
+        计算冗余加权
+
+        Args:
+            sinogram: 规范化后的投影张量。
+                      FanBeam: [B, C, A, U]
+                      ConeBeam: [B, C, A, U, V]
+            geometry: FanBeamGeometry 或 ConeBeamGeometry 对象
+
+        Returns:
+            torch.Tensor: 与 `sinogram` 同形状的权重
+        """
+        if not isinstance(sinogram, torch.Tensor):
+            raise TypeError("RedundancyWeighter 需要 torch.Tensor 作为输入。")
+
+        device = sinogram.device
+        dtype = sinogram.dtype
+        compute_dtype = dtype if dtype in (torch.float32, torch.float64) else torch.float32
+
+        scan_range = geometry.scan_range
+        # 全扫描：直接返回 0.5
+        if np.isclose(scan_range, 2 * np.pi, atol=1e-3):
+            # 使用标量避免分配与投影同等大小的权重张量
+            return torch.tensor(0.5, device=device, dtype=dtype)
+
+        if sinogram.ndim == 4:
+            n_angles = sinogram.shape[-2]
+            target_shape_gamma = (1, 1, 1, -1)
+            target_shape_beta = (1, 1, -1, 1)
+            det_dim = sinogram.shape[-1]
+        elif sinogram.ndim == 5:
+            n_angles = sinogram.shape[-3]
+            target_shape_gamma = (1, 1, 1, -1, 1)
+            target_shape_beta = (1, 1, -1, 1, 1)
+            det_dim = sinogram.shape[-2]
+        else:
+            raise ValueError(
+                f"Redundancy weighting expects 4D or 5D tensors, got shape {tuple(sinogram.shape)}"
+            )
+
+        if isinstance(geometry, FanBeamGeometry):
+            n_det_u = geometry.n_detectors
+            det_center = geometry.detector_center
+            det_spacing = geometry.detector_spacing
+            sid = geometry.source_distance + geometry.detector_distance
+        elif isinstance(geometry, ConeBeamGeometry):
+            n_det_u = geometry.detector_size[0]
+            det_center = geometry.detector_center[0]
+            det_spacing = geometry.detector_spacing[0]
+            sid = geometry.source_distance + geometry.detector_distance
+        else:
+            raise TypeError("Unsupported geometry type for redundancy weighting.")
+
+        if n_angles != geometry.n_angles:
+            warnings.warn(
+                f"角度数量与几何不一致：张量 {n_angles} vs 几何 {geometry.n_angles}",
+                UserWarning,
+            )
+        if det_dim != n_det_u:
+            warnings.warn(
+                f"探测器数量与几何不一致：张量 {det_dim} vs 几何 {n_det_u}",
+                UserWarning,
+            )
+
+        # 为 ConeBeam 减少权重维度：权重只依赖 (Angle, U)，V 方向广播即可
+        if sinogram.ndim == 4:
+            weights_shape = (1, 1, n_angles, n_det_u)
+        else:
+            weights_shape = (1, 1, n_angles, n_det_u, 1)
+
+        u = (
+            torch.arange(n_det_u, device=device, dtype=compute_dtype)
+            - torch.tensor(det_center, device=device, dtype=compute_dtype)
+        ) * det_spacing
+        sid_tensor = torch.tensor(sid, device=device, dtype=compute_dtype)
+        gamma = torch.atan(u / sid_tensor)
+
+        required_angle = geometry.min_short_scan_angle
+
+        if scan_range < required_angle - 1e-3:
+            warnings.warn(
+                f"Short scan range {np.rad2deg(scan_range):.2f}° 小于最小需求 "
+                f"{np.rad2deg(required_angle):.2f}°，可能出现伪影。",
+                UserWarning,
+            )
+            return torch.ones(weights_shape, device=device, dtype=dtype)
+
+        gamma = gamma.view(target_shape_gamma)
+        beta = torch.linspace(
+            0.0,
+            float(scan_range),
+            steps=n_angles,
+            device=device,
+            dtype=compute_dtype,
+        ).view(target_shape_beta)
+
+        weights = torch.ones(weights_shape, device=device, dtype=compute_dtype)
+        pi = torch.tensor(np.pi, device=device, dtype=compute_dtype)
+        scan_tensor = torch.tensor(scan_range, device=device, dtype=compute_dtype)
+
+        # Leading edge
+        delta_L = torch.clamp(scan_tensor - pi - 2.0 * gamma, min=1e-6)
+        mask_L = beta < delta_L
+        if mask_L.any():
+            ratio = torch.clamp(beta / delta_L, 0.0, 1.0)
+            val = torch.sin(0.5 * pi * ratio).pow(2)
+            weights = torch.where(mask_L, val, weights)
+
+        # Trailing edge
+        delta_R = torch.clamp(scan_tensor - pi + 2.0 * gamma, min=1e-6)
+        dist_from_end = scan_tensor - beta
+        mask_R = dist_from_end < delta_R
+        if mask_R.any():
+            ratio = torch.clamp(dist_from_end / delta_R, 0.0, 1.0)
+            val = torch.sin(0.5 * pi * ratio).pow(2)
+            weights = torch.where(mask_R, val, weights)
+
+        return weights.to(dtype=dtype)
+
+
 class FanBeamFilter(nn.Module):
     """扇形束专用滤波器（包含余弦加权）"""
 
@@ -3421,17 +3659,18 @@ class FanBeamFilter(nn.Module):
     def forward(
         self,
         sinogram: TensorType,
-        det_spacing: float,
-        det_center: float,
-        source_dist: float,
-        detector_dist: float,
+        geometry: FanBeamGeometry,
     ) -> TensorType:
         """
         扇形束滤波（正确步骤）：
         1. 投影数据乘以 cos(γ)（空间域）
         2. 1D ramp 滤波（频率域）
-        3. 再乘以 cos(γ)（空间域）
         """
+        det_spacing = geometry.detector_spacing
+        det_center = geometry.detector_center
+        source_dist = geometry.source_distance
+        detector_dist = geometry.detector_distance
+
         if self.backend == "numpy":
             sino_torch = torch.from_numpy(sinogram)
         else:
@@ -3451,6 +3690,15 @@ class FanBeamFilter(nn.Module):
             squeeze_output = False
 
         B, C, A, U = sino_torch.shape
+
+        # ✅ 冗余加权（Parker/Adaptive）
+        # 为避免额外的同尺寸临时张量，在无梯度场景下使用原地乘法
+        redundancy_weights = RedundancyWeighter.compute_weights(sino_torch, geometry)
+        if torch.is_grad_enabled() and sino_torch.requires_grad:
+            sino_torch = sino_torch * redundancy_weights
+        else:
+            sino_torch.mul_(redundancy_weights)
+        del redundancy_weights
 
         # ✅ 第一步：cos(γ) 加权
         cos_weight = self._compute_cosine_weight(
@@ -3718,14 +3966,16 @@ class FDKFilter(nn.Module):
     def forward(
         self,
         projection: TensorType,
-        det_spacing_u: float,
-        det_center_u: float,
-        det_center_v: float,
-        det_spacing_v: float,
-        source_dist: float,
-        detector_dist: float,
+        geometry: ConeBeamGeometry,
     ) -> TensorType:
         """FDK 滤波（流式处理版）"""
+        det_spacing_u = geometry.detector_spacing[0]
+        det_spacing_v = geometry.detector_spacing[1]
+        det_center_u = geometry.detector_center[0]
+        det_center_v = geometry.detector_center[1]
+        source_dist = geometry.source_distance
+        detector_dist = geometry.detector_distance
+
         if self.backend == "numpy":
             proj_torch = torch.from_numpy(projection)
         else:
@@ -3745,6 +3995,15 @@ class FDKFilter(nn.Module):
 
         B, C, A, U, V = proj_torch.shape
 
+        # ✅ 冗余加权（覆盖 Parker / Adaptive）
+        # ConeBeam 权重只依赖 (Angle, U)，在 V 上广播；无梯度时原地相乘节省显存
+        redundancy_weights = RedundancyWeighter.compute_weights(proj_torch, geometry)
+        if torch.is_grad_enabled() and proj_torch.requires_grad:
+            proj_torch = proj_torch * redundancy_weights
+        else:
+            proj_torch.mul_(redundancy_weights)
+        del redundancy_weights
+
         # 清理显存
         if device.type == "cuda":
             torch.cuda.empty_cache()
@@ -3763,7 +4022,7 @@ class FDKFilter(nn.Module):
             device,
         )
         weighted_proj = proj_torch * cos_weight
-
+        weighted_proj = proj_torch  
         # 动态计算分块数
         padded_size = 2 ** int(np.ceil(np.log2(2 * U)))
         n_chunks = self._calculate_optimal_chunks(
@@ -3893,13 +4152,7 @@ class FBPReconstructor(AnalyticalReconstruction):
         """FBP 重建"""
         if isinstance(self.geometry, FanBeamGeometry):
             # 扇形束滤波（传入几何参数）
-            filtered_sino = self.filter(
-                sinogram,
-                self.geometry.detector_spacing,
-                self.geometry.detector_center,
-                self.geometry.source_distance,
-                self.geometry.detector_distance,
-            )
+            filtered_sino = self.filter(sinogram, self.geometry)
         else:
             # 平行束滤波
             filtered_sino = self.filter(sinogram, self.geometry.detector_spacing)
@@ -3923,15 +4176,7 @@ class FDKReconstructor(AnalyticalReconstruction):
     def reconstruct(self, projection: TensorType) -> TensorType:
         """FDK 重建（正确步骤）"""
         # ✅ 滤波（已包含余弦加权）
-        filtered_proj = self.filter(
-            projection,
-            self.geometry.detector_spacing[0],
-            self.geometry.detector_center[0],
-            self.geometry.detector_center[1],
-            self.geometry.detector_spacing[1],
-            self.geometry.source_distance,
-            self.geometry.detector_distance,
-        )
+        filtered_proj = self.filter(projection, self.geometry)
 
         # 后向投影
         reconstruction = self.projector.backward_project(filtered_proj)
