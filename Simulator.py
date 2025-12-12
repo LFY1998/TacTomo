@@ -2068,7 +2068,9 @@ def conebeam_backward_kernel(
                             sum_val += p * distance_weight
 
         angle_range =  ti.abs(angles[n_angles-1] - angles[0])
-        normalization_factor = angle_range / (2.0 * (n_angles - 1))
+        # 用几何放大因子替代经验常数 2：当 source_distance == detector_distance 时 magnification≈2
+        magnification = SID / source_dist
+        normalization_factor = angle_range / (magnification * (n_angles - 1))
 
         volume[x, y, z] = sum_val * normalization_factor
 
