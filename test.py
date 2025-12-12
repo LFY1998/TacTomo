@@ -74,7 +74,7 @@ def visualize_2d_results(phantom, sinogram, reconstruction,
 
     if save_path:
         plt.savefig(save_path, dpi=150, bbox_inches='tight')
-        print(f"✓ Results saved to: {save_path}")
+        print(f"[OK] Results saved to: {save_path}")
 
     plt.close()
 
@@ -128,7 +128,7 @@ def test_parallel_beam_no_grad():
     psnr = peak_signal_noise_ratio(phantom, reconstruction, data_range=1)
     ssim = structural_similarity(phantom, reconstruction, data_range=1)
 
-    print(f"\n✓ Metrics:")
+    print(f"\nMetrics:")
     print(f"  PSNR: {psnr:.2f} dB (Expected: >32 dB)")
     print(f"  SSIM: {ssim:.4f} (Expected: >0.90)")
 
@@ -186,7 +186,7 @@ def test_fanbeam_no_grad():
     psnr = peak_signal_noise_ratio(phantom, reconstruction, data_range=1)
     ssim = structural_similarity(phantom, reconstruction, data_range=1)
 
-    print(f"\n✓ Metrics:")
+    print(f"\nMetrics:")
     print(f"  PSNR: {psnr:.2f} dB (Expected: >28 dB)")
     print(f"  SSIM: {ssim:.4f}")
 
@@ -256,7 +256,7 @@ def test_conebeam_fdk_no_grad():
 
     psnr = peak_signal_noise_ratio(phantom_2d, mid_slice, data_range=1)
     ssim = structural_similarity(phantom_2d, mid_slice, data_range=1)
-    print(f"\n✓ Mid-slice PSNR: {psnr:.2f} dB (Expected: >25 dB)")
+    print(f"\nMid-slice PSNR: {psnr:.2f} dB (Expected: >25 dB)")
 
     fig, axes = plt.subplots(1, 3, figsize=(15, 5))
     axes[0].imshow(phantom_2d, cmap='gray')
@@ -269,7 +269,7 @@ def test_conebeam_fdk_no_grad():
     plt.savefig('test3_conebeam_fdk_no_grad.png', dpi=150)
     plt.close()
 
-    print("✓ Results saved to: test3_conebeam_fdk_no_grad.png")
+    print("[OK] Results saved to: test3_conebeam_fdk_no_grad.png")
     visualize_2d_results(phantom_2d, results["sinogram"][:,64,:].cpu().numpy(), mid_slice, psnr, ssim,
                          'test3_conebeam_no_grad.png')
     return psnr > 23.0
@@ -305,17 +305,19 @@ def test_autograd_parallel():
         with set_multithreading_enabled(False):
             loss.backward()
 
-        print(f"  ✓ Gradient shape: {phantom_torch.grad.shape}")
-        print(f"  ✓ Gradient norm: {phantom_torch.grad.norm().item():.6f}")
-        print(f"  ✓ Gradient range: [{phantom_torch.grad.min().item():.6f}, {phantom_torch.grad.max().item():.6f}]")
+        print(f"  Gradient shape: {phantom_torch.grad.shape}")
+        print(f"  Gradient norm: {phantom_torch.grad.norm().item():.6f}")
+        print(
+            f"  Gradient range: [{phantom_torch.grad.min().item():.6f}, {phantom_torch.grad.max().item():.6f}]"
+        )
 
         # 检查梯度是否合理
         assert not torch.isnan(phantom_torch.grad).any(), "Gradient contains NaN"
         assert not torch.isinf(phantom_torch.grad).any(), "Gradient contains Inf"
-        print("  ✓ Forward projection is differentiable")
+        print("  Forward projection is differentiable")
         forward_pass = True
     except Exception as e:
-        print(f"  ✗ Failed: {str(e)}")
+        print(f"  FAILED: {str(e)}")
         forward_pass = False
 
     print("\nTesting backward projection gradient...")
@@ -326,12 +328,12 @@ def test_autograd_parallel():
         with set_multithreading_enabled(False):
             loss.backward()
 
-        print(f"  ✓ Gradient shape: {sino_torch.grad.shape}")
-        print(f"  ✓ Gradient norm: {sino_torch.grad.norm().item():.6f}")
-        print("  ✓ Backward projection is differentiable")
+        print(f"  Gradient shape: {sino_torch.grad.shape}")
+        print(f"  Gradient norm: {sino_torch.grad.norm().item():.6f}")
+        print("  Backward projection is differentiable")
         backward_pass = True
     except Exception as e:
-        print(f"  ✗ Failed: {str(e)}")
+        print(f"  FAILED: {str(e)}")
         backward_pass = False
 
     # 清理缓存
@@ -427,8 +429,8 @@ def test_learned_reconstruction():
             final_recon = model(phantom_torch).cpu().numpy()
 
         psnr = peak_signal_noise_ratio(phantom, final_recon, data_range=phantom.max())
-        print(f"\n✓ Final PSNR: {psnr:.2f} dB")
-        print("✓ Learned reconstruction works!")
+        print(f"\nFinal PSNR: {psnr:.2f} dB")
+        print("Learned reconstruction works!")
 
         # 可视化学习曲线
         plt.figure(figsize=(10, 4))
@@ -447,11 +449,11 @@ def test_learned_reconstruction():
         plt.savefig('test5_learned_reconstruction.png', dpi=150)
         plt.close()
 
-        print("✓ Results saved to: test5_learned_reconstruction.png")
+        print("[OK] Results saved to: test5_learned_reconstruction.png")
 
         return True
     except Exception as e:
-        print(f"✗ Failed: {str(e)}")
+        print(f"FAILED: {str(e)}")
         import traceback
         traceback.print_exc()
         return False
@@ -522,7 +524,7 @@ def test_performance_comparison():
     print(f"  Average forward+backward time: {time_grad * 1000:.2f} ms")
 
     speedup = time_grad / time_no_grad
-    print(f"\n✓ Speedup (no-grad vs grad): {speedup:.2f}x")
+    print(f"\nSpeedup (no-grad vs grad): {speedup:.2f}x")
     print(f"  No-gradient mode is {speedup:.1f}x faster!")
 
     # 清理
@@ -557,9 +559,9 @@ def run_all_tests():
     for name, test_func in tests:
         try:
             passed = test_func()
-            results[name] = "✓ PASSED" if passed else "⚠ DEGRADED"
+            results[name] = "PASSED" if passed else "DEGRADED"
         except Exception as e:
-            results[name] = f"✗ FAILED: {str(e)}"
+            results[name] = f"FAILED: {str(e)}"
             import traceback
             traceback.print_exc()
 
@@ -605,6 +607,6 @@ if __name__ == "__main__":
     #         print(f"Available tests: {', '.join(tests.keys())}")
     # else:
     #     run_all_tests()
-    # test_parallel_beam_no_grad()
-    # test_fanbeam_no_grad()
+    test_parallel_beam_no_grad()
+    test_fanbeam_no_grad()
     test_conebeam_fdk_no_grad()
