@@ -39,7 +39,7 @@ DCM_PATH = Path(r"E:\Liaofeiyang\c-arm cbct cases\INNVOLUTION_CBCT\Patient1\pati
 # 数据源选择：
 #   - "dicom": 从 DCM_PATH 读取并重采样
 #   - "odl_shepp_logan": 生成 ODL 标准 3D Shepp-Logan 体模（推荐，无外部文件依赖）
-PHANTOM_SOURCE: str = "odl_shepp_logan"
+PHANTOM_SOURCE: str = "dicom"
 
 VOXEL_SIZE_MM = (0.24, 0.24, 0.24)
 VOLUME_SIZE = (576, 576, 576)  # (nx, ny, nz)

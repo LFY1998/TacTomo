@@ -801,6 +801,7 @@ class FanBeamGeometry(CTGeometry):
         start_deg = np.rad2deg(self.angle_range[0])
         end_deg = np.rad2deg(self.angle_range[1])
         min_deg = np.rad2deg(self.min_short_scan_angle)
+        gamma_max_deg = np.rad2deg(self.fan_angle_max)
         mapping = {
             "full": "全扫描 (Full Scan)",
             "parker": "标准短扫 (Parker)",
@@ -811,6 +812,9 @@ class FanBeamGeometry(CTGeometry):
         print(
             f"[FanBeamGeometry] 扫描角度: {scan_deg:.2f}° "
             f"(范围 {start_deg:.2f}° -> {end_deg:.2f}°) -> {label}"
+        )
+        print(
+            f"  · 最小短扫角度: {min_deg:.2f}° (180° + 2*γ_max, γ_max={gamma_max_deg:.2f}°)"
         )
         if mode == "insufficient":
             print(
@@ -1015,6 +1019,7 @@ class ConeBeamGeometry(CTGeometry):
         start_deg = np.rad2deg(self.angle_range[0])
         end_deg = np.rad2deg(self.angle_range[1])
         min_deg = np.rad2deg(self.min_short_scan_angle)
+        gamma_max_deg = np.rad2deg(self.fan_angle_max)
         mapping = {
             "full": "全扫描 (Full Scan)",
             "parker": "标准短扫 (Parker)",
@@ -1025,6 +1030,9 @@ class ConeBeamGeometry(CTGeometry):
         print(
             f"[ConeBeamGeometry] 扫描角度: {scan_deg:.2f}° "
             f"(范围 {start_deg:.2f}° -> {end_deg:.2f}°) -> {label}"
+        )
+        print(
+            f"  · 最小短扫角度: {min_deg:.2f}° (180° + 2*γ_max, γ_max={gamma_max_deg:.2f}°)"
         )
         if mode == "insufficient":
             print(
