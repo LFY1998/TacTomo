@@ -93,6 +93,7 @@ def test_parallel_beam_no_grad():
         n_detectors=912,
         detector_spacing=42  * np.sqrt(2.0) / 912,
         pixel_size=42 / 512,
+        detector_offset=5,
     )
 
     simulator = CTSimulator(
@@ -152,8 +153,9 @@ def test_fanbeam_no_grad():
         pixel_size=0.08203125,
         source_distance=200,
         detector_distance=200,
-        angle_range=(0,208*np.pi/180),
+        angle_range=(0, 208 * np.pi / 180),
         unit="mm",
+        detector_offset=0,
     )
 
     simulator = CTSimulator(
@@ -210,8 +212,9 @@ def test_conebeam_fdk_no_grad():
         source_distance=1200.0,  # ✅ 增大距离
         detector_distance=1200.0,  # ✅ 降低锥角
         voxel_size=(42 / 512, 42 / 512, 42 / 512),
-        unit='mm',
-        angle_range=(0, np.pi*3/2)
+        unit="mm",
+        angle_range=(0, np.pi * 3 / 2),
+        detector_offset=(5,5),
     )
 
     simulator = CTSimulator(
@@ -607,6 +610,6 @@ if __name__ == "__main__":
     #         print(f"Available tests: {', '.join(tests.keys())}")
     # else:
     #     run_all_tests()
-    test_parallel_beam_no_grad()
-    test_fanbeam_no_grad()
+    # test_parallel_beam_no_grad()
+    # test_fanbeam_no_grad()
     test_conebeam_fdk_no_grad()

@@ -427,6 +427,7 @@ class ParallelBeamGeometry(CTGeometry):
     n_detectors: int
     detector_spacing: float = 1.0
     angle_range: Tuple[float, float] = (0.0, np.pi)
+    detector_offset: float = 0.0  # 探测器切向偏移（物理单位，与 spacing 同单位）
     # ✅ 新增参数（有默认值，不破坏现有代码）
     pixel_size: float = 1.0  # 像素物理尺寸
     unit: PhysicalUnit = "mm"  # 物理单位
@@ -461,6 +462,7 @@ class ParallelBeamGeometry(CTGeometry):
         assert self.detector_spacing > 0, "detector_spacing must be positive"
         assert self.angle_range[1] > self.angle_range[0], "Invalid angle range"
         assert self.pixel_size > 0, "pixel_size must be positive"
+        assert np.isfinite(self.detector_offset), "detector_offset must be finite"
 
     def get_compatible_methods(self) -> List[ReconstructionMethod]:
         return [
@@ -621,6 +623,7 @@ class FanBeamGeometry(CTGeometry):
     detector_distance: float
     detector_spacing: float = 1.0
     angle_range: Tuple[float, float] = (0.0, 2 * np.pi)
+    detector_offset: float = 0.0  # 探测器切向偏移（物理单位）
     # ✅ 新增参数
     pixel_size: float = 1.0
     unit: PhysicalUnit = "mm"
@@ -654,6 +657,7 @@ class FanBeamGeometry(CTGeometry):
         assert self.detector_distance > 0, "detector_distance must be positive"
         assert self.detector_spacing > 0, "detector_spacing must be positive"
         assert self.pixel_size > 0, "pixel_size must be positive"
+        assert np.isfinite(self.detector_offset), "detector_offset must be finite"
 
     def get_compatible_methods(self) -> List[ReconstructionMethod]:
         return [
@@ -829,6 +833,7 @@ class ConeBeamGeometry(CTGeometry):
     source_distance: float
     detector_distance: float
     angle_range: Tuple[float, float] = (0.0, 2 * np.pi)
+    detector_offset: Tuple[float, float] = (0.0, 0.0)  # (u_offset, v_offset)，与 spacing 同单位
     # ✅ 新增参数
     voxel_size: Tuple[float, float, float] = (1.0, 1.0, 1.0)
     unit: PhysicalUnit = "mm"
@@ -866,6 +871,8 @@ class ConeBeamGeometry(CTGeometry):
         assert self.source_distance > 0, "source_distance must be positive"
         assert self.detector_distance > 0, "detector_distance must be positive"
         assert all(v > 0 for v in self.voxel_size), "voxel_size must be positive"
+        assert len(self.detector_offset) == 2, "detector_offset must be (u,v)"
+        assert all(np.isfinite(v) for v in self.detector_offset), "detector_offset must be finite"
 
     def get_compatible_methods(self) -> List[ReconstructionMethod]:
         return [ReconstructionMethod.FDK, ReconstructionMethod.SART]
@@ -1375,6 +1382,7 @@ def parallel_forward_kernel(
     angles: ti.template(),
     det_spacing: ti.f32,
     det_center: ti.f32,
+    det_offset: ti.f32,
     step_size: ti.f32,
     pixel_size: ti.f32,  # ✅ 新增（默认值保持兼容）
 ):
@@ -1392,7 +1400,7 @@ def parallel_forward_kernel(
         cos_a, sin_a = ti.cos(angle), ti.sin(angle)
 
         ray_dir_x, ray_dir_y = sin_a, -cos_a
-        t = (det_idx - det_center) * det_spacing
+        t = (det_idx - det_center) * det_spacing + det_offset
         start_x, start_y = t * cos_a, t * sin_a
 
         t_min, t_max = -half_extent * 2.0, half_extent * 2.0
@@ -1440,6 +1448,7 @@ def parallel_backward_kernel(
     angles: ti.template(),
     det_spacing: ti.f32,
     det_center: ti.f32,
+    det_offset: ti.f32,
     pixel_size: ti.f32,  # ✅ 新增
 ):
     """平行束后向投影 - 支持物理单位"""
@@ -1457,7 +1466,7 @@ def parallel_backward_kernel(
         for angle_idx in range(n_angles):
             angle = angles[angle_idx]
             t = pixel_x * ti.cos(angle) + pixel_y * ti.sin(angle)
-            det_pos = t / det_spacing + det_center
+            det_pos = (t - det_offset) / det_spacing + det_center
 
             if 0 <= det_pos < n_det:
                 sum_val += lanczos2_interpolate_1d(
@@ -1481,6 +1490,7 @@ def parallel_forward_joseph_kernel(
     angles: ti.template(),
     det_spacing: ti.f32,
     det_center: ti.f32,
+    det_offset: ti.f32,
     pixel_size: ti.f32,
 ):
     """平行束前向投影（Joseph，自适应步长 / 物理单位）"""
@@ -1495,7 +1505,7 @@ def parallel_forward_joseph_kernel(
         cos_a, sin_a = ti.cos(angle), ti.sin(angle)
 
         dir_x, dir_y = sin_a, -cos_a
-        t = (det_idx - det_center) * det_spacing
+        t = (det_idx - det_center) * det_spacing + det_offset
         start_x, start_y = t * cos_a, t * sin_a
 
         t_min = -INF
@@ -1538,6 +1548,7 @@ def fanbeam_forward_kernel(
     angles: ti.template(),
     det_spacing: ti.f32,
     det_center: ti.f32,
+    det_offset: ti.f32,
     source_dist: ti.f32,
     detector_dist: ti.f32,
     step_size: ti.f32,
@@ -1557,9 +1568,9 @@ def fanbeam_forward_kernel(
         source_x = -source_dist * cos_a
         source_y = -source_dist * sin_a
 
-        det_offset = (det_idx - det_center) * det_spacing
-        det_x = detector_dist * cos_a - det_offset * sin_a
-        det_y = detector_dist * sin_a + det_offset * cos_a
+        det_u_phys = (det_idx - det_center) * det_spacing + det_offset
+        det_x = detector_dist * cos_a - det_u_phys * sin_a
+        det_y = detector_dist * sin_a + det_u_phys * cos_a
 
         ray_dir_x = det_x - source_x
         ray_dir_y = det_y - source_y
@@ -1611,6 +1622,7 @@ def fanbeam_backward_kernel(
     angles: ti.template(),
     det_spacing: ti.f32,
     det_center: ti.f32,
+    det_offset: ti.f32,
     source_dist: ti.f32,
     detector_dist: ti.f32,
     pixel_size: ti.f32,
@@ -1661,9 +1673,8 @@ def fanbeam_backward_kernel(
                     offset_x = intersect_x - det_center_x
                     offset_y = intersect_y - det_center_y
 
-                    det_pos = (
-                        -offset_x * sin_a + offset_y * cos_a
-                    ) / det_spacing + det_center
+                    u_phys = -offset_x * sin_a + offset_y * cos_a
+                    det_pos = (u_phys - det_offset) / det_spacing + det_center
 
                     if 0 <= det_pos < n_det:
                         # ✅ 修复：传递完整的 sinogram 和角度索引
@@ -1692,6 +1703,7 @@ def fanbeam_forward_joseph_kernel(
     angles: ti.template(),
     det_spacing: ti.f32,
     det_center: ti.f32,
+    det_offset: ti.f32,
     source_dist: ti.f32,
     detector_dist: ti.f32,
     pixel_size: ti.f32,
@@ -1710,9 +1722,9 @@ def fanbeam_forward_joseph_kernel(
         source_x = -source_dist * cos_a
         source_y = -source_dist * sin_a
 
-        det_offset = (det_idx - det_center) * det_spacing
-        det_x = detector_dist * cos_a - det_offset * sin_a
-        det_y = detector_dist * sin_a + det_offset * cos_a
+        det_u_phys = (det_idx - det_center) * det_spacing + det_offset
+        det_x = detector_dist * cos_a - det_u_phys * sin_a
+        det_y = detector_dist * sin_a + det_u_phys * cos_a
 
         dir_x = det_x - source_x
         dir_y = det_y - source_y
@@ -1770,6 +1782,8 @@ def conebeam_forward_kernel(
     det_spacing_v: ti.f32,
     det_center_u: ti.f32,
     det_center_v: ti.f32,
+    det_offset_u: ti.f32,
+    det_offset_v: ti.f32,
     source_dist: ti.f32,
     detector_dist: ti.f32,
     step_size: ti.f32,
@@ -1796,8 +1810,8 @@ def conebeam_forward_kernel(
         source_y = -source_dist * sin_a
         source_z = 0.0
 
-        u_offset = (u_idx - det_center_u) * det_spacing_u
-        v_offset = (v_idx - det_center_v) * det_spacing_v
+        u_offset = (u_idx - det_center_u) * det_spacing_u + det_offset_u
+        v_offset = (v_idx - det_center_v) * det_spacing_v + det_offset_v
 
         det_x = detector_dist * cos_a - u_offset * sin_a
         det_y = detector_dist * sin_a + u_offset * cos_a
@@ -1878,6 +1892,8 @@ def conebeam_forward_joseph_kernel(
     det_spacing_v: ti.f32,
     det_center_u: ti.f32,
     det_center_v: ti.f32,
+    det_offset_u: ti.f32,
+    det_offset_v: ti.f32,
     source_dist: ti.f32,
     detector_dist: ti.f32,
     voxel_size_x: ti.f32,
@@ -1903,8 +1919,8 @@ def conebeam_forward_joseph_kernel(
         source_y = -source_dist * sin_a
         source_z = 0.0
 
-        u_offset = (u_idx - det_center_u) * det_spacing_u
-        v_offset = (v_idx - det_center_v) * det_spacing_v
+        u_offset = (u_idx - det_center_u) * det_spacing_u + det_offset_u
+        v_offset = (v_idx - det_center_v) * det_spacing_v + det_offset_v
 
         det_x = detector_dist * cos_a - u_offset * sin_a
         det_y = detector_dist * sin_a + u_offset * cos_a
@@ -1983,6 +1999,8 @@ def conebeam_backward_kernel(
     det_spacing_v: ti.f32,
     det_center_u: ti.f32,
     det_center_v: ti.f32,
+    det_offset_u: ti.f32,
+    det_offset_v: ti.f32,
     source_dist: ti.f32,
     detector_dist: ti.f32,
     voxel_size_x: ti.f32,
@@ -2047,10 +2065,11 @@ def conebeam_backward_kernel(
                         offset_x = intersect_x - det_center_x
                         offset_y = intersect_y - det_center_y
 
-                        u_pos = (
-                            -offset_x * sin_a + offset_y * cos_a
-                        ) / det_spacing_u + det_center_u
-                        v_pos = intersect_z / det_spacing_v + det_center_v
+                        u_phys = -offset_x * sin_a + offset_y * cos_a
+                        v_phys = intersect_z
+
+                        u_pos = (u_phys - det_offset_u) / det_spacing_u + det_center_u
+                        v_pos = (v_phys - det_offset_v) / det_spacing_v + det_center_v
 
                         if 0 <= u_pos < nu - 1 and 0 <= v_pos < nv - 1:
                             u0, v0 = int(ti.floor(u_pos)), int(ti.floor(v_pos))
@@ -2286,6 +2305,7 @@ class ParallelForwardFunction(Function):
                 angles_field,
                 geometry.detector_spacing,
                 geometry.detector_center,
+                geometry.detector_offset,
                 step_size,
                 geometry.pixel_size,
             )
@@ -2339,6 +2359,7 @@ class ParallelForwardFunction(Function):
                 angles_field,
                 geometry.detector_spacing,
                 geometry.detector_center,
+                geometry.detector_offset,
                 geometry.pixel_size,
             )
             grad_img_all[b] = image_field.to_numpy()
@@ -2454,6 +2475,7 @@ class ParallelBackwardFunction(Function):
                 angles_field,
                 geometry.detector_spacing,
                 geometry.detector_center,
+                geometry.detector_offset,
                 step_size,
                 geometry.pixel_size,
             )
@@ -2516,6 +2538,7 @@ class FanBeamForwardFunction(Function):
                 angles_field,
                 geometry.detector_spacing,
                 geometry.detector_center,
+                geometry.detector_offset,
                 geometry.source_distance,
                 geometry.detector_distance,
                 step_size,
@@ -2571,6 +2594,7 @@ class FanBeamForwardFunction(Function):
                 angles_field,
                 geometry.detector_spacing,
                 geometry.detector_center,
+                geometry.detector_offset,
                 geometry.source_distance,
                 geometry.detector_distance,
                 geometry.pixel_size,
@@ -2634,6 +2658,7 @@ class FanBeamBackwardFunction(Function):
                 angles_field,
                 geometry.detector_spacing,
                 geometry.detector_center,
+                geometry.detector_offset,
                 geometry.source_distance,
                 geometry.detector_distance,
                 geometry.pixel_size,
@@ -2690,6 +2715,7 @@ class FanBeamBackwardFunction(Function):
                 angles_field,
                 geometry.detector_spacing,
                 geometry.detector_center,
+                geometry.detector_offset,
                 geometry.source_distance,
                 geometry.detector_distance,
                 step_size,
@@ -2756,6 +2782,8 @@ class ConeBeamForwardFunction(Function):
                 geometry.detector_spacing[1],
                 geometry.detector_center[0],
                 geometry.detector_center[1],
+                geometry.detector_offset[0],
+                geometry.detector_offset[1],
                 geometry.source_distance,
                 geometry.detector_distance,
                 step_size,
@@ -2815,6 +2843,8 @@ class ConeBeamForwardFunction(Function):
                 geometry.detector_spacing[1],
                 geometry.detector_center[0],
                 geometry.detector_center[1],
+                geometry.detector_offset[0],
+                geometry.detector_offset[1],
                 geometry.source_distance,
                 geometry.detector_distance,
                 geometry.voxel_size[0],
@@ -2882,6 +2912,8 @@ class ConeBeamBackwardFunction(Function):
                 geometry.detector_spacing[1],
                 geometry.detector_center[0],
                 geometry.detector_center[1],
+                geometry.detector_offset[0],
+                geometry.detector_offset[1],
                 geometry.source_distance,
                 geometry.detector_distance,
                 geometry.voxel_size[0],
@@ -2942,6 +2974,8 @@ class ConeBeamBackwardFunction(Function):
                 geometry.detector_spacing[1],
                 geometry.detector_center[0],
                 geometry.detector_center[1],
+                geometry.detector_offset[0],
+                geometry.detector_offset[1],
                 geometry.source_distance,
                 geometry.detector_distance,
                 step_size,
@@ -3266,6 +3300,7 @@ class ParallelBeamProjector(ProjectionOperator):
                 angles_field,
                 self.geometry.detector_spacing,
                 self.geometry.detector_center,
+                self.geometry.detector_offset,
                 self.geometry.pixel_size,
             )
         else:
@@ -3275,6 +3310,7 @@ class ParallelBeamProjector(ProjectionOperator):
                 angles_field,
                 self.geometry.detector_spacing,
                 self.geometry.detector_center,
+                self.geometry.detector_offset,
                 self.step_size,
                 self.geometry.pixel_size,
             )
@@ -3321,6 +3357,7 @@ class ParallelBeamProjector(ProjectionOperator):
             angles_field,
             self.geometry.detector_spacing,
             self.geometry.detector_center,
+            self.geometry.detector_offset,
             self.geometry.pixel_size,
         )
         ti.sync()
@@ -3429,6 +3466,7 @@ class FanBeamProjector(ProjectionOperator):
                 angles_field,
                 self.geometry.detector_spacing,
                 self.geometry.detector_center,
+                self.geometry.detector_offset,
                 self.geometry.source_distance,
                 self.geometry.detector_distance,
                 self.geometry.pixel_size,
@@ -3440,6 +3478,7 @@ class FanBeamProjector(ProjectionOperator):
                 angles_field,
                 self.geometry.detector_spacing,
                 self.geometry.detector_center,
+                self.geometry.detector_offset,
                 self.geometry.source_distance,
                 self.geometry.detector_distance,
                 self.step_size,
@@ -3487,6 +3526,7 @@ class FanBeamProjector(ProjectionOperator):
             angles_field,
             self.geometry.detector_spacing,
             self.geometry.detector_center,
+            self.geometry.detector_offset,
             self.geometry.source_distance,
             self.geometry.detector_distance,
             self.geometry.pixel_size,
@@ -3636,6 +3676,8 @@ class ConeBeamProjector(ProjectionOperator):
                     self.geometry.detector_spacing[1],
                     self.geometry.detector_center[0],
                     self.geometry.detector_center[1],
+                    self.geometry.detector_offset[0],
+                    self.geometry.detector_offset[1],
                     self.geometry.source_distance,
                     self.geometry.detector_distance,
                     self.geometry.voxel_size[0],
@@ -3716,6 +3758,8 @@ class ConeBeamProjector(ProjectionOperator):
                     self.geometry.detector_spacing[1],
                     self.geometry.detector_center[0],
                     self.geometry.detector_center[1],
+                    self.geometry.detector_offset[0],
+                    self.geometry.detector_offset[1],
                     self.geometry.source_distance,
                     self.geometry.detector_distance,
                     self.geometry.voxel_size[0],
@@ -3731,6 +3775,8 @@ class ConeBeamProjector(ProjectionOperator):
                     self.geometry.detector_spacing[1],
                     self.geometry.detector_center[0],
                     self.geometry.detector_center[1],
+                    self.geometry.detector_offset[0],
+                    self.geometry.detector_offset[1],
                     self.geometry.source_distance,
                     self.geometry.detector_distance,
                     self.step_size,
@@ -3788,6 +3834,8 @@ class ConeBeamProjector(ProjectionOperator):
                 self.geometry.detector_spacing[1],
                 self.geometry.detector_center[0],
                 self.geometry.detector_center[1],
+                self.geometry.detector_offset[0],
+                self.geometry.detector_offset[1],
                 self.geometry.source_distance,
                 self.geometry.detector_distance,
                 self.geometry.voxel_size[0],
@@ -3984,11 +4032,13 @@ class RedundancyWeighter:
             det_center = geometry.detector_center
             det_spacing = geometry.detector_spacing
             sid = geometry.source_distance + geometry.detector_distance
+            offset_u = geometry.detector_offset
         elif isinstance(geometry, ConeBeamGeometry):
             n_det_u = geometry.detector_size[0]
             det_center = geometry.detector_center[0]
             det_spacing = geometry.detector_spacing[0]
             sid = geometry.source_distance + geometry.detector_distance
+            offset_u = geometry.detector_offset[0]
         else:
             raise TypeError("Unsupported geometry type for redundancy weighting.")
 
@@ -4012,7 +4062,7 @@ class RedundancyWeighter:
         u = (
             torch.arange(n_det_u, device=device, dtype=compute_dtype)
             - torch.tensor(det_center, device=device, dtype=compute_dtype)
-        ) * det_spacing
+        ) * det_spacing + torch.tensor(offset_u, device=device, dtype=compute_dtype)
         sid_tensor = torch.tensor(sid, device=device, dtype=compute_dtype)
         gamma = torch.atan(u / sid_tensor)
 
@@ -4099,13 +4149,14 @@ class FanBeamFilter(nn.Module):
         n_det: int,
         det_center: float,
         det_spacing: float,
+        det_offset: float,
         source_dist: float,
         detector_dist: float,
         device: torch.device,
     ) -> torch.Tensor:
         """计算扇形束余弦权重 cos(γ)"""
         # 探测器坐标（物理单位）
-        u = (torch.arange(n_det, device=device) - det_center) * det_spacing
+        u = (torch.arange(n_det, device=device) - det_center) * det_spacing + det_offset
 
         # 扇角 γ = arctan(u / SID)
         SID = source_dist + detector_dist
@@ -4162,7 +4213,7 @@ class FanBeamFilter(nn.Module):
 
         # ✅ 第一步：cos(γ) 加权
         cos_weight = self._compute_cosine_weight(
-            U, det_center, det_spacing, source_dist, detector_dist, device
+            U, det_center, det_spacing, geometry.detector_offset, source_dist, detector_dist, device
         )  # shape: [U]
         weighted_sino = sino_torch * cos_weight  # 广播到 [B,C,A,U]
 
@@ -4236,14 +4287,16 @@ class FDKFilter(nn.Module):
         det_center_v: float,
         det_spacing_u: float,
         det_spacing_v: float,
+        det_offset_u: float,
+        det_offset_v: float,
         source_dist: float,
         detector_dist: float,
         device: torch.device,
     ) -> torch.Tensor:
         """计算 FDK 余弦权重"""
         SID = source_dist + detector_dist
-        u_coords = (torch.arange(nu, device=device) - det_center_u) * det_spacing_u
-        v_coords = (torch.arange(nv, device=device) - det_center_v) * det_spacing_v
+        u_coords = (torch.arange(nu, device=device) - det_center_u) * det_spacing_u + det_offset_u
+        v_coords = (torch.arange(nv, device=device) - det_center_v) * det_spacing_v + det_offset_v
         u_grid, v_grid = torch.meshgrid(u_coords, v_coords, indexing="ij")
         # 标准 FDK 预加权：cos(theta) = SID / sqrt(SID^2 + u^2 + v^2)
         weight = SID / torch.sqrt(SID**2 + u_grid**2 + v_grid**2)
@@ -4483,6 +4536,8 @@ class FDKFilter(nn.Module):
             det_center_v,
             det_spacing_u,
             det_spacing_v,
+            geometry.detector_offset[0],
+            geometry.detector_offset[1],
             source_dist,
             detector_dist,
             device,
