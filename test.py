@@ -209,8 +209,8 @@ def test_conebeam_fdk_no_grad():
         n_angles=965,  # ✅ 1.2× Nyquist
         detector_size=(1152, 1152),  # ✅ 1.5× 体素（考虑放大）
         detector_spacing=(0.11, 0.11),  # ✅ 匹配投影体素
-        source_distance=1200.0,  # ✅ 增大距离
-        detector_distance=1200.0,  # ✅ 降低锥角
+        source_distance=600.0,  # ✅ 增大距离
+        detector_distance=400.0,  # ✅ 降低锥角
         voxel_size=(42 / 512, 42 / 512, 42 / 512),
         unit="mm",
         angle_range=(0, np.pi * 3 / 2),
