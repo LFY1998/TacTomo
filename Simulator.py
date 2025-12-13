@@ -1995,6 +1995,224 @@ def conebeam_forward_joseph_kernel(
         projection[angle_idx, u_idx, v_idx] = sum_val
 
 
+# ==================== ConeBeam Torch/Taichi Ndarray Fast Path ====================
+
+
+@ti.kernel
+def conebeam_forward_ndarray_step_kernel(
+    volume: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    projection: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
+    sin_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
+    det_spacing_u: ti.f32,
+    det_spacing_v: ti.f32,
+    det_center_u: ti.f32,
+    det_center_v: ti.f32,
+    det_offset_u: ti.f32,
+    det_offset_v: ti.f32,
+    source_dist: ti.f32,
+    detector_dist: ti.f32,
+    step_size: ti.f32,
+    voxel_size_x: ti.f32,
+    voxel_size_y: ti.f32,
+    voxel_size_z: ti.f32,
+):
+    """锥束前向投影（step），torch CUDA 张量直连 Taichi ndarray。"""
+    n_angles = cos_angles.shape[0]
+    nu, nv = projection.shape[1], projection.shape[2]
+    nx, ny, nz = volume.shape[0], volume.shape[1], volume.shape[2]
+    half_x = (nx - 1) * voxel_size_x * 0.5
+    half_y = (ny - 1) * voxel_size_y * 0.5
+    half_z = (nz - 1) * voxel_size_z * 0.5
+    center_x = (nx - 1) * 0.5
+    center_y = (ny - 1) * 0.5
+    center_z = (nz - 1) * 0.5
+
+    ti.loop_config(block_dim=256)
+    for angle_idx, u_idx, v_idx in ti.ndrange(n_angles, nu, nv):
+        cos_a = cos_angles[angle_idx]
+        sin_a = sin_angles[angle_idx]
+
+        source_x = -source_dist * cos_a
+        source_y = -source_dist * sin_a
+        source_z = 0.0
+
+        u_offset = (u_idx - det_center_u) * det_spacing_u + det_offset_u
+        v_offset = (v_idx - det_center_v) * det_spacing_v + det_offset_v
+
+        det_x = detector_dist * cos_a - u_offset * sin_a
+        det_y = detector_dist * sin_a + u_offset * cos_a
+        det_z = v_offset
+
+        ray_dir_x = det_x - source_x
+        ray_dir_y = det_y - source_y
+        ray_dir_z = det_z - source_z
+        ray_length = ti.sqrt(ray_dir_x * ray_dir_x + ray_dir_y * ray_dir_y + ray_dir_z * ray_dir_z)
+        ray_dir_x /= ray_length
+        ray_dir_y /= ray_length
+        ray_dir_z /= ray_length
+
+        t_min, t_max = 0.0, ray_length
+
+        if ti.abs(ray_dir_x) > 1e-6:
+            t1 = (-half_x - source_x) / ray_dir_x
+            t2 = (half_x - source_x) / ray_dir_x
+            t_min = ti.max(t_min, ti.min(t1, t2))
+            t_max = ti.min(t_max, ti.max(t1, t2))
+
+        if ti.abs(ray_dir_y) > 1e-6:
+            t1 = (-half_y - source_y) / ray_dir_y
+            t2 = (half_y - source_y) / ray_dir_y
+            t_min = ti.max(t_min, ti.min(t1, t2))
+            t_max = ti.min(t_max, ti.max(t1, t2))
+
+        if ti.abs(ray_dir_z) > 1e-6:
+            t1 = (-half_z - source_z) / ray_dir_z
+            t2 = (half_z - source_z) / ray_dir_z
+            t_min = ti.max(t_min, ti.min(t1, t2))
+            t_max = ti.min(t_max, ti.max(t1, t2))
+
+        sum_val = 0.0
+        if t_min < t_max:
+            n_steps = int(ti.ceil((t_max - t_min) / step_size))
+            for step in range(n_steps):
+                s = t_min + (step + 0.5) * step_size
+                if s >= t_max:
+                    break
+
+                x_phys = source_x + s * ray_dir_x
+                y_phys = source_y + s * ray_dir_y
+                z_phys = source_z + s * ray_dir_z
+
+                x = x_phys / voxel_size_x + center_x
+                y = y_phys / voxel_size_y + center_y
+                z = z_phys / voxel_size_z + center_z
+
+                if 0 <= x < nx - 1 and 0 <= y < ny - 1 and 0 <= z < nz - 1:
+                    x0, y0, z0 = int(ti.floor(x)), int(ti.floor(y)), int(ti.floor(z))
+                    fx, fy, fz = x - x0, y - y0, z - z0
+
+                    v = (
+                        volume[x0, y0, z0] * (1 - fx) * (1 - fy) * (1 - fz)
+                        + volume[x0 + 1, y0, z0] * fx * (1 - fy) * (1 - fz)
+                        + volume[x0, y0 + 1, z0] * (1 - fx) * fy * (1 - fz)
+                        + volume[x0, y0, z0 + 1] * (1 - fx) * (1 - fy) * fz
+                        + volume[x0 + 1, y0 + 1, z0] * fx * fy * (1 - fz)
+                        + volume[x0 + 1, y0, z0 + 1] * fx * (1 - fy) * fz
+                        + volume[x0, y0 + 1, z0 + 1] * (1 - fx) * fy * fz
+                        + volume[x0 + 1, y0 + 1, z0 + 1] * fx * fy * fz
+                    )
+                    sum_val += v
+
+        projection[angle_idx, u_idx, v_idx] = sum_val * step_size
+
+
+@ti.kernel
+def conebeam_forward_ndarray_joseph_kernel(
+    volume: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    projection: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
+    sin_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
+    det_spacing_u: ti.f32,
+    det_spacing_v: ti.f32,
+    det_center_u: ti.f32,
+    det_center_v: ti.f32,
+    det_offset_u: ti.f32,
+    det_offset_v: ti.f32,
+    source_dist: ti.f32,
+    detector_dist: ti.f32,
+    voxel_size_x: ti.f32,
+    voxel_size_y: ti.f32,
+    voxel_size_z: ti.f32,
+):
+    """锥束前向投影（Joseph），torch CUDA 张量直连 Taichi ndarray。"""
+    n_angles = cos_angles.shape[0]
+    nu, nv = projection.shape[1], projection.shape[2]
+    nx, ny, nz = volume.shape[0], volume.shape[1], volume.shape[2]
+    half_x = (nx - 1) * voxel_size_x * 0.5
+    half_y = (ny - 1) * voxel_size_y * 0.5
+    half_z = (nz - 1) * voxel_size_z * 0.5
+    center_x = (nx - 1) * 0.5
+    center_y = (ny - 1) * 0.5
+    center_z = (nz - 1) * 0.5
+
+    ti.loop_config(block_dim=256)
+    for angle_idx, u_idx, v_idx in ti.ndrange(n_angles, nu, nv):
+        cos_a = cos_angles[angle_idx]
+        sin_a = sin_angles[angle_idx]
+
+        source_x = -source_dist * cos_a
+        source_y = -source_dist * sin_a
+        source_z = 0.0
+
+        u_offset = (u_idx - det_center_u) * det_spacing_u + det_offset_u
+        v_offset = (v_idx - det_center_v) * det_spacing_v + det_offset_v
+
+        det_x = detector_dist * cos_a - u_offset * sin_a
+        det_y = detector_dist * sin_a + u_offset * cos_a
+        det_z = v_offset
+
+        dir_x = det_x - source_x
+        dir_y = det_y - source_y
+        dir_z = det_z - source_z
+        ray_len = ti.sqrt(dir_x * dir_x + dir_y * dir_y + dir_z * dir_z)
+        dir_x /= ray_len
+        dir_y /= ray_len
+        dir_z /= ray_len
+
+        t_min = 0.0
+        t_max = ray_len
+
+        if ti.abs(dir_x) > 1e-6:
+            tx1 = (-half_x - source_x) / dir_x
+            tx2 = (half_x - source_x) / dir_x
+            t_min = ti.max(t_min, ti.min(tx1, tx2))
+            t_max = ti.min(t_max, ti.max(tx1, tx2))
+        else:
+            if ti.abs(source_x) > half_x:
+                t_min, t_max = INF, -INF
+
+        if ti.abs(dir_y) > 1e-6:
+            ty1 = (-half_y - source_y) / dir_y
+            ty2 = (half_y - source_y) / dir_y
+            t_min = ti.max(t_min, ti.min(ty1, ty2))
+            t_max = ti.min(t_max, ti.max(ty1, ty2))
+        else:
+            if ti.abs(source_y) > half_y:
+                t_min, t_max = INF, -INF
+
+        if ti.abs(dir_z) > 1e-6:
+            tz1 = (-half_z - source_z) / dir_z
+            tz2 = (half_z - source_z) / dir_z
+            t_min = ti.max(t_min, ti.min(tz1, tz2))
+            t_max = ti.min(t_max, ti.max(tz1, tz2))
+        else:
+            if ti.abs(source_z) > half_z:
+                t_min, t_max = INF, -INF
+
+        sum_val = 0.0
+        if t_min < t_max:
+            sum_val = joseph_integrate_3d(
+                volume,
+                voxel_size_x,
+                voxel_size_y,
+                voxel_size_z,
+                center_x,
+                center_y,
+                center_z,
+                source_x,
+                source_y,
+                source_z,
+                dir_x,
+                dir_y,
+                dir_z,
+                t_min,
+                t_max,
+            )
+
+        projection[angle_idx, u_idx, v_idx] = sum_val
+
+
 # ==================== 完全替换 conebeam_backward_kernel ====================
 
 
@@ -2019,14 +2237,14 @@ def conebeam_backward_kernel(
     n_angles = angles.shape[0]
     nu, nv = projection.shape[1], projection.shape[2]
     nx, ny, nz = volume.shape
-    half_x = (nx - 1) * voxel_size_x * 0.5
-    half_y = (ny - 1) * voxel_size_y * 0.5
-    half_z = (nz - 1) * voxel_size_z * 0.5
     center_x = (nx - 1) * 0.5
     center_y = (ny - 1) * 0.5
     center_z = (nz - 1) * 0.5
 
     SID = source_dist + detector_dist
+    angle_range = ti.abs(angles[n_angles - 1] - angles[0])
+    magnification = SID / source_dist
+    normalization_factor = angle_range / (magnification * (n_angles - 1))
 
     for x, y, z in ti.ndrange(nx, ny, nz):
         sum_val = 0.0
@@ -2037,69 +2255,115 @@ def conebeam_backward_kernel(
 
         for angle_idx in range(n_angles):
             angle = angles[angle_idx]
-            cos_a, sin_a = ti.cos(angle), ti.sin(angle)
+            cos_a = ti.cos(angle)
+            sin_a = ti.sin(angle)
 
-            source_x = -source_dist * cos_a
-            source_y = -source_dist * sin_a
-            source_z = 0.0
+            # 圆轨迹 + 平板探测器的闭式映射（比“射线-平面求交”更快）
+            # 旋转坐标系：Xr=径向，Yr=切向
+            Xr = voxel_x * cos_a + voxel_y * sin_a
+            Yr = -voxel_x * sin_a + voxel_y * cos_a
 
-            dx = voxel_x - source_x
-            dy = voxel_y - source_y
-            dz = voxel_z - source_z
+            # U = source_dist + Xr（等价于旧实现里的 dx*cos + dy*sin）
+            U = source_dist + Xr
+            if U > 1e-6:
+                s = SID / U  # 放大比例
+                u_phys = Yr * s
+                v_phys = voxel_z * s
 
-            ray_length = ti.sqrt(dx**2 + dy**2 + dz**2)
-            U = dx * cos_a + dy * sin_a
-            if ray_length > 1e-6:
-                ray_dir_x = dx / ray_length
-                ray_dir_y = dy / ray_length
-                ray_dir_z = dz / ray_length
+                u_pos = (u_phys - det_offset_u) / det_spacing_u + det_center_u
+                v_pos = (v_phys - det_offset_v) / det_spacing_v + det_center_v
 
-                # 计算探测器交点
-                det_center_x = detector_dist * cos_a
-                det_center_y = detector_dist * sin_a
+                if 0 <= u_pos < nu - 1 and 0 <= v_pos < nv - 1:
+                    u0, v0 = int(ti.floor(u_pos)), int(ti.floor(v_pos))
+                    fu, fv = u_pos - u0, v_pos - v0
 
-                numerator = (det_center_x - source_x) * cos_a + (
-                    det_center_y - source_y
-                ) * sin_a
-                denominator = ray_dir_x * cos_a + ray_dir_y * sin_a
+                    p = (
+                        projection[angle_idx, u0, v0] * (1 - fu) * (1 - fv)
+                        + projection[angle_idx, u0 + 1, v0] * fu * (1 - fv)
+                        + projection[angle_idx, u0, v0 + 1] * (1 - fu) * fv
+                        + projection[angle_idx, u0 + 1, v0 + 1] * fu * fv
+                    )
 
-                if ti.abs(denominator) > 1e-6:
-                    t = numerator / denominator
-                    if t > 0:
-                        intersect_x = source_x + t * ray_dir_x
-                        intersect_y = source_y + t * ray_dir_y
-                        intersect_z = source_z + t * ray_dir_z
-
-                        offset_x = intersect_x - det_center_x
-                        offset_y = intersect_y - det_center_y
-
-                        u_phys = -offset_x * sin_a + offset_y * cos_a
-                        v_phys = intersect_z
-
-                        u_pos = (u_phys - det_offset_u) / det_spacing_u + det_center_u
-                        v_pos = (v_phys - det_offset_v) / det_spacing_v + det_center_v
-
-                        if 0 <= u_pos < nu - 1 and 0 <= v_pos < nv - 1:
-                            u0, v0 = int(ti.floor(u_pos)), int(ti.floor(v_pos))
-                            fu, fv = u_pos - u0, v_pos - v0
-
-                            p = (
-                                projection[angle_idx, u0, v0] * (1 - fu) * (1 - fv)
-                                + projection[angle_idx, u0 + 1, v0] * fu * (1 - fv)
-                                + projection[angle_idx, u0, v0 + 1] * (1 - fu) * fv
-                                + projection[angle_idx, u0 + 1, v0 + 1] * fu * fv
-                            )
-
-                            # ✅ FDK 标准权重：距离平方反比
-                            distance_weight = (SID / U) ** 2
-                            sum_val += p * distance_weight
-
-        angle_range =  ti.abs(angles[n_angles-1] - angles[0])
-        # 用几何放大因子替代经验常数 2：当 source_distance == detector_distance 时 magnification≈2
-        magnification = SID / source_dist
-        normalization_factor = angle_range / (magnification * (n_angles - 1))
+                    # FDK 标准权重：距离平方反比（s^2）
+                    sum_val += p * (s * s)
 
         volume[x, y, z] = sum_val * normalization_factor
+
+
+@ti.kernel
+def conebeam_backward_add_fast_ndarray(
+    projection: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    volume: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
+    sin_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
+    det_spacing_u: ti.f32,
+    det_spacing_v: ti.f32,
+    det_center_u: ti.f32,
+    det_center_v: ti.f32,
+    det_offset_u: ti.f32,
+    det_offset_v: ti.f32,
+    source_dist: ti.f32,
+    detector_dist: ti.f32,
+    voxel_size_x: ti.f32,
+    voxel_size_y: ti.f32,
+    voxel_size_z: ti.f32,
+    normalization_factor: ti.f32,
+):
+    """
+    锥束后向投影（高速版，直接写入/累加外部 ndarray）。
+
+    设计目标：
+    - 避免 Ti field / FieldsBuilder 的反复创建与销毁
+    - 避免 torch<->numpy 往返拷贝
+    - 使用圆轨迹几何的闭式映射，减少每角度计算量
+    """
+    n_angles = cos_angles.shape[0]
+    nu, nv = projection.shape[1], projection.shape[2]
+    nx, ny, nz = volume.shape[0], volume.shape[1], volume.shape[2]
+    center_x = (nx - 1) * 0.5
+    center_y = (ny - 1) * 0.5
+    center_z = (nz - 1) * 0.5
+
+    SID = source_dist + detector_dist
+
+    # GPU: 用较大的 block_dim 提升吞吐（Taichi 会自行做线性化映射）
+    ti.loop_config(block_dim=256)
+    for x, y, z in ti.ndrange(nx, ny, nz):
+        voxel_x = (x - center_x) * voxel_size_x
+        voxel_y = (y - center_y) * voxel_size_y
+        voxel_z = (z - center_z) * voxel_size_z
+
+        sum_val = 0.0
+        for angle_idx in range(n_angles):
+            cos_a = cos_angles[angle_idx]
+            sin_a = sin_angles[angle_idx]
+
+            Xr = voxel_x * cos_a + voxel_y * sin_a
+            Yr = -voxel_x * sin_a + voxel_y * cos_a
+
+            U = source_dist + Xr
+            if U > 1e-6:
+                s = SID / U
+                u_phys = Yr * s
+                v_phys = voxel_z * s
+
+                u_pos = (u_phys - det_offset_u) / det_spacing_u + det_center_u
+                v_pos = (v_phys - det_offset_v) / det_spacing_v + det_center_v
+
+                if 0 <= u_pos < nu - 1 and 0 <= v_pos < nv - 1:
+                    u0, v0 = int(ti.floor(u_pos)), int(ti.floor(v_pos))
+                    fu, fv = u_pos - u0, v_pos - v0
+
+                    p = (
+                        projection[angle_idx, u0, v0] * (1 - fu) * (1 - fv)
+                        + projection[angle_idx, u0 + 1, v0] * fu * (1 - fv)
+                        + projection[angle_idx, u0, v0 + 1] * (1 - fu) * fv
+                        + projection[angle_idx, u0 + 1, v0 + 1] * fu * fv
+                    )
+                    sum_val += p * (s * s)
+
+        # 直接累加到外部 volume（用于分块角度时多次调用）
+        volume[x, y, z] += sum_val * normalization_factor
 
 
 # ==================== Field Manager (With Caching) ====================
@@ -2200,8 +2464,10 @@ class TaichiFieldManager:
     @classmethod
     def set_cache_mode(cls, enabled: bool):
         """设置缓存模式"""
+        prev = cls._cache_enabled
         cls._cache_enabled = enabled
-        if not enabled:
+        # 仅在“从启用 -> 禁用”时清空，避免重复 clear 导致性能损失
+        if prev and (not enabled):
             cls.clear_cache()
 
 
@@ -3026,10 +3292,31 @@ class ProjectionOperator(ABC, nn.Module):
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.device = device
 
-        self.register_buffer("angles", torch.from_numpy(geometry.angles))
+        # angles：torch backend 下放到 self.device（便于 Taichi ndarray 直连 / 避免频繁 H2D）
+        angles_t = torch.from_numpy(geometry.angles).float()
+        if self.backend == "torch":
+            angles_t = angles_t.to(self.device)
+        else:
+            angles_t = angles_t.cpu()
+        self.register_buffer("angles", angles_t)
 
-        # 根据梯度模式设置缓存
-        TaichiFieldManager.set_cache_mode(not grad_enabled)
+        # ConeBeam：预存 sin/cos，避免 kernel 内部重复三角函数（对大规模 backprojection 影响显著）
+        if isinstance(self.geometry, ConeBeamGeometry):
+            self.register_buffer("angles_cos", torch.cos(self.angles))
+            self.register_buffer("angles_sin", torch.sin(self.angles))
+
+        # 配置 Taichi field 缓存：
+        # - 梯度模式：禁用（避免 Autograd/线程限制与显存波动）
+        # - ConeBeam：默认禁用（field 体积巨大，易 OOM；常用路径走 ti.ndarray 直连不需要缓存）
+        # - 其他 2D 几何：默认启用（field 小且复用收益明显）
+        if grad_enabled:
+            TaichiFieldManager.set_cache_mode(False)
+        elif isinstance(self.geometry, ConeBeamGeometry):
+            TaichiFieldManager.set_cache_mode(False)
+        elif isinstance(self.geometry, (ParallelBeamGeometry, FanBeamGeometry)):
+            TaichiFieldManager.set_cache_mode(True)
+        else:
+            TaichiFieldManager.set_cache_mode(False)
 
         if grad_enabled and ray_mode != "step":
             raise ValueError("Gradient mode currently仅支持步进法（ray_mode='step'）。")
@@ -3583,7 +3870,12 @@ class ConeBeamProjector(ProjectionOperator):
         return self._restore_output(projection_t, meta)
 
     def backward_project(self, projection: TensorType) -> TensorType:
-        """后向投影（严格维度约定 + 支持 batch，内部仍用角度分块避免显存峰值）"""
+        """后向投影（严格维度约定 + 支持 batch）。
+
+        性能关键点（ConeBeam/FDK 常用路径）：
+        - torch CUDA 张量 -> Taichi kernel 直连（ti.ndarray），避免 CPU<->GPU 往返与重复显存占用
+        - 使用闭式几何映射 + 预存 sin/cos，减少每角度开销
+        """
         projection_t, meta = self._prepare_sinogram_input(projection)  # [B,1,A,U,V]
         B = projection_t.shape[0]
 
@@ -3592,16 +3884,90 @@ class ConeBeamProjector(ProjectionOperator):
                 projection_t, self.angles, self.geometry, self.step_size
             )  # [B,1,H,W,L]
         else:
-            proj_np_all = projection_t.detach().cpu().numpy()[:, 0]  # [B,A,U,V]
-            vol_list = [
-                self._backward_no_grad_chunked(proj_np_all[b]) for b in range(B)
-            ]
-            volume_np = np.stack(vol_list, axis=0)  # [B,H,W,L]
-            volume_t = torch.from_numpy(volume_np).unsqueeze(1)  # [B,1,H,W,L]
-            if self.backend == "torch":
-                volume_t = volume_t.to(meta["device"])
+            # ✅ 常用/推荐：torch+CUDA 直连 Taichi（不额外分配 taichi field）
+            if self.backend == "torch" and projection_t.device.type == "cuda":
+                vol_list = [
+                    self._backward_no_grad_torch_fast(projection_t[b, 0])
+                    for b in range(B)
+                ]  # each: [nx,ny,nz] on CUDA
+                volume_t = torch.stack(vol_list, dim=0).unsqueeze(1)  # [B,1,nx,ny,nz]
+            else:
+                # 兜底：保持旧逻辑（会发生 H2D/D2H 往返，速度较慢）
+                proj_np_all = projection_t.detach().cpu().numpy()[:, 0]  # [B,A,U,V]
+                vol_list = [
+                    self._backward_no_grad_chunked(proj_np_all[b]) for b in range(B)
+                ]
+                volume_np = np.stack(vol_list, axis=0)  # [B,H,W,L]
+                volume_t = torch.from_numpy(volume_np).unsqueeze(1)  # [B,1,H,W,L]
+                if self.backend == "torch":
+                    volume_t = volume_t.to(meta["device"])
 
         return self._restore_output(volume_t, meta)
+
+    def _compute_backprojection_normalization_factor(self) -> float:
+        """计算 ConeBeam FDK 后向投影的全局归一化系数（与 kernel 内实现一致）。"""
+        angles = self.geometry.angles
+        n_angles = int(len(angles))
+        if n_angles < 2:
+            return 0.0
+        angle_range = float(abs(angles[-1] - angles[0]))
+        SID = float(self.geometry.source_distance + self.geometry.detector_distance)
+        magnification = SID / float(self.geometry.source_distance)
+        return angle_range / (magnification * (n_angles - 1))
+
+    def _backward_no_grad_torch_fast(self, proj_auv: torch.Tensor) -> torch.Tensor:
+        """
+        torch CUDA -> Taichi ndarray 直连的后向投影（FDK）。
+
+        Args:
+            proj_auv: shape [A,U,V]，torch.float32，device=cuda
+
+        Returns:
+            volume_xyz: shape [nx,ny,nz]，torch.float32，device=cuda
+        """
+        if proj_auv.dtype != torch.float32:
+            proj_auv = proj_auv.float()
+        if not proj_auv.is_contiguous():
+            proj_auv = proj_auv.contiguous()
+
+        nx, ny, nz = self.geometry.volume_size
+        volume_xyz = torch.zeros(
+            (nx, ny, nz), device=proj_auv.device, dtype=torch.float32
+        )
+
+        # 小张量：允许按需 to(device)（避免多 GPU/CPU 情况下 device 不一致）
+        cos_angles = self.angles_cos.to(proj_auv.device)
+        sin_angles = self.angles_sin.to(proj_auv.device)
+        norm = float(self._compute_backprojection_normalization_factor())
+
+        try:
+            conebeam_backward_add_fast_ndarray(
+                proj_auv,
+                volume_xyz,
+                cos_angles,
+                sin_angles,
+                float(self.geometry.detector_spacing[0]),
+                float(self.geometry.detector_spacing[1]),
+                float(self.geometry.detector_center[0]),
+                float(self.geometry.detector_center[1]),
+                float(self.geometry.detector_offset[0]),
+                float(self.geometry.detector_offset[1]),
+                float(self.geometry.source_distance),
+                float(self.geometry.detector_distance),
+                float(self.geometry.voxel_size[0]),
+                float(self.geometry.voxel_size[1]),
+                float(self.geometry.voxel_size[2]),
+                norm,
+            )
+            ti.sync()
+            return volume_xyz
+        except Exception as e:
+            warnings.warn(
+                f"[ConeBeamProjector] Taichi ndarray 直连失败，回退到慢速 field 实现：{e}",
+                RuntimeWarning,
+            )
+            vol_np = self._backward_no_grad_chunked(proj_auv.detach().cpu().numpy())
+            return torch.from_numpy(vol_np).to(proj_auv.device)
 
     def _backward_no_grad_chunked(
         self, proj_np: np.ndarray, n_angle_chunks: int = 8
@@ -3714,9 +4080,6 @@ class ConeBeamProjector(ProjectionOperator):
 
                 # ✅ 强制同步和清理
                 ti.sync()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                    torch.cuda.synchronize()
 
                 # 强制垃圾回收
                 import gc
@@ -3733,6 +4096,70 @@ class ConeBeamProjector(ProjectionOperator):
     def _forward_no_grad(
         self, volume_np: Union[np.ndarray, torch.Tensor]
     ) -> Union[np.ndarray, torch.Tensor]:
+        # ✅ fast path: torch CUDA 张量直连 Taichi ndarray（避免额外 ti.field 分配/拷贝）
+        if isinstance(volume_np, torch.Tensor) and volume_np.device.type == "cuda":
+            vol = volume_np
+            if vol.dtype != torch.float32:
+                vol = vol.float()
+            if not vol.is_contiguous():
+                vol = vol.contiguous()
+
+            n_angles = int(self.geometry.n_angles)
+            nu, nv = self.geometry.detector_size
+            proj_auv = torch.empty(
+                (n_angles, nu, nv), device=vol.device, dtype=torch.float32
+            )
+
+            cos_angles = self.angles_cos.to(vol.device)
+            sin_angles = self.angles_sin.to(vol.device)
+
+            try:
+                if self.ray_mode == "joseph":
+                    conebeam_forward_ndarray_joseph_kernel(
+                        vol,
+                        proj_auv,
+                        cos_angles,
+                        sin_angles,
+                        float(self.geometry.detector_spacing[0]),
+                        float(self.geometry.detector_spacing[1]),
+                        float(self.geometry.detector_center[0]),
+                        float(self.geometry.detector_center[1]),
+                        float(self.geometry.detector_offset[0]),
+                        float(self.geometry.detector_offset[1]),
+                        float(self.geometry.source_distance),
+                        float(self.geometry.detector_distance),
+                        float(self.geometry.voxel_size[0]),
+                        float(self.geometry.voxel_size[1]),
+                        float(self.geometry.voxel_size[2]),
+                    )
+                else:
+                    conebeam_forward_ndarray_step_kernel(
+                        vol,
+                        proj_auv,
+                        cos_angles,
+                        sin_angles,
+                        float(self.geometry.detector_spacing[0]),
+                        float(self.geometry.detector_spacing[1]),
+                        float(self.geometry.detector_center[0]),
+                        float(self.geometry.detector_center[1]),
+                        float(self.geometry.detector_offset[0]),
+                        float(self.geometry.detector_offset[1]),
+                        float(self.geometry.source_distance),
+                        float(self.geometry.detector_distance),
+                        float(self.step_size),
+                        float(self.geometry.voxel_size[0]),
+                        float(self.geometry.voxel_size[1]),
+                        float(self.geometry.voxel_size[2]),
+                    )
+
+                ti.sync()
+                return proj_auv
+            except Exception as e:
+                warnings.warn(
+                    f"[ConeBeamProjector] forward ndarray 直连失败，回退到慢速 field 实现：{e}",
+                    RuntimeWarning,
+                )
+
         nx, ny, nz = int(volume_np.shape[0]), int(volume_np.shape[1]), int(volume_np.shape[2])
         n_angles = self.geometry.n_angles
         nu, nv = self.geometry.detector_size
@@ -4256,11 +4683,13 @@ class FDKFilter(nn.Module):
         filter_type: FilterType = FilterType.RAMP,
         backend: Backend = "torch",
         memory_margin: float = 0.5,
+        aggressive_cuda_cache_clear: bool = False,
     ):  # ✅ 增加到 50% 安全边际
         super().__init__()
         self.filter_type = filter_type
         self.backend = backend
         self.memory_margin = memory_margin
+        self.aggressive_cuda_cache_clear = aggressive_cuda_cache_clear
         self._cache = {}
 
     def _create_filter_kernel(
@@ -4531,8 +4960,8 @@ class FDKFilter(nn.Module):
             proj_torch.mul_(redundancy_weights)
         del redundancy_weights
 
-        # 清理显存
-        if device.type == "cuda":
+        # 可选：清理显存缓存（会显著降低速度，默认关闭）
+        if self.aggressive_cuda_cache_clear and device.type == "cuda":
             torch.cuda.empty_cache()
             torch.cuda.synchronize()
 
@@ -4624,7 +5053,7 @@ class FDKFilter(nn.Module):
 
             # 立即清理
             del chunk, chunk_reshaped, filtered_chunk
-            if device.type == "cuda":
+            if self.aggressive_cuda_cache_clear and device.type == "cuda":
                 torch.cuda.empty_cache()
 
         if squeeze_mode == "bc":
