@@ -22,18 +22,18 @@
 在 `Simulator.py` 中新增并接入 Parallel/Fan 的 ndarray kernel：
 
 - Parallel：
-  - `parallel_forward_ndarray_step_kernel`
-  - `parallel_forward_ndarray_joseph_kernel`
-  - `parallel_backward_ndarray_kernel`
+  - `parallel_forward_step_kernel`
+  - `parallel_forward_joseph_kernel`
+  - `parallel_backward_kernel`
 - Fan：
-  - `fanbeam_forward_ndarray_step_kernel`
-  - `fanbeam_forward_ndarray_joseph_kernel`
-  - `fanbeam_backward_ndarray_kernel`
+  - `fanbeam_forward_step_kernel`
+  - `fanbeam_forward_joseph_kernel`
+  - `fanbeam_backward_kernel`
 
 对应在 `ParallelBeamProjector._forward_no_grad/_backward_no_grad` 与 `FanBeamProjector._forward_no_grad/_backward_no_grad` 中加入：
 
-- 当输入为 `torch.Tensor` 且 `device.type == "cuda"` 时，优先走 ndarray 直连；
-- 若 Taichi ndarray 互操作在用户环境中失败（版本/驱动/初始化问题），自动 `warnings.warn` 并回退到原 `ti.field` 路径。
+- 主路径统一走 `ti.types.ndarray` 直连（torch CUDA/CPU 都可用；CUDA 下收益最大）；
+- 不再维护/依赖 `ti.field` 路径与 field 缓存，避免生命周期与 OOM 风险。
 
 这样可避免：
 - 额外的 `ti.field` 分配与 SNodeTree 初始化；
@@ -78,10 +78,9 @@ Parallel/Fan 的 ndarray backprojection 直接使用缓存的角度归一化系�
 
 2. **更不容易 OOM**
    - ndarray 直连路径不引入“同尺寸额外拷贝”（输入输出都在 torch CUDA Tensor 内完成）；
-   - 避免因 field 缓存策略不当造成的显存累积（Parallel/Fan 的 field 缓存仍保留为 fallback，且 key 固定可复用）。
+   - 避免因 field 缓存策略不当造成的显存累积（主路径不再依赖 field 缓存）。
 
 ## 使用建议
-- 在 **torch+CUDA** 工作流下：默认会命中 ndarray 直连路径（更快、更稳）。
-- 若你需要在 CPU 或 numpy backend 上跑：仍会走原 field 路径（功能保持一致）。
-- 若遇到环境兼容性导致 ndarray 直连失败：会自动回退，不影响保证可用性；此时建议检查 Taichi/PyTorch 版本匹配。
-
+- 在 **torch+CUDA** 工作流下：默认走 `ti.types.ndarray` 直连路径（更快、更稳）。
+- 在 CPU 环境：仍可运行（Taichi `arch=ti.cpu`），但速度受限于 CPU。
+- 若遇到 Taichi/PyTorch 互操作问题：建议检查版本匹配；该路径不提供 `ti.field` fallback。

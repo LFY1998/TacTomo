@@ -1381,393 +1381,11 @@ def lanczos2_interpolate_1d(
 INF = 1e9
 
 
-# ==================== 完全替换 parallel_forward_kernel ====================
+# ==================== Parallel/Fan Taichi Kernels (ti.types.ndarray) ====================
 
 
 @ti.kernel
-def parallel_forward_kernel(
-    image: ti.template(),
-    sinogram: ti.template(),
-    angles: ti.template(),
-    det_spacing: ti.f32,
-    det_center: ti.f32,
-    det_offset: ti.f32,
-    step_size: ti.f32,
-    pixel_size: ti.f32,  # ✅ 新增（默认值保持兼容）
-):
-    """平行束前向投影 - 支持物理单位"""
-    n_angles = angles.shape[0]
-    n_det = sinogram.shape[1]
-    img_size = image.shape[0]
-    half_extent = (
-        (img_size - 1) * pixel_size * 0.5
-    )  # 图像覆盖的半跨度（以中心像素为原点）
-    center_offset = (img_size - 1) * 0.5  # 像素坐标系中心
-
-    ti.loop_config(block_dim=256)
-    for angle_idx, det_idx in ti.ndrange(n_angles, n_det):
-        angle = angles[angle_idx]
-        cos_a, sin_a = ti.cos(angle), ti.sin(angle)
-
-        ray_dir_x, ray_dir_y = sin_a, -cos_a
-        t = (det_idx - det_center) * det_spacing + det_offset
-        start_x, start_y = t * cos_a, t * sin_a
-
-        t_min, t_max = -half_extent * 2.0, half_extent * 2.0
-
-        if ti.abs(ray_dir_x) > 1e-6:
-            t1 = (-half_extent - start_x) / ray_dir_x
-            t2 = (half_extent - start_x) / ray_dir_x
-            t_min = ti.max(t_min, ti.min(t1, t2))
-            t_max = ti.min(t_max, ti.max(t1, t2))
-
-        if ti.abs(ray_dir_y) > 1e-6:
-            t1 = (-half_extent - start_y) / ray_dir_y
-            t2 = (half_extent - start_y) / ray_dir_y
-            t_min = ti.max(t_min, ti.min(t1, t2))
-            t_max = ti.min(t_max, ti.max(t1, t2))
-
-        sum_val = 0.0
-        if t_min < t_max:
-            n_steps = int(ti.ceil((t_max - t_min) / step_size))
-            for step in range(n_steps):
-                s = t_min + (step + 0.5) * step_size
-                if s >= t_max:
-                    break
-
-                # ✅ 物理坐标转像素坐标
-                x_phys = start_x + s * ray_dir_x
-                y_phys = start_y + s * ray_dir_y
-                x = x_phys / pixel_size + center_offset
-                y = y_phys / pixel_size + center_offset
-
-                if 0 <= x < img_size and 0 <= y < img_size:
-                    v = bilinear_interpolate(image, x, y)
-                    sum_val += v
-
-        sinogram[angle_idx, det_idx] = sum_val * step_size
-
-
-# ==================== 完全替换 parallel_backward_kernel ====================
-
-
-@ti.kernel
-def parallel_backward_kernel(
-    sinogram: ti.template(),
-    image: ti.template(),
-    angles: ti.template(),
-    det_spacing: ti.f32,
-    det_center: ti.f32,
-    det_offset: ti.f32,
-    pixel_size: ti.f32,  # ✅ 新增
-):
-    """平行束后向投影 - 支持物理单位"""
-    n_angles = angles.shape[0]
-    n_det = sinogram.shape[1]
-    img_size = image.shape[0]
-    center_offset = (img_size - 1) * 0.5
-    angle_increment = ti.abs(angles[n_angles - 1] - angles[0]) / (n_angles - 1)
-
-    ti.loop_config(block_dim=256)
-    for x, y in ti.ndrange(img_size, img_size):
-        # ✅ 像素坐标转物理坐标
-        pixel_x = (x - center_offset) * pixel_size
-        pixel_y = (y - center_offset) * pixel_size
-        sum_val = 0.0
-
-        for angle_idx in range(n_angles):
-            angle = angles[angle_idx]
-            t = pixel_x * ti.cos(angle) + pixel_y * ti.sin(angle)
-            det_pos = (t - det_offset) / det_spacing + det_center
-
-            if 0 <= det_pos < n_det:
-                sum_val += lanczos2_interpolate_1d(
-                    sinogram,  # 完整 field
-                    angle_idx,  # 当前角度
-                    det_pos,  # 位置
-                    n_det,  # 探测器数量
-                )
-        image[y, x] = sum_val * angle_increment
-
-
-# ==================== parallel_forward_joseph_kernel ====================
-
-
-@ti.kernel
-def parallel_forward_joseph_kernel(
-    image: ti.template(),
-    sinogram: ti.template(),
-    angles: ti.template(),
-    det_spacing: ti.f32,
-    det_center: ti.f32,
-    det_offset: ti.f32,
-    pixel_size: ti.f32,
-):
-    """平行束前向投影（Joseph，自适应步长 / 物理单位）"""
-    n_angles = angles.shape[0]
-    n_det = sinogram.shape[1]
-    img_size = image.shape[0]
-    half_extent = (img_size - 1) * pixel_size * 0.5
-    center = (img_size - 1) * 0.5
-
-    ti.loop_config(block_dim=256)
-    for angle_idx, det_idx in ti.ndrange(n_angles, n_det):
-        angle = angles[angle_idx]
-        cos_a, sin_a = ti.cos(angle), ti.sin(angle)
-
-        dir_x, dir_y = sin_a, -cos_a
-        t = (det_idx - det_center) * det_spacing + det_offset
-        start_x, start_y = t * cos_a, t * sin_a
-
-        t_min = -INF
-        t_max = INF
-
-        if ti.abs(dir_x) > 1e-6:
-            tx1 = (-half_extent - start_x) / dir_x
-            tx2 = (half_extent - start_x) / dir_x
-            t_min = ti.max(t_min, ti.min(tx1, tx2))
-            t_max = ti.min(t_max, ti.max(tx1, tx2))
-        else:
-            if ti.abs(start_x) > half_extent:
-                t_min, t_max = INF, -INF
-
-        if ti.abs(dir_y) > 1e-6:
-            ty1 = (-half_extent - start_y) / dir_y
-            ty2 = (half_extent - start_y) / dir_y
-            t_min = ti.max(t_min, ti.min(ty1, ty2))
-            t_max = ti.min(t_max, ti.max(ty1, ty2))
-        else:
-            if ti.abs(start_y) > half_extent:
-                t_min, t_max = INF, -INF
-
-        sum_val = 0.0
-        if t_min < t_max:
-            sum_val = joseph_integrate_2d(
-                image, pixel_size, center, start_x, start_y, dir_x, dir_y, t_min, t_max
-            )
-
-        sinogram[angle_idx, det_idx] = sum_val
-
-
-# ==================== 完全替换 fanbeam_forward_kernel ====================
-
-
-@ti.kernel
-def fanbeam_forward_kernel(
-    image: ti.template(),
-    sinogram: ti.template(),
-    angles: ti.template(),
-    det_spacing: ti.f32,
-    det_center: ti.f32,
-    det_offset: ti.f32,
-    source_dist: ti.f32,
-    detector_dist: ti.f32,
-    step_size: ti.f32,
-    pixel_size: ti.f32,  # ✅ 新增
-):
-    """扇形束前向投影 - 支持物理单位"""
-    n_angles = angles.shape[0]
-    n_det = sinogram.shape[1]
-    img_size = image.shape[0]
-    half_extent = (img_size - 1) * pixel_size * 0.5
-    center_offset = (img_size - 1) * 0.5
-
-    ti.loop_config(block_dim=256)
-    for angle_idx, det_idx in ti.ndrange(n_angles, n_det):
-        angle = angles[angle_idx]
-        cos_a, sin_a = ti.cos(angle), ti.sin(angle)
-
-        source_x = -source_dist * cos_a
-        source_y = -source_dist * sin_a
-
-        det_u_phys = (det_idx - det_center) * det_spacing + det_offset
-        det_x = detector_dist * cos_a - det_u_phys * sin_a
-        det_y = detector_dist * sin_a + det_u_phys * cos_a
-
-        ray_dir_x = det_x - source_x
-        ray_dir_y = det_y - source_y
-        ray_length = ti.sqrt(ray_dir_x**2 + ray_dir_y**2)
-        ray_dir_x /= ray_length
-        ray_dir_y /= ray_length
-
-        t_min, t_max = 0.0, ray_length
-
-        if ti.abs(ray_dir_x) > 1e-6:
-            t1 = (-half_extent - source_x) / ray_dir_x
-            t2 = (half_extent - source_x) / ray_dir_x
-            t_min = ti.max(t_min, ti.min(t1, t2))
-            t_max = ti.min(t_max, ti.max(t1, t2))
-
-        if ti.abs(ray_dir_y) > 1e-6:
-            t1 = (-half_extent - source_y) / ray_dir_y
-            t2 = (half_extent - source_y) / ray_dir_y
-            t_min = ti.max(t_min, ti.min(t1, t2))
-            t_max = ti.min(t_max, ti.max(t1, t2))
-
-        sum_val = 0.0
-        if t_min < t_max:
-            n_steps = int(ti.ceil((t_max - t_min) / step_size))
-            for step in range(n_steps):
-                s = t_min + (step + 0.5) * step_size
-                if s >= t_max:
-                    break
-
-                x_phys = source_x + s * ray_dir_x
-                y_phys = source_y + s * ray_dir_y
-                x = x_phys / pixel_size + center_offset
-                y = y_phys / pixel_size + center_offset
-
-                if 0 <= x < img_size and 0 <= y < img_size:
-                    v = bilinear_interpolate(image, x, y)
-                    sum_val += v
-
-        sinogram[angle_idx, det_idx] = sum_val * step_size
-
-
-# ==================== 完全替换 fanbeam_backward_kernel ====================
-
-
-@ti.kernel
-def fanbeam_backward_kernel(
-    sinogram: ti.template(),
-    image: ti.template(),
-    angles: ti.template(),
-    det_spacing: ti.f32,
-    det_center: ti.f32,
-    det_offset: ti.f32,
-    source_dist: ti.f32,
-    detector_dist: ti.f32,
-    pixel_size: ti.f32,
-):
-    """扇形束后向投影 - 修复归一化"""
-    n_angles = angles.shape[0]
-    n_det = sinogram.shape[1]
-    img_size = image.shape[0]
-    center_offset = (img_size - 1) * 0.5
-
-    SID = source_dist + detector_dist
-    magnification = SID / source_dist  # ✅ 添加
-    angle_increment = ti.abs(angles[n_angles - 1] - angles[0]) / (
-        magnification * (n_angles - 1)
-    )
-
-    ti.loop_config(block_dim=256)
-    for x, y in ti.ndrange(img_size, img_size):
-        pixel_x = (x - center_offset) * pixel_size
-        pixel_y = (y - center_offset) * pixel_size
-        sum_val = 0.0
-
-        for angle_idx in range(n_angles):
-            angle = angles[angle_idx]
-            cos_a, sin_a = ti.cos(angle), ti.sin(angle)
-
-            # 圆轨迹 + 平板探测器的闭式映射（等价于“射线-探测器求交”，但更快）
-            # 旋转坐标系：Xr=径向，Yr=切向
-            Xr = pixel_x * cos_a + pixel_y * sin_a
-            Yr = -pixel_x * sin_a + pixel_y * cos_a
-
-            # U = source_dist + Xr（等价于旧实现里的 dx*cos + dy*sin）
-            U = source_dist + Xr
-            if U > 1e-6:
-                s = SID / U
-                u_phys = Yr * s
-                det_pos = (u_phys - det_offset) / det_spacing + det_center
-
-                if 0 <= det_pos < n_det:
-                    v = lanczos2_interpolate_1d(
-                        sinogram,
-                        angle_idx,
-                        det_pos,
-                        n_det,
-                    )
-                    sum_val += v * (s * s)
-
-        image[y, x] = sum_val * angle_increment
-
-
-# ==================== fanbeam_forward_joseph_kernel ====================
-
-
-@ti.kernel
-def fanbeam_forward_joseph_kernel(
-    image: ti.template(),
-    sinogram: ti.template(),
-    angles: ti.template(),
-    det_spacing: ti.f32,
-    det_center: ti.f32,
-    det_offset: ti.f32,
-    source_dist: ti.f32,
-    detector_dist: ti.f32,
-    pixel_size: ti.f32,
-):
-    """扇形束前向投影（Joseph，自适应步长 / 物理单位）"""
-    n_angles = angles.shape[0]
-    n_det = sinogram.shape[1]
-    img_size = image.shape[0]
-    half_extent = (img_size - 1) * pixel_size * 0.5
-    center = (img_size - 1) * 0.5
-
-    ti.loop_config(block_dim=256)
-    for angle_idx, det_idx in ti.ndrange(n_angles, n_det):
-        angle = angles[angle_idx]
-        cos_a, sin_a = ti.cos(angle), ti.sin(angle)
-
-        source_x = -source_dist * cos_a
-        source_y = -source_dist * sin_a
-
-        det_u_phys = (det_idx - det_center) * det_spacing + det_offset
-        det_x = detector_dist * cos_a - det_u_phys * sin_a
-        det_y = detector_dist * sin_a + det_u_phys * cos_a
-
-        dir_x = det_x - source_x
-        dir_y = det_y - source_y
-        ray_len = ti.sqrt(dir_x * dir_x + dir_y * dir_y)
-        dir_x /= ray_len
-        dir_y /= ray_len
-
-        t_min = 0.0
-        t_max = ray_len
-
-        if ti.abs(dir_x) > 1e-6:
-            tx1 = (-half_extent - source_x) / dir_x
-            tx2 = (half_extent - source_x) / dir_x
-            t_min = ti.max(t_min, ti.min(tx1, tx2))
-            t_max = ti.min(t_max, ti.max(tx1, tx2))
-        else:
-            if ti.abs(source_x) > half_extent:
-                t_min, t_max = INF, -INF
-
-        if ti.abs(dir_y) > 1e-6:
-            ty1 = (-half_extent - source_y) / dir_y
-            ty2 = (half_extent - source_y) / dir_y
-            t_min = ti.max(t_min, ti.min(ty1, ty2))
-            t_max = ti.min(t_max, ti.max(ty1, ty2))
-        else:
-            if ti.abs(source_y) > half_extent:
-                t_min, t_max = INF, -INF
-
-        sum_val = 0.0
-        if t_min < t_max:
-            sum_val = joseph_integrate_2d(
-                image,
-                pixel_size,
-                center,
-                source_x,
-                source_y,
-                dir_x,
-                dir_y,
-                t_min,
-                t_max,
-            )
-
-        sinogram[angle_idx, det_idx] = sum_val
-
-
-# ==================== Parallel/Fan Torch/Taichi Ndarray Fast Path ====================
-
-
-@ti.kernel
-def parallel_forward_ndarray_step_kernel(
+def parallel_forward_step_kernel(
     image: ti.types.ndarray(dtype=ti.f32, ndim=2),
     sinogram: ti.types.ndarray(dtype=ti.f32, ndim=2),
     cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
@@ -1828,7 +1446,7 @@ def parallel_forward_ndarray_step_kernel(
 
 
 @ti.kernel
-def parallel_forward_ndarray_joseph_kernel(
+def parallel_forward_joseph_kernel(
     image: ti.types.ndarray(dtype=ti.f32, ndim=2),
     sinogram: ti.types.ndarray(dtype=ti.f32, ndim=2),
     cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
@@ -1885,7 +1503,7 @@ def parallel_forward_ndarray_joseph_kernel(
 
 
 @ti.kernel
-def parallel_backward_ndarray_kernel(
+def parallel_backward_kernel(
     sinogram: ti.types.ndarray(dtype=ti.f32, ndim=2),
     image: ti.types.ndarray(dtype=ti.f32, ndim=2),
     cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
@@ -1926,7 +1544,7 @@ def parallel_backward_ndarray_kernel(
 
 
 @ti.kernel
-def fanbeam_forward_ndarray_step_kernel(
+def fanbeam_forward_step_kernel(
     image: ti.types.ndarray(dtype=ti.f32, ndim=2),
     sinogram: ti.types.ndarray(dtype=ti.f32, ndim=2),
     cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
@@ -1998,7 +1616,7 @@ def fanbeam_forward_ndarray_step_kernel(
 
 
 @ti.kernel
-def fanbeam_forward_ndarray_joseph_kernel(
+def fanbeam_forward_joseph_kernel(
     image: ti.types.ndarray(dtype=ti.f32, ndim=2),
     sinogram: ti.types.ndarray(dtype=ti.f32, ndim=2),
     cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
@@ -2074,7 +1692,7 @@ def fanbeam_forward_ndarray_joseph_kernel(
 
 
 @ti.kernel
-def fanbeam_backward_ndarray_kernel(
+def fanbeam_backward_kernel(
     sinogram: ti.types.ndarray(dtype=ti.f32, ndim=2),
     image: ti.types.ndarray(dtype=ti.f32, ndim=2),
     cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
@@ -2126,228 +1744,11 @@ def fanbeam_backward_ndarray_kernel(
         image[y, x] = sum_val * angle_increment
 
 
-# ==================== 完全替换 conebeam_forward_kernel ====================
+# ==================== ConeBeam Taichi Kernels (ti.types.ndarray) ====================
 
 
 @ti.kernel
-def conebeam_forward_kernel(
-    volume: ti.template(),
-    projection: ti.template(),
-    angles: ti.template(),
-    det_spacing_u: ti.f32,
-    det_spacing_v: ti.f32,
-    det_center_u: ti.f32,
-    det_center_v: ti.f32,
-    det_offset_u: ti.f32,
-    det_offset_v: ti.f32,
-    source_dist: ti.f32,
-    detector_dist: ti.f32,
-    step_size: ti.f32,
-    voxel_size_x: ti.f32,  # ✅ 新增
-    voxel_size_y: ti.f32,
-    voxel_size_z: ti.f32,
-):
-    """锥束前向投影 - 支持物理单位"""
-    n_angles = angles.shape[0]
-    nu, nv = projection.shape[1], projection.shape[2]
-    nx, ny, nz = volume.shape
-    half_x = (nx - 1) * voxel_size_x * 0.5
-    half_y = (ny - 1) * voxel_size_y * 0.5
-    half_z = (nz - 1) * voxel_size_z * 0.5
-    center_x = (nx - 1) * 0.5
-    center_y = (ny - 1) * 0.5
-    center_z = (nz - 1) * 0.5
-
-    for angle_idx, u_idx, v_idx in ti.ndrange(n_angles, nu, nv):
-        angle = angles[angle_idx]
-        cos_a, sin_a = ti.cos(angle), ti.sin(angle)
-
-        source_x = -source_dist * cos_a
-        source_y = -source_dist * sin_a
-        source_z = 0.0
-
-        u_offset = (u_idx - det_center_u) * det_spacing_u + det_offset_u
-        v_offset = (v_idx - det_center_v) * det_spacing_v + det_offset_v
-
-        det_x = detector_dist * cos_a - u_offset * sin_a
-        det_y = detector_dist * sin_a + u_offset * cos_a
-        det_z = v_offset
-
-        ray_dir_x = det_x - source_x
-        ray_dir_y = det_y - source_y
-        ray_dir_z = det_z - source_z
-        ray_length = ti.sqrt(ray_dir_x**2 + ray_dir_y**2 + ray_dir_z**2)
-        ray_dir_x /= ray_length
-        ray_dir_y /= ray_length
-        ray_dir_z /= ray_length
-
-        t_min, t_max = 0.0, ray_length
-
-        if ti.abs(ray_dir_x) > 1e-6:
-            t1 = (-half_x - source_x) / ray_dir_x
-            t2 = (half_x - source_x) / ray_dir_x
-            t_min = ti.max(t_min, ti.min(t1, t2))
-            t_max = ti.min(t_max, ti.max(t1, t2))
-
-        if ti.abs(ray_dir_y) > 1e-6:
-            t1 = (-half_y - source_y) / ray_dir_y
-            t2 = (half_y - source_y) / ray_dir_y
-            t_min = ti.max(t_min, ti.min(t1, t2))
-            t_max = ti.min(t_max, ti.max(t1, t2))
-
-        if ti.abs(ray_dir_z) > 1e-6:
-            t1 = (-half_z - source_z) / ray_dir_z
-            t2 = (half_z - source_z) / ray_dir_z
-            t_min = ti.max(t_min, ti.min(t1, t2))
-            t_max = ti.min(t_max, ti.max(t1, t2))
-
-        sum_val = 0.0
-        if t_min < t_max:
-            n_steps = int(ti.ceil((t_max - t_min) / step_size))
-            for step in range(n_steps):
-                s = t_min + (step + 0.5) * step_size
-                if s >= t_max:
-                    break
-
-                x_phys = source_x + s * ray_dir_x
-                y_phys = source_y + s * ray_dir_y
-                z_phys = source_z + s * ray_dir_z
-
-                x = x_phys / voxel_size_x + center_x
-                y = y_phys / voxel_size_y + center_y
-                z = z_phys / voxel_size_z + center_z
-
-                if 0 <= x < nx - 1 and 0 <= y < ny - 1 and 0 <= z < nz - 1:
-                    x0, y0, z0 = int(ti.floor(x)), int(ti.floor(y)), int(ti.floor(z))
-                    fx, fy, fz = x - x0, y - y0, z - z0
-
-                    v = (
-                        volume[x0, y0, z0] * (1 - fx) * (1 - fy) * (1 - fz)
-                        + volume[x0 + 1, y0, z0] * fx * (1 - fy) * (1 - fz)
-                        + volume[x0, y0 + 1, z0] * (1 - fx) * fy * (1 - fz)
-                        + volume[x0, y0, z0 + 1] * (1 - fx) * (1 - fy) * fz
-                        + volume[x0 + 1, y0 + 1, z0] * fx * fy * (1 - fz)
-                        + volume[x0 + 1, y0, z0 + 1] * fx * (1 - fy) * fz
-                        + volume[x0, y0 + 1, z0 + 1] * (1 - fx) * fy * fz
-                        + volume[x0 + 1, y0 + 1, z0 + 1] * fx * fy * fz
-                    )
-                    sum_val += v
-
-        projection[angle_idx, u_idx, v_idx] = sum_val * step_size
-
-
-# ==================== conebeam_forward_joseph_kernel ====================
-
-
-@ti.kernel
-def conebeam_forward_joseph_kernel(
-    volume: ti.template(),
-    projection: ti.template(),
-    angles: ti.template(),
-    det_spacing_u: ti.f32,
-    det_spacing_v: ti.f32,
-    det_center_u: ti.f32,
-    det_center_v: ti.f32,
-    det_offset_u: ti.f32,
-    det_offset_v: ti.f32,
-    source_dist: ti.f32,
-    detector_dist: ti.f32,
-    voxel_size_x: ti.f32,
-    voxel_size_y: ti.f32,
-    voxel_size_z: ti.f32,
-):
-    """锥束前向投影（Joseph，自适应步长 / 物理单位）"""
-    n_angles = angles.shape[0]
-    nu, nv = projection.shape[1], projection.shape[2]
-    nx, ny, nz = volume.shape
-    half_x = (nx - 1) * voxel_size_x * 0.5
-    half_y = (ny - 1) * voxel_size_y * 0.5
-    half_z = (nz - 1) * voxel_size_z * 0.5
-    center_x = (nx - 1) * 0.5
-    center_y = (ny - 1) * 0.5
-    center_z = (nz - 1) * 0.5
-
-    for angle_idx, u_idx, v_idx in ti.ndrange(n_angles, nu, nv):
-        angle = angles[angle_idx]
-        cos_a, sin_a = ti.cos(angle), ti.sin(angle)
-
-        source_x = -source_dist * cos_a
-        source_y = -source_dist * sin_a
-        source_z = 0.0
-
-        u_offset = (u_idx - det_center_u) * det_spacing_u + det_offset_u
-        v_offset = (v_idx - det_center_v) * det_spacing_v + det_offset_v
-
-        det_x = detector_dist * cos_a - u_offset * sin_a
-        det_y = detector_dist * sin_a + u_offset * cos_a
-        det_z = v_offset
-
-        dir_x = det_x - source_x
-        dir_y = det_y - source_y
-        dir_z = det_z - source_z
-        ray_len = ti.sqrt(dir_x * dir_x + dir_y * dir_y + dir_z * dir_z)
-        dir_x /= ray_len
-        dir_y /= ray_len
-        dir_z /= ray_len
-
-        t_min = 0.0
-        t_max = ray_len
-
-        if ti.abs(dir_x) > 1e-6:
-            tx1 = (-half_x - source_x) / dir_x
-            tx2 = (half_x - source_x) / dir_x
-            t_min = ti.max(t_min, ti.min(tx1, tx2))
-            t_max = ti.min(t_max, ti.max(tx1, tx2))
-        else:
-            if ti.abs(source_x) > half_x:
-                t_min, t_max = INF, -INF
-
-        if ti.abs(dir_y) > 1e-6:
-            ty1 = (-half_y - source_y) / dir_y
-            ty2 = (half_y - source_y) / dir_y
-            t_min = ti.max(t_min, ti.min(ty1, ty2))
-            t_max = ti.min(t_max, ti.max(ty1, ty2))
-        else:
-            if ti.abs(source_y) > half_y:
-                t_min, t_max = INF, -INF
-
-        if ti.abs(dir_z) > 1e-6:
-            tz1 = (-half_z - source_z) / dir_z
-            tz2 = (half_z - source_z) / dir_z
-            t_min = ti.max(t_min, ti.min(tz1, tz2))
-            t_max = ti.min(t_max, ti.max(tz1, tz2))
-        else:
-            if ti.abs(source_z) > half_z:
-                t_min, t_max = INF, -INF
-
-        sum_val = 0.0
-        if t_min < t_max:
-            sum_val = joseph_integrate_3d(
-                volume,
-                voxel_size_x,
-                voxel_size_y,
-                voxel_size_z,
-                center_x,
-                center_y,
-                center_z,
-                source_x,
-                source_y,
-                source_z,
-                dir_x,
-                dir_y,
-                dir_z,
-                t_min,
-                t_max,
-            )
-
-        projection[angle_idx, u_idx, v_idx] = sum_val
-
-
-# ==================== ConeBeam Torch/Taichi Ndarray Fast Path ====================
-
-
-@ti.kernel
-def conebeam_forward_ndarray_step_kernel(
+def conebeam_forward_step_kernel(
     volume: ti.types.ndarray(dtype=ti.f32, ndim=3),
     projection: ti.types.ndarray(dtype=ti.f32, ndim=3),
     cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
@@ -2456,7 +1857,7 @@ def conebeam_forward_ndarray_step_kernel(
 
 
 @ti.kernel
-def conebeam_forward_ndarray_joseph_kernel(
+def conebeam_forward_joseph_kernel(
     volume: ti.types.ndarray(dtype=ti.f32, ndim=3),
     projection: ti.types.ndarray(dtype=ti.f32, ndim=3),
     cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
@@ -2561,85 +1962,8 @@ def conebeam_forward_ndarray_joseph_kernel(
         projection[angle_idx, u_idx, v_idx] = sum_val
 
 
-# ==================== 完全替换 conebeam_backward_kernel ====================
-
-
 @ti.kernel
 def conebeam_backward_kernel(
-    projection: ti.template(),
-    volume: ti.template(),
-    angles: ti.template(),
-    det_spacing_u: ti.f32,
-    det_spacing_v: ti.f32,
-    det_center_u: ti.f32,
-    det_center_v: ti.f32,
-    det_offset_u: ti.f32,
-    det_offset_v: ti.f32,
-    source_dist: ti.f32,
-    detector_dist: ti.f32,
-    voxel_size_x: ti.f32,
-    voxel_size_y: ti.f32,
-    voxel_size_z: ti.f32,
-):
-    """锥束后向投影 - FDK 标准归一化"""
-    n_angles = angles.shape[0]
-    nu, nv = projection.shape[1], projection.shape[2]
-    nx, ny, nz = volume.shape
-    center_x = (nx - 1) * 0.5
-    center_y = (ny - 1) * 0.5
-    center_z = (nz - 1) * 0.5
-
-    SID = source_dist + detector_dist
-    angle_range = ti.abs(angles[n_angles - 1] - angles[0])
-    magnification = SID / source_dist
-    normalization_factor = angle_range / (magnification * (n_angles - 1))
-
-    for x, y, z in ti.ndrange(nx, ny, nz):
-        sum_val = 0.0
-
-        voxel_x = (x - center_x) * voxel_size_x
-        voxel_y = (y - center_y) * voxel_size_y
-        voxel_z = (z - center_z) * voxel_size_z
-
-        for angle_idx in range(n_angles):
-            angle = angles[angle_idx]
-            cos_a = ti.cos(angle)
-            sin_a = ti.sin(angle)
-
-            # 圆轨迹 + 平板探测器的闭式映射（比“射线-平面求交”更快）
-            # 旋转坐标系：Xr=径向，Yr=切向
-            Xr = voxel_x * cos_a + voxel_y * sin_a
-            Yr = -voxel_x * sin_a + voxel_y * cos_a
-
-            # U = source_dist + Xr（等价于旧实现里的 dx*cos + dy*sin）
-            U = source_dist + Xr
-            if U > 1e-6:
-                s = SID / U  # 放大比例
-                u_phys = Yr * s
-                v_phys = voxel_z * s
-
-                u_pos = (u_phys - det_offset_u) / det_spacing_u + det_center_u
-                v_pos = (v_phys - det_offset_v) / det_spacing_v + det_center_v
-
-                if 0 <= u_pos < nu - 1 and 0 <= v_pos < nv - 1:
-                    u0, v0 = int(ti.floor(u_pos)), int(ti.floor(v_pos))
-                    fu, fv = u_pos - u0, v_pos - v0
-
-                    p = (
-                        projection[angle_idx, u0, v0] * (1 - fu) * (1 - fv)
-                        + projection[angle_idx, u0 + 1, v0] * fu * (1 - fv)
-                        + projection[angle_idx, u0, v0 + 1] * (1 - fu) * fv
-                        + projection[angle_idx, u0 + 1, v0 + 1] * fu * fv
-                    )
-
-                    # FDK 标准权重：距离平方反比（s^2）
-                    sum_val += p * (s * s)
-
-        volume[x, y, z] = sum_val * normalization_factor
-
-
-@ti.kernel
-def conebeam_backward_add_fast_ndarray(
     projection: ti.types.ndarray(dtype=ti.f32, ndim=3),
     volume: ti.types.ndarray(dtype=ti.f32, ndim=3),
     cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
@@ -2912,7 +2236,7 @@ class ParallelForwardFunction(Function):
                 (n_angles, n_det), device=img_t.device, dtype=torch.float32
             )
             TaichiMainThreadExecutor.execute(
-                parallel_forward_ndarray_step_kernel,
+                parallel_forward_step_kernel,
                 img_t[b, 0],
                 sino_au,
                 cos_angles,
@@ -2962,7 +2286,7 @@ class ParallelForwardFunction(Function):
                 (img_size, img_size), device=grad_t.device, dtype=torch.float32
             )
             TaichiMainThreadExecutor.execute(
-                parallel_backward_ndarray_kernel,
+                parallel_backward_kernel,
                 grad_t[b, 0],
                 grad_img_yx,
                 cos_angles,
@@ -3040,7 +2364,7 @@ class ParallelBackwardFunction(Function):
                 (img_size, img_size), device=sino_t.device, dtype=torch.float32
             )
             TaichiMainThreadExecutor.execute(
-                parallel_backward_ndarray_kernel,
+                parallel_backward_kernel,
                 sino_t[b, 0],
                 img_yx,
                 cos_angles,
@@ -3091,7 +2415,7 @@ class ParallelBackwardFunction(Function):
                 (n_angles, n_det), device=grad_t.device, dtype=torch.float32
             )
             TaichiMainThreadExecutor.execute(
-                parallel_forward_ndarray_step_kernel,
+                parallel_forward_step_kernel,
                 grad_t[b, 0],
                 grad_sino_au,
                 cos_angles,
@@ -3164,7 +2488,7 @@ class FanBeamForwardFunction(Function):
                 (n_angles, n_det), device=img_t.device, dtype=torch.float32
             )
             TaichiMainThreadExecutor.execute(
-                fanbeam_forward_ndarray_step_kernel,
+                fanbeam_forward_step_kernel,
                 img_t[b, 0],
                 sino_au,
                 cos_angles,
@@ -3216,7 +2540,7 @@ class FanBeamForwardFunction(Function):
                 (img_size, img_size), device=grad_t.device, dtype=torch.float32
             )
             TaichiMainThreadExecutor.execute(
-                fanbeam_backward_ndarray_kernel,
+                fanbeam_backward_kernel,
                 grad_t[b, 0],
                 grad_img_yx,
                 cos_angles,
@@ -3296,7 +2620,7 @@ class FanBeamBackwardFunction(Function):
                 (img_size, img_size), device=sino_t.device, dtype=torch.float32
             )
             TaichiMainThreadExecutor.execute(
-                fanbeam_backward_ndarray_kernel,
+                fanbeam_backward_kernel,
                 sino_t[b, 0],
                 img_yx,
                 cos_angles,
@@ -3348,7 +2672,7 @@ class FanBeamBackwardFunction(Function):
                 (n_angles, n_det), device=grad_t.device, dtype=torch.float32
             )
             TaichiMainThreadExecutor.execute(
-                fanbeam_forward_ndarray_step_kernel,
+                fanbeam_forward_step_kernel,
                 grad_t[b, 0],
                 grad_sino_au,
                 cos_angles,
@@ -3403,7 +2727,7 @@ class ConeBeamForwardFunction(Function):
         sin_angles = torch.sin(angles_t).float().contiguous()
         ctx.save_for_backward(cos_angles, sin_angles)
 
-        # 预计算 divergent Δθ（与 conebeam_backward_kernel 一致）
+        # 预计算 divergent Δθ（与 conebeam_backward_add_kernel 一致）
         angles_np = geometry.angles
         if len(angles_np) >= 2:
             delta_theta = float(abs(angles_np[-1] - angles_np[0]) / (len(angles_np) - 1))
@@ -3424,7 +2748,7 @@ class ConeBeamForwardFunction(Function):
                 (n_angles, nu, nv), device=vol_t.device, dtype=torch.float32
             )
             TaichiMainThreadExecutor.execute(
-                conebeam_forward_ndarray_step_kernel,
+                conebeam_forward_step_kernel,
                 vol_t[b, 0],
                 proj_auv,
                 cos_angles,
@@ -3480,7 +2804,7 @@ class ConeBeamForwardFunction(Function):
         for b in range(B):
             vol_xyz = torch.zeros((nx, ny, nz), device=grad_t.device, dtype=torch.float32)
             TaichiMainThreadExecutor.execute(
-                conebeam_backward_add_fast_ndarray,
+                conebeam_backward_kernel,
                 grad_t[b, 0],
                 vol_xyz,
                 cos_angles,
@@ -3547,7 +2871,7 @@ class ConeBeamBackwardFunction(Function):
         sin_angles = torch.sin(angles_t).float().contiguous()
         ctx.save_for_backward(cos_angles, sin_angles)
 
-        # 归一化系数（与 conebeam_backward_kernel 一致）
+        # 归一化系数（与 conebeam_backward_add_kernel 一致）
         angles_np = geometry.angles
         if len(angles_np) >= 2:
             delta_theta = float(abs(angles_np[-1] - angles_np[0]) / (len(angles_np) - 1))
@@ -3566,7 +2890,7 @@ class ConeBeamBackwardFunction(Function):
         for b in range(B):
             vol_xyz = torch.zeros((nx, ny, nz), device=proj_t.device, dtype=torch.float32)
             TaichiMainThreadExecutor.execute(
-                conebeam_backward_add_fast_ndarray,
+                conebeam_backward_kernel,
                 proj_t[b, 0],
                 vol_xyz,
                 cos_angles,
@@ -3625,7 +2949,7 @@ class ConeBeamBackwardFunction(Function):
                 (n_angles, nu, nv), device=grad_t.device, dtype=torch.float32
             )
             TaichiMainThreadExecutor.execute(
-                conebeam_forward_ndarray_step_kernel,
+                conebeam_forward_step_kernel,
                 grad_t[b, 0],
                 grad_proj_auv,
                 cos_angles,
@@ -3937,7 +3261,7 @@ class ParallelBeamProjector(ProjectionOperator):
             sin_angles = sin_angles.to(img.device)
 
         if self.ray_mode == "joseph":
-            parallel_forward_ndarray_joseph_kernel(
+            parallel_forward_joseph_kernel(
                 img,
                 sino_au,
                 cos_angles,
@@ -3948,7 +3272,7 @@ class ParallelBeamProjector(ProjectionOperator):
                 float(self.geometry.pixel_size),
             )
         else:
-            parallel_forward_ndarray_step_kernel(
+            parallel_forward_step_kernel(
                 img,
                 sino_au,
                 cos_angles,
@@ -3986,7 +3310,7 @@ class ParallelBeamProjector(ProjectionOperator):
         if sin_angles.device != s.device:
             sin_angles = sin_angles.to(s.device)
 
-        parallel_backward_ndarray_kernel(
+        parallel_backward_kernel(
             s,
             img_yx,
             cos_angles,
@@ -4059,7 +3383,7 @@ class FanBeamProjector(ProjectionOperator):
             sin_angles = sin_angles.to(img.device)
 
         if self.ray_mode == "joseph":
-            fanbeam_forward_ndarray_joseph_kernel(
+            fanbeam_forward_joseph_kernel(
                 img,
                 sino_au,
                 cos_angles,
@@ -4072,7 +3396,7 @@ class FanBeamProjector(ProjectionOperator):
                 float(self.geometry.pixel_size),
             )
         else:
-            fanbeam_forward_ndarray_step_kernel(
+            fanbeam_forward_step_kernel(
                 img,
                 sino_au,
                 cos_angles,
@@ -4117,7 +3441,7 @@ class FanBeamProjector(ProjectionOperator):
             else self._angle_increment
         )
 
-        fanbeam_backward_ndarray_kernel(
+        fanbeam_backward_kernel(
             s,
             img_yx,
             cos_angles,
@@ -4212,7 +3536,7 @@ class ConeBeamProjector(ProjectionOperator):
             sin_angles = sin_angles.to(vol.device)
 
         if self.ray_mode == "joseph":
-            conebeam_forward_ndarray_joseph_kernel(
+            conebeam_forward_joseph_kernel(
                 vol,
                 proj_auv,
                 cos_angles,
@@ -4230,7 +3554,7 @@ class ConeBeamProjector(ProjectionOperator):
                 float(self.geometry.voxel_size[2]),
             )
         else:
-            conebeam_forward_ndarray_step_kernel(
+            conebeam_forward_step_kernel(
                 vol,
                 proj_auv,
                 cos_angles,
@@ -4276,7 +3600,7 @@ class ConeBeamProjector(ProjectionOperator):
             sin_angles = sin_angles.to(proj.device)
 
         norm = float(self._compute_backprojection_normalization_factor())
-        conebeam_backward_add_fast_ndarray(
+        conebeam_backward_kernel(
             proj,
             volume_xyz,
             cos_angles,

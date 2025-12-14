@@ -42,8 +42,8 @@
 
 1. **用 `ti.ndarray` 直连 torch CUDA Tensor（避免 field/FieldsBuilder）**
    - 新增 ndarray 版本 kernel：
-     - `conebeam_backward_add_fast_ndarray`（后向投影，直接累加到输出 volume）
-     - `conebeam_forward_ndarray_step_kernel` / `conebeam_forward_ndarray_joseph_kernel`（前向投影）
+     - `conebeam_backward_add_kernel`（后向投影，直接累加到输出 volume）
+     - `conebeam_forward_step_kernel` / `conebeam_forward_joseph_kernel`（前向投影）
    - 常用的无梯度后向投影路径改为：
      - 输入投影保持在 GPU（不再 `cpu().numpy()`）
      - 输出 volume 在 GPU 直接累计（不再每 chunk `to_numpy()` 累加）
@@ -59,7 +59,7 @@
    - `ProjectionOperator` 初始化时缓存 `angles_cos/angles_sin`（放在同一 device 上），kernel 内直接读取。
 
 4. **缓存策略收敛：ConeBeam 默认禁用 Taichi field 全局缓存**
-   - ConeBeam 主路径不再依赖 taichi field 缓存；全局缓存主要服务 2D（Parallel/Fan）小 field 的复用。
+   - ConeBeam 主路径不再依赖 taichi field 缓存（也不再维护 field kernel 路径）。
 
 5. **将 `empty_cache()` 变为可选开关**
    - `FDKFilter` 增加 `aggressive_cuda_cache_clear=False`（默认关闭），避免为“显存看起来更干净”牺牲吞吐。
@@ -71,7 +71,7 @@
 
 2. **不再“缓存越跑越大”**
    - 旧版若开启缓存，时间戳 key 导致缓存永远不命中、只增长不释放，最终 OOM。
-   - 新版 ConeBeam 主路径不使用 field 缓存；即使存在 fallback，`set_cache_mode` 也不会重复触发全量清理导致性能抖动。
+   - 新版 ConeBeam 主路径不使用 field 缓存（也不依赖 fallback），避免“缓存无限增长”的结构性风险。
 
 3. **不再每 chunk 重建 Taichi 数据结构**
    - 旧版每 chunk `FieldsBuilder.finalize()` / `destroy()` 既慢又容易造成碎片化。
@@ -81,7 +81,7 @@
    - `FDKFilter` 的 V 维分块策略用于控制 FFT 临时张量峰值；新版后向投影不再引入额外的同规模中间体，整体更稳定。
 
 ## 使用建议（避免误用导致退化）
-- 建议在 **torch+CUDA** 环境下跑 ConeBeam FDK：该路径会优先走 ndarray 直连；若直连失败会自动回退到旧的 field 逻辑（会更慢）。
+- 建议在 **torch+CUDA** 环境下跑 ConeBeam FDK：该路径默认走 `ti.types.ndarray` 直连；若互操作失败，建议检查 Taichi/PyTorch 版本匹配（不再维护 `ti.field` fallback）。
 - 如果你更关注速度而不是“显存看起来更干净”，请保持 `FDKFilter(aggressive_cuda_cache_clear=False)`（默认就是 False）。
 
 ## 后续可继续优化的方向（可选）

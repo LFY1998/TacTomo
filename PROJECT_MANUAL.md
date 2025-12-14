@@ -1,7 +1,7 @@
 # 项目手册
 
 ## 关键改进：物理中心对齐
-- 已在 `Simulator.py` 中统一了所有核函数（平行束/扇束/锥束前向与后向）的坐标系：原点置于中心像素/体素，物理覆盖半径为 `(N-1)/2·spacing`。相关核心行：`parallel_forward_kernel`、`fanbeam_forward_kernel`、`conebeam_forward_kernel` 及对应 backward 核，见 `Simulator.py:999`、`Simulator.py:1104`、`Simulator.py:1258` 等。
+- 已在 `Simulator.py` 中统一了所有核函数（平行束/扇束/锥束前向与后向）的坐标系：原点置于中心像素/体素，物理覆盖半径为 `(N-1)/2·spacing`。相关 Taichi kernels：`parallel_forward_step_kernel`/`parallel_forward_joseph_kernel`、`fanbeam_forward_step_kernel`/`fanbeam_forward_joseph_kernel`、`conebeam_forward_step_kernel`/`conebeam_forward_joseph_kernel`，以及 `parallel_backward_kernel`/`fanbeam_backward_kernel`/`conebeam_backward_add_kernel`。
 - 该改动使 CTSimulator 的物理几何与 ODL 的 `uniform_discr` / `FanBeamGeometry` 原点一致，避免 0.5 像素/体素偏移。
 - 结果：`odl_compare.py` 中 ODL 生成的投影已经可以用 CTSimulator 的 FBP 精确重建，残差很小（参见脚本的指标打印与对比图）。
 
