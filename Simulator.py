@@ -1131,7 +1131,8 @@ class TensorUtils:
 try:
     ti.init(arch=ti.cuda, default_fp=ti.f32)
 except Exception:
-    ti.init(arch=ti.vulkan if ti._lib.core.with_vulkan() else ti.cpu, default_fp=ti.f32)
+    # 与 torch-only 数据流保持一致：优先保证 CPU 可用性（vulkan 可能无法与 torch 互操作）
+    ti.init(arch=ti.cpu, default_fp=ti.f32)
 
 
 @ti.func
@@ -2713,13 +2714,16 @@ def conebeam_backward_add_fast_ndarray(
         volume[x, y, z] += sum_val * normalization_factor
 
 
-# ==================== Field Manager (With Caching) ====================
-
-from typing import Dict, Tuple, Any  # ✓ 添加 Any
-
+# ==================== Legacy Taichi Field Manager (Deprecated) ====================
 
 class TaichiFieldManager:
-    """Taichi Field 管理器（Taichi 1.7+ 兼容版）"""
+    """
+    Legacy: Taichi Field 管理器（Taichi 1.7+ 兼容版）。
+
+    说明：
+        当前主路径已迁移到 torch.Tensor <-> ti.ndarray 直连（不再依赖 ti.field/FieldsBuilder），
+        因此本类仅保留用于历史脚本兼容（例如手动清理缓存）。
+    """
 
     _fields = {}
     _builders = {}  # ✅ 存储 FieldsBuilder
@@ -2819,10 +2823,17 @@ class TaichiFieldManager:
 
 
 class TaichiMainThreadExecutor:
-    """确保 Taichi 在主线程执行（仅梯度模式需要）"""
+    """
+    Taichi kernel 执行器（梯度模式推荐使用）。
+
+    说明：
+        PyTorch autograd 可能在多线程中执行 backward。Taichi 的运行时/编译过程对并发并不总是安全，
+        因此这里使用全局锁对 kernel 调用进行串行化，避免潜在的竞态与崩溃。
+    """
 
     _main_thread_id = threading.current_thread().ident
     _lock = threading.Lock()
+    _warned_non_main_thread = False
 
     @staticmethod
     def is_main_thread():
@@ -2832,12 +2843,14 @@ class TaichiMainThreadExecutor:
 
     @staticmethod
     def execute(func, *args, **kwargs):
-        """执行 Taichi 函数（梯度模式下检查线程）"""
+        """执行 Taichi kernel，并在多线程场景下串行化。"""
         if not TaichiMainThreadExecutor.is_main_thread():
-            raise RuntimeError(
-                "Taichi kernels must be called from the main thread during gradient computation. "
-                "This is a PyTorch autograd limitation."
-            )
+            if not TaichiMainThreadExecutor._warned_non_main_thread:
+                warnings.warn(
+                    "Taichi kernel 在非主线程中被调用；已使用全局锁串行化以确保安全，但可能降低梯度性能。",
+                    RuntimeWarning,
+                )
+                TaichiMainThreadExecutor._warned_non_main_thread = True
 
         with TaichiMainThreadExecutor._lock:
             result = func(*args, **kwargs)
@@ -2845,48 +2858,17 @@ class TaichiMainThreadExecutor:
         return result
 
 
-def _taichi_field_from_tensor(field, tensor: torch.Tensor) -> bool:
-    """尝试用 Taichi 的 torch 互操作填充 field；失败则返回 False。"""
-    if not isinstance(tensor, torch.Tensor):
-        return False
-    if hasattr(field, "from_torch"):
-        try:
-            field.from_torch(tensor.contiguous())
-            return True
-        except Exception:
-            return False
-    return False
-
-
-def _taichi_field_to_tensor(field, device: torch.device) -> Optional[torch.Tensor]:
-    """尝试将 Taichi field 直接转为 torch.Tensor；失败则返回 None。"""
-    if hasattr(field, "to_torch"):
-        try:
-            return field.to_torch(device=device)
-        except TypeError:
-            try:
-                return field.to_torch(device)
-            except Exception:
-                try:
-                    return field.to_torch()
-                except Exception:
-                    return None
-        except Exception:
-            return None
-    return None
-
-    # ==================== PyTorch Autograd Functions (Gradient Mode) ====================
+# ==================== PyTorch Autograd Functions (Gradient Mode) ====================
 
 
 class ParallelForwardFunction(Function):
-    """平行束前向投影（可微分）- 修复版"""
+    """平行束前向投影（可微分，torch+Taichi ndarray 直连）。"""
 
     @staticmethod
     def forward(ctx, image, angles, geometry, step_size):
-        ctx.save_for_backward(angles)
         ctx.geometry = geometry
-        ctx.step_size = step_size
-        ctx.original_shape = image.shape
+        ctx.step_size = float(step_size)
+        ctx.original_shape = tuple(image.shape)
 
         # 规范化到 [B,1,H,W]
         img_t = image.detach()
@@ -2899,50 +2881,60 @@ class ParallelForwardFunction(Function):
                 f"ParallelForwardFunction expects 2D/3D/4D input, got shape {tuple(img_t.shape)}"
             )
 
-        B = img_t.shape[0]
-        img_np_all = img_t.cpu().numpy()[:, 0]  # [B,H,W]
-        img_size = img_np_all.shape[1]
-        n_angles = len(angles)
-        n_det = geometry.n_detectors
+        if img_t.dtype != torch.float32:
+            img_t = img_t.float()
+        if not img_t.is_contiguous():
+            img_t = img_t.contiguous()
 
-        builder = ti.FieldsBuilder()
-        image_field = ti.field(dtype=ti.f32)
-        sinogram_field = ti.field(dtype=ti.f32)
-        angles_field = ti.field(dtype=ti.f32)
+        angles_t = angles.detach()
+        if angles_t.device != img_t.device:
+            angles_t = angles_t.to(img_t.device)
+        cos_angles = torch.cos(angles_t).float().contiguous()
+        sin_angles = torch.sin(angles_t).float().contiguous()
+        ctx.save_for_backward(cos_angles, sin_angles)
 
-        builder.dense(ti.ij, (img_size, img_size)).place(image_field)
-        builder.dense(ti.ij, (n_angles, n_det)).place(sinogram_field)
-        builder.dense(ti.i, n_angles).place(angles_field)
-        snode_tree = builder.finalize()
-
-        angles_field.from_numpy(angles.detach().cpu().numpy())
-        sino_np_all = np.empty((B, n_angles, n_det), dtype=np.float32)
-        for b in range(B):
-            image_field.from_numpy(img_np_all[b])
-            TaichiMainThreadExecutor.execute(
-                parallel_forward_kernel,
-                image_field,
-                sinogram_field,
-                angles_field,
-                geometry.detector_spacing,
-                geometry.detector_center,
-                geometry.detector_offset,
-                step_size,
-                geometry.pixel_size,
+        # 预计算 Δθ（与 parallel_backward_kernel 一致）
+        angles_np = geometry.angles
+        if len(angles_np) >= 2:
+            ctx.angle_increment = float(
+                abs(angles_np[-1] - angles_np[0]) / (len(angles_np) - 1)
             )
-            sino_np_all[b] = sinogram_field.to_numpy()
+        else:
+            ctx.angle_increment = 0.0
 
-        snode_tree.destroy()
-        sino_t = torch.from_numpy(sino_np_all).to(image.device)
+        B = int(img_t.shape[0])
+        n_angles = int(cos_angles.shape[0])
+        n_det = int(geometry.n_detectors)
+
+        sino_list: List[torch.Tensor] = []
+        for b in range(B):
+            sino_au = torch.empty(
+                (n_angles, n_det), device=img_t.device, dtype=torch.float32
+            )
+            TaichiMainThreadExecutor.execute(
+                parallel_forward_ndarray_step_kernel,
+                img_t[b, 0],
+                sino_au,
+                cos_angles,
+                sin_angles,
+                float(geometry.detector_spacing),
+                float(geometry.detector_center),
+                float(geometry.detector_offset),
+                float(ctx.step_size),
+                float(geometry.pixel_size),
+            )
+            sino_list.append(sino_au)
+
+        sino_bau = torch.stack(sino_list, dim=0)  # [B,A,U]
         if len(ctx.original_shape) == 2:
-            return sino_t[0]
+            return sino_bau[0]
         if len(ctx.original_shape) == 3:
-            return sino_t
-        return sino_t.unsqueeze(1)
+            return sino_bau
+        return sino_bau.unsqueeze(1)
 
     @staticmethod
     def backward(ctx, grad_output):
-        (angles,) = ctx.saved_tensors
+        cos_angles, sin_angles = ctx.saved_tensors
         geometry = ctx.geometry
 
         grad_t = grad_output.detach()
@@ -2955,56 +2947,57 @@ class ParallelForwardFunction(Function):
                 f"ParallelForwardFunction backward expects 2D/3D/4D input, got shape {tuple(grad_t.shape)}"
             )
 
-        grad_np_all = grad_t.cpu().numpy()[:, 0]  # [B,A,U]
-        B, n_angles, n_det = grad_np_all.shape
-        img_size = geometry.img_size_2d[0]
+        if grad_t.dtype != torch.float32:
+            grad_t = grad_t.float()
+        if not grad_t.is_contiguous():
+            grad_t = grad_t.contiguous()
 
-        builder = ti.FieldsBuilder()
-        sinogram_field = ti.field(dtype=ti.f32)
-        image_field = ti.field(dtype=ti.f32)
-        angles_field = ti.field(dtype=ti.f32)
+        B = int(grad_t.shape[0])
+        img_size = int(geometry.img_size_2d[0])
+        angle_increment = float(getattr(ctx, "angle_increment", 0.0))
 
-        builder.dense(ti.ij, (n_angles, n_det)).place(sinogram_field)
-        builder.dense(ti.ij, (img_size, img_size)).place(image_field)
-        builder.dense(ti.i, n_angles).place(angles_field)
-        snode_tree = builder.finalize()
-
-        angles_field.from_numpy(angles.detach().cpu().numpy())
-        grad_img_all = np.empty((B, img_size, img_size), dtype=np.float32)
+        grad_img_list: List[torch.Tensor] = []
         for b in range(B):
-            sinogram_field.from_numpy(grad_np_all[b])
-            TaichiMainThreadExecutor.execute(
-                parallel_backward_kernel,
-                sinogram_field,
-                image_field,
-                angles_field,
-                geometry.detector_spacing,
-                geometry.detector_center,
-                geometry.detector_offset,
-                geometry.pixel_size,
+            grad_img_yx = torch.empty(
+                (img_size, img_size), device=grad_t.device, dtype=torch.float32
             )
-            grad_img_all[b] = image_field.to_numpy()
+            TaichiMainThreadExecutor.execute(
+                parallel_backward_ndarray_kernel,
+                grad_t[b, 0],
+                grad_img_yx,
+                cos_angles,
+                sin_angles,
+                float(geometry.detector_spacing),
+                float(geometry.detector_center),
+                float(geometry.detector_offset),
+                float(geometry.pixel_size),
+                float(angle_increment),
+            )
+            grad_img_list.append(grad_img_yx)
 
-        grad_img_all *= ctx.step_size
-        snode_tree.destroy()
+        grad_bhw = torch.stack(grad_img_list, dim=0)  # [B,H,W]
+        grad_bhw = grad_bhw * float(ctx.step_size)
 
-        grad_image_t = torch.from_numpy(grad_img_all).to(grad_output.device)
         if len(ctx.original_shape) == 2:
-            grad_image_t = grad_image_t[0]
+            grad_image_t = grad_bhw[0]
+        elif len(ctx.original_shape) == 3:
+            grad_image_t = grad_bhw
         elif len(ctx.original_shape) == 4:
-            grad_image_t = grad_image_t.unsqueeze(1)
+            grad_image_t = grad_bhw.unsqueeze(1)
+        else:
+            raise ValueError(f"Unexpected original shape: {ctx.original_shape}")
+
         return grad_image_t, None, None, None
 
 
 class ParallelBackwardFunction(Function):
-    """平行束后向投影（可微分）- 修复版"""
+    """平行束后向投影（可微分，torch+Taichi ndarray 直连）。"""
 
     @staticmethod
-    def forward(ctx, sinogram, angles, geometry, step_size):  # ✅ 新增 step_size 参数
-        ctx.save_for_backward(angles)
+    def forward(ctx, sinogram, angles, geometry, step_size):
         ctx.geometry = geometry
-        ctx.step_size = step_size  # ✅ 保存 step_size
-        ctx.original_shape = sinogram.shape
+        ctx.step_size = float(step_size)
+        ctx.original_shape = tuple(sinogram.shape)
 
         # 规范化到 [B,1,A,U]
         sino_t = sinogram.detach()
@@ -3017,48 +3010,61 @@ class ParallelBackwardFunction(Function):
                 f"ParallelBackwardFunction expects 2D/3D/4D sinogram, got shape {tuple(sino_t.shape)}"
             )
 
-        sino_np_all = sino_t.cpu().numpy()[:, 0]  # [B,A,U]
-        B, n_angles, n_det = sino_np_all.shape
-        img_size = geometry.img_size_2d[0]
+        if sino_t.dtype != torch.float32:
+            sino_t = sino_t.float()
+        if not sino_t.is_contiguous():
+            sino_t = sino_t.contiguous()
 
-        builder = ti.FieldsBuilder()
-        sinogram_field = ti.field(dtype=ti.f32)
-        image_field = ti.field(dtype=ti.f32)
-        angles_field = ti.field(dtype=ti.f32)
+        angles_t = angles.detach()
+        if angles_t.device != sino_t.device:
+            angles_t = angles_t.to(sino_t.device)
+        cos_angles = torch.cos(angles_t).float().contiguous()
+        sin_angles = torch.sin(angles_t).float().contiguous()
+        ctx.save_for_backward(cos_angles, sin_angles)
 
-        builder.dense(ti.ij, (n_angles, n_det)).place(sinogram_field)
-        builder.dense(ti.ij, (img_size, img_size)).place(image_field)
-        builder.dense(ti.i, n_angles).place(angles_field)
-        snode_tree = builder.finalize()
-
-        angles_field.from_numpy(angles.cpu().numpy())
-        img_np_all = np.empty((B, img_size, img_size), dtype=np.float32)
-        for b in range(B):
-            sinogram_field.from_numpy(sino_np_all[b])
-            TaichiMainThreadExecutor.execute(
-                parallel_backward_kernel,
-                sinogram_field,
-                image_field,
-                angles_field,
-                geometry.detector_spacing,
-                geometry.detector_center,
-                geometry.pixel_size,
+        angles_np = geometry.angles
+        if len(angles_np) >= 2:
+            ctx.angle_increment = float(
+                abs(angles_np[-1] - angles_np[0]) / (len(angles_np) - 1)
             )
-            img_np_all[b] = image_field.to_numpy()
+        else:
+            ctx.angle_increment = 0.0
 
-        snode_tree.destroy()
-        image_t = torch.from_numpy(img_np_all).to(sinogram.device)
+        B = int(sino_t.shape[0])
+        img_size = int(geometry.img_size_2d[0])
+        angle_increment = float(getattr(ctx, "angle_increment", 0.0))
+
+        img_list: List[torch.Tensor] = []
+        for b in range(B):
+            img_yx = torch.empty(
+                (img_size, img_size), device=sino_t.device, dtype=torch.float32
+            )
+            TaichiMainThreadExecutor.execute(
+                parallel_backward_ndarray_kernel,
+                sino_t[b, 0],
+                img_yx,
+                cos_angles,
+                sin_angles,
+                float(geometry.detector_spacing),
+                float(geometry.detector_center),
+                float(geometry.detector_offset),
+                float(geometry.pixel_size),
+                float(angle_increment),
+            )
+            img_list.append(img_yx)
+
+        img_bhw = torch.stack(img_list, dim=0)  # [B,H,W]
         if len(ctx.original_shape) == 2:
-            return image_t[0]
+            return img_bhw[0]
         if len(ctx.original_shape) == 3:
-            return image_t
-        return image_t.unsqueeze(1)
+            return img_bhw
+        return img_bhw.unsqueeze(1)
 
     @staticmethod
     def backward(ctx, grad_output):
-        (angles,) = ctx.saved_tensors
+        cos_angles, sin_angles = ctx.saved_tensors
         geometry = ctx.geometry
-        step_size = ctx.step_size  # ✅ 取出 step_size
+        step_size = float(ctx.step_size)
 
         grad_t = grad_output.detach()
         if grad_t.ndim == 2:
@@ -3070,56 +3076,50 @@ class ParallelBackwardFunction(Function):
                 f"ParallelBackwardFunction backward expects 2D/3D/4D image, got shape {tuple(grad_t.shape)}"
             )
 
-        grad_np_all = grad_t.cpu().numpy()[:, 0]  # [B,H,W]
-        B, img_size, _ = grad_np_all.shape
-        n_angles = len(angles)
-        n_det = geometry.n_detectors
+        if grad_t.dtype != torch.float32:
+            grad_t = grad_t.float()
+        if not grad_t.is_contiguous():
+            grad_t = grad_t.contiguous()
 
-        builder = ti.FieldsBuilder()
-        image_field = ti.field(dtype=ti.f32)
-        sinogram_field = ti.field(dtype=ti.f32)
-        angles_field = ti.field(dtype=ti.f32)
+        B = int(grad_t.shape[0])
+        n_angles = int(cos_angles.shape[0])
+        n_det = int(geometry.n_detectors)
 
-        builder.dense(ti.ij, (img_size, img_size)).place(image_field)
-        builder.dense(ti.ij, (n_angles, n_det)).place(sinogram_field)
-        builder.dense(ti.i, n_angles).place(angles_field)
-        snode_tree = builder.finalize()
-
-        angles_field.from_numpy(angles.cpu().numpy())
-        grad_sino_all = np.empty((B, n_angles, n_det), dtype=np.float32)
+        grad_sino_list: List[torch.Tensor] = []
         for b in range(B):
-            image_field.from_numpy(grad_np_all[b])
-            TaichiMainThreadExecutor.execute(
-                parallel_forward_kernel,
-                image_field,
-                sinogram_field,
-                angles_field,
-                geometry.detector_spacing,
-                geometry.detector_center,
-                geometry.detector_offset,
-                step_size,
-                geometry.pixel_size,
+            grad_sino_au = torch.empty(
+                (n_angles, n_det), device=grad_t.device, dtype=torch.float32
             )
-            grad_sino_all[b] = sinogram_field.to_numpy()
+            TaichiMainThreadExecutor.execute(
+                parallel_forward_ndarray_step_kernel,
+                grad_t[b, 0],
+                grad_sino_au,
+                cos_angles,
+                sin_angles,
+                float(geometry.detector_spacing),
+                float(geometry.detector_center),
+                float(geometry.detector_offset),
+                float(step_size),
+                float(geometry.pixel_size),
+            )
+            grad_sino_list.append(grad_sino_au)
 
-        snode_tree.destroy()
-        grad_sino_t = torch.from_numpy(grad_sino_all).to(grad_output.device)
+        grad_bau = torch.stack(grad_sino_list, dim=0)  # [B,A,U]
         if len(ctx.original_shape) == 2:
-            return grad_sino_t[0], None, None, None
+            return grad_bau[0], None, None, None
         if len(ctx.original_shape) == 3:
-            return grad_sino_t, None, None, None
-        return grad_sino_t.unsqueeze(1), None, None, None
+            return grad_bau, None, None, None
+        return grad_bau.unsqueeze(1), None, None, None
 
 
 class FanBeamForwardFunction(Function):
-    """扇形束前向投影（可微分）- 修复版"""
+    """扇形束前向投影（可微分，torch+Taichi ndarray 直连）。"""
 
     @staticmethod
     def forward(ctx, image, angles, geometry, step_size):
-        ctx.save_for_backward(angles)
         ctx.geometry = geometry
-        ctx.step_size = step_size
-        ctx.original_shape = image.shape
+        ctx.step_size = float(step_size)
+        ctx.original_shape = tuple(image.shape)
 
         # 规范化到 [B,1,H,W]
         img_t = image.detach()
@@ -3132,52 +3132,63 @@ class FanBeamForwardFunction(Function):
                 f"FanBeamForwardFunction expects 2D/3D/4D input, got shape {tuple(img_t.shape)}"
             )
 
-        B = img_t.shape[0]
-        img_np_all = img_t.cpu().numpy()[:, 0]  # [B,H,W]
-        img_size = img_np_all.shape[1]
-        n_angles = len(angles)
-        n_det = geometry.n_detectors
+        if img_t.dtype != torch.float32:
+            img_t = img_t.float()
+        if not img_t.is_contiguous():
+            img_t = img_t.contiguous()
 
-        builder = ti.FieldsBuilder()
-        image_field = ti.field(dtype=ti.f32)
-        sinogram_field = ti.field(dtype=ti.f32)
-        angles_field = ti.field(dtype=ti.f32)
+        angles_t = angles.detach()
+        if angles_t.device != img_t.device:
+            angles_t = angles_t.to(img_t.device)
+        cos_angles = torch.cos(angles_t).float().contiguous()
+        sin_angles = torch.sin(angles_t).float().contiguous()
+        ctx.save_for_backward(cos_angles, sin_angles)
 
-        builder.dense(ti.ij, (img_size, img_size)).place(image_field)
-        builder.dense(ti.ij, (n_angles, n_det)).place(sinogram_field)
-        builder.dense(ti.i, n_angles).place(angles_field)
-        snode_tree = builder.finalize()
+        # 预计算 divergent Δθ（与 fanbeam_backward_kernel 一致）
+        angles_np = geometry.angles
+        if len(angles_np) >= 2:
+            delta_theta = float(abs(angles_np[-1] - angles_np[0]) / (len(angles_np) - 1))
+        else:
+            delta_theta = 0.0
+        SID = float(geometry.source_distance + geometry.detector_distance)
+        magnification = SID / float(geometry.source_distance)
+        ctx.angle_increment = delta_theta / magnification
 
-        angles_field.from_numpy(angles.detach().cpu().numpy())
-        sino_np_all = np.empty((B, n_angles, n_det), dtype=np.float32)
+        B = int(img_t.shape[0])
+        n_angles = int(cos_angles.shape[0])
+        n_det = int(geometry.n_detectors)
+
+        sino_list: List[torch.Tensor] = []
         for b in range(B):
-            image_field.from_numpy(img_np_all[b])
-            TaichiMainThreadExecutor.execute(
-                fanbeam_forward_kernel,
-                image_field,
-                sinogram_field,
-                angles_field,
-                geometry.detector_spacing,
-                geometry.detector_center,
-                geometry.detector_offset,
-                geometry.source_distance,
-                geometry.detector_distance,
-                step_size,
-                geometry.pixel_size,
+            sino_au = torch.empty(
+                (n_angles, n_det), device=img_t.device, dtype=torch.float32
             )
-            sino_np_all[b] = sinogram_field.to_numpy()
+            TaichiMainThreadExecutor.execute(
+                fanbeam_forward_ndarray_step_kernel,
+                img_t[b, 0],
+                sino_au,
+                cos_angles,
+                sin_angles,
+                float(geometry.detector_spacing),
+                float(geometry.detector_center),
+                float(geometry.detector_offset),
+                float(geometry.source_distance),
+                float(geometry.detector_distance),
+                float(ctx.step_size),
+                float(geometry.pixel_size),
+            )
+            sino_list.append(sino_au)
 
-        snode_tree.destroy()
-        sino_t = torch.from_numpy(sino_np_all).to(image.device)
+        sino_bau = torch.stack(sino_list, dim=0)  # [B,A,U]
         if len(ctx.original_shape) == 2:
-            return sino_t[0]
+            return sino_bau[0]
         if len(ctx.original_shape) == 3:
-            return sino_t
-        return sino_t.unsqueeze(1)
+            return sino_bau
+        return sino_bau.unsqueeze(1)
 
     @staticmethod
     def backward(ctx, grad_output):
-        (angles,) = ctx.saved_tensors
+        cos_angles, sin_angles = ctx.saved_tensors
         geometry = ctx.geometry
 
         grad_t = grad_output.detach()
@@ -3190,58 +3201,59 @@ class FanBeamForwardFunction(Function):
                 f"FanBeamForwardFunction backward expects 2D/3D/4D sinogram grad, got shape {tuple(grad_t.shape)}"
             )
 
-        grad_np_all = grad_t.cpu().numpy()[:, 0]  # [B,A,U]
-        B, n_angles, n_det = grad_np_all.shape
-        img_size = geometry.img_size_2d[0]
+        if grad_t.dtype != torch.float32:
+            grad_t = grad_t.float()
+        if not grad_t.is_contiguous():
+            grad_t = grad_t.contiguous()
 
-        builder = ti.FieldsBuilder()
-        sinogram_field = ti.field(dtype=ti.f32)
-        image_field = ti.field(dtype=ti.f32)
-        angles_field = ti.field(dtype=ti.f32)
+        B = int(grad_t.shape[0])
+        img_size = int(geometry.img_size_2d[0])
+        angle_increment = float(getattr(ctx, "angle_increment", 0.0))
 
-        builder.dense(ti.ij, (n_angles, n_det)).place(sinogram_field)
-        builder.dense(ti.ij, (img_size, img_size)).place(image_field)
-        builder.dense(ti.i, n_angles).place(angles_field)
-        snode_tree = builder.finalize()
-
-        angles_field.from_numpy(angles.detach().cpu().numpy())
-        grad_img_all = np.empty((B, img_size, img_size), dtype=np.float32)
+        grad_img_list: List[torch.Tensor] = []
         for b in range(B):
-            sinogram_field.from_numpy(grad_np_all[b])
-            TaichiMainThreadExecutor.execute(
-                fanbeam_backward_kernel,
-                sinogram_field,
-                image_field,
-                angles_field,
-                geometry.detector_spacing,
-                geometry.detector_center,
-                geometry.detector_offset,
-                geometry.source_distance,
-                geometry.detector_distance,
-                geometry.pixel_size,
+            grad_img_yx = torch.empty(
+                (img_size, img_size), device=grad_t.device, dtype=torch.float32
             )
-            grad_img_all[b] = image_field.to_numpy()
+            TaichiMainThreadExecutor.execute(
+                fanbeam_backward_ndarray_kernel,
+                grad_t[b, 0],
+                grad_img_yx,
+                cos_angles,
+                sin_angles,
+                float(geometry.detector_spacing),
+                float(geometry.detector_center),
+                float(geometry.detector_offset),
+                float(geometry.source_distance),
+                float(geometry.detector_distance),
+                float(geometry.pixel_size),
+                float(angle_increment),
+            )
+            grad_img_list.append(grad_img_yx)
 
-        grad_img_all *= ctx.step_size
-        snode_tree.destroy()
+        grad_bhw = torch.stack(grad_img_list, dim=0)  # [B,H,W]
+        grad_bhw = grad_bhw * float(ctx.step_size)
 
-        grad_image_t = torch.from_numpy(grad_img_all).to(grad_output.device)
         if len(ctx.original_shape) == 2:
-            grad_image_t = grad_image_t[0]
+            grad_image_t = grad_bhw[0]
+        elif len(ctx.original_shape) == 3:
+            grad_image_t = grad_bhw
         elif len(ctx.original_shape) == 4:
-            grad_image_t = grad_image_t.unsqueeze(1)
+            grad_image_t = grad_bhw.unsqueeze(1)
+        else:
+            raise ValueError(f"Unexpected original shape: {ctx.original_shape}")
+
         return grad_image_t, None, None, None
 
 
 class FanBeamBackwardFunction(Function):
-    """扇形束后向投影（可微分）- 修复版"""
+    """扇形束后向投影（可微分，torch+Taichi ndarray 直连）。"""
 
     @staticmethod
-    def forward(ctx, sinogram, angles, geometry, step_size):  # ✅ 新增 step_size
-        ctx.save_for_backward(angles)
+    def forward(ctx, sinogram, angles, geometry, step_size):
         ctx.geometry = geometry
-        ctx.step_size = step_size  # ✅ 保存
-        ctx.original_shape = sinogram.shape
+        ctx.step_size = float(step_size)
+        ctx.original_shape = tuple(sinogram.shape)
 
         # 规范化到 [B,1,A,U]
         sino_t = sinogram.detach()
@@ -3253,52 +3265,64 @@ class FanBeamBackwardFunction(Function):
             raise ValueError(
                 f"FanBeamBackwardFunction expects 2D/3D/4D sinogram, got shape {tuple(sino_t.shape)}"
             )
+        if sino_t.dtype != torch.float32:
+            sino_t = sino_t.float()
+        if not sino_t.is_contiguous():
+            sino_t = sino_t.contiguous()
 
-        sino_np_all = sino_t.cpu().numpy()[:, 0]  # [B,A,U]
-        B, n_angles, n_det = sino_np_all.shape
-        img_size = geometry.img_size_2d[0]
+        angles_t = angles.detach()
+        if angles_t.device != sino_t.device:
+            angles_t = angles_t.to(sino_t.device)
+        cos_angles = torch.cos(angles_t).float().contiguous()
+        sin_angles = torch.sin(angles_t).float().contiguous()
+        ctx.save_for_backward(cos_angles, sin_angles)
 
-        builder = ti.FieldsBuilder()
-        sinogram_field = ti.field(dtype=ti.f32)
-        image_field = ti.field(dtype=ti.f32)
-        angles_field = ti.field(dtype=ti.f32)
+        angles_np = geometry.angles
+        if len(angles_np) >= 2:
+            delta_theta = float(abs(angles_np[-1] - angles_np[0]) / (len(angles_np) - 1))
+        else:
+            delta_theta = 0.0
+        SID = float(geometry.source_distance + geometry.detector_distance)
+        magnification = SID / float(geometry.source_distance)
+        ctx.angle_increment = delta_theta / magnification
 
-        builder.dense(ti.ij, (n_angles, n_det)).place(sinogram_field)
-        builder.dense(ti.ij, (img_size, img_size)).place(image_field)
-        builder.dense(ti.i, n_angles).place(angles_field)
-        snode_tree = builder.finalize()
+        B = int(sino_t.shape[0])
+        img_size = int(geometry.img_size_2d[0])
+        angle_increment = float(getattr(ctx, "angle_increment", 0.0))
 
-        angles_field.from_numpy(angles.cpu().numpy())
-        img_np_all = np.empty((B, img_size, img_size), dtype=np.float32)
+        img_list: List[torch.Tensor] = []
         for b in range(B):
-            sinogram_field.from_numpy(sino_np_all[b])
-            TaichiMainThreadExecutor.execute(
-                fanbeam_backward_kernel,
-                sinogram_field,
-                image_field,
-                angles_field,
-                geometry.detector_spacing,
-                geometry.detector_center,
-                geometry.detector_offset,
-                geometry.source_distance,
-                geometry.detector_distance,
-                geometry.pixel_size,
+            img_yx = torch.empty(
+                (img_size, img_size), device=sino_t.device, dtype=torch.float32
             )
-            img_np_all[b] = image_field.to_numpy()
+            TaichiMainThreadExecutor.execute(
+                fanbeam_backward_ndarray_kernel,
+                sino_t[b, 0],
+                img_yx,
+                cos_angles,
+                sin_angles,
+                float(geometry.detector_spacing),
+                float(geometry.detector_center),
+                float(geometry.detector_offset),
+                float(geometry.source_distance),
+                float(geometry.detector_distance),
+                float(geometry.pixel_size),
+                float(angle_increment),
+            )
+            img_list.append(img_yx)
 
-        snode_tree.destroy()
-        image_t = torch.from_numpy(img_np_all).to(sinogram.device)
+        img_bhw = torch.stack(img_list, dim=0)  # [B,H,W]
         if len(ctx.original_shape) == 2:
-            return image_t[0]
+            return img_bhw[0]
         if len(ctx.original_shape) == 3:
-            return image_t
-        return image_t.unsqueeze(1)
+            return img_bhw
+        return img_bhw.unsqueeze(1)
 
     @staticmethod
     def backward(ctx, grad_output):
-        (angles,) = ctx.saved_tensors
+        cos_angles, sin_angles = ctx.saved_tensors
         geometry = ctx.geometry
-        step_size = ctx.step_size  # ✅ 取出
+        step_size = float(ctx.step_size)
 
         grad_t = grad_output.detach()
         if grad_t.ndim == 2:
@@ -3309,61 +3333,54 @@ class FanBeamBackwardFunction(Function):
             raise ValueError(
                 f"FanBeamBackwardFunction backward expects 2D/3D/4D image, got shape {tuple(grad_t.shape)}"
             )
+        if grad_t.dtype != torch.float32:
+            grad_t = grad_t.float()
+        if not grad_t.is_contiguous():
+            grad_t = grad_t.contiguous()
 
-        grad_np_all = grad_t.cpu().numpy()[:, 0]  # [B,H,W]
-        B, img_size, _ = grad_np_all.shape
-        n_angles = len(angles)
-        n_det = geometry.n_detectors
+        B = int(grad_t.shape[0])
+        n_angles = int(cos_angles.shape[0])
+        n_det = int(geometry.n_detectors)
 
-        builder = ti.FieldsBuilder()
-        image_field = ti.field(dtype=ti.f32)
-        sinogram_field = ti.field(dtype=ti.f32)
-        angles_field = ti.field(dtype=ti.f32)
-
-        builder.dense(ti.ij, (img_size, img_size)).place(image_field)
-        builder.dense(ti.ij, (n_angles, n_det)).place(sinogram_field)
-        builder.dense(ti.i, n_angles).place(angles_field)
-        snode_tree = builder.finalize()
-
-        angles_field.from_numpy(angles.cpu().numpy())
-        grad_sino_all = np.empty((B, n_angles, n_det), dtype=np.float32)
+        grad_sino_list: List[torch.Tensor] = []
         for b in range(B):
-            image_field.from_numpy(grad_np_all[b])
-            TaichiMainThreadExecutor.execute(
-                fanbeam_forward_kernel,
-                image_field,
-                sinogram_field,
-                angles_field,
-                geometry.detector_spacing,
-                geometry.detector_center,
-                geometry.detector_offset,
-                geometry.source_distance,
-                geometry.detector_distance,
-                step_size,
-                geometry.pixel_size,
+            grad_sino_au = torch.empty(
+                (n_angles, n_det), device=grad_t.device, dtype=torch.float32
             )
-            grad_sino_all[b] = sinogram_field.to_numpy()
+            TaichiMainThreadExecutor.execute(
+                fanbeam_forward_ndarray_step_kernel,
+                grad_t[b, 0],
+                grad_sino_au,
+                cos_angles,
+                sin_angles,
+                float(geometry.detector_spacing),
+                float(geometry.detector_center),
+                float(geometry.detector_offset),
+                float(geometry.source_distance),
+                float(geometry.detector_distance),
+                float(step_size),
+                float(geometry.pixel_size),
+            )
+            grad_sino_list.append(grad_sino_au)
 
-        snode_tree.destroy()
-        grad_sino_t = torch.from_numpy(grad_sino_all).to(grad_output.device)
+        grad_bau = torch.stack(grad_sino_list, dim=0)  # [B,A,U]
         if len(ctx.original_shape) == 2:
-            return grad_sino_t[0], None, None, None
+            return grad_bau[0], None, None, None
         if len(ctx.original_shape) == 3:
-            return grad_sino_t, None, None, None
-        return grad_sino_t.unsqueeze(1), None, None, None
+            return grad_bau, None, None, None
+        return grad_bau.unsqueeze(1), None, None, None
 
 
 class ConeBeamForwardFunction(Function):
-    """锥束前向投影（可微分）- 修复版"""
+    """锥束前向投影（可微分，torch+Taichi ndarray 直连）。"""
 
     @staticmethod
     def forward(ctx, volume, angles, geometry, step_size):
-        ctx.save_for_backward(angles)
         ctx.geometry = geometry
-        ctx.step_size = step_size
-        ctx.original_shape = volume.shape
+        ctx.step_size = float(step_size)
+        ctx.original_shape = tuple(volume.shape)
 
-        # 规范化到 [B,1,H,W,L]
+        # 规范化到 [B,1,nx,ny,nz]
         vol_t = volume.detach()
         if vol_t.ndim == 3:
             vol_t = vol_t.unsqueeze(0).unsqueeze(0)
@@ -3374,57 +3391,69 @@ class ConeBeamForwardFunction(Function):
                 f"ConeBeamForwardFunction expects 3D/4D/5D volume, got shape {tuple(vol_t.shape)}"
             )
 
-        B = vol_t.shape[0]
-        vol_np_all = vol_t.cpu().numpy()[:, 0]  # [B,nx,ny,nz]
-        nx, ny, nz = vol_np_all.shape[1:]
-        n_angles = len(angles)
+        if vol_t.dtype != torch.float32:
+            vol_t = vol_t.float()
+        if not vol_t.is_contiguous():
+            vol_t = vol_t.contiguous()
+
+        angles_t = angles.detach()
+        if angles_t.device != vol_t.device:
+            angles_t = angles_t.to(vol_t.device)
+        cos_angles = torch.cos(angles_t).float().contiguous()
+        sin_angles = torch.sin(angles_t).float().contiguous()
+        ctx.save_for_backward(cos_angles, sin_angles)
+
+        # 预计算 divergent Δθ（与 conebeam_backward_kernel 一致）
+        angles_np = geometry.angles
+        if len(angles_np) >= 2:
+            delta_theta = float(abs(angles_np[-1] - angles_np[0]) / (len(angles_np) - 1))
+        else:
+            delta_theta = 0.0
+        SID = float(geometry.source_distance + geometry.detector_distance)
+        magnification = SID / float(geometry.source_distance)
+        ctx.norm_factor = delta_theta / magnification
+
+        B = int(vol_t.shape[0])
+        n_angles = int(cos_angles.shape[0])
         nu, nv = geometry.detector_size
+        nu, nv = int(nu), int(nv)
 
-        builder = ti.FieldsBuilder()
-        volume_field = ti.field(dtype=ti.f32)
-        projection_field = ti.field(dtype=ti.f32)
-        angles_field = ti.field(dtype=ti.f32)
-
-        builder.dense(ti.ijk, (nx, ny, nz)).place(volume_field)
-        builder.dense(ti.ijk, (n_angles, nu, nv)).place(projection_field)
-        builder.dense(ti.i, n_angles).place(angles_field)
-        snode_tree = builder.finalize()
-
-        angles_field.from_numpy(angles.detach().cpu().numpy())
-        proj_np_all = np.empty((B, n_angles, nu, nv), dtype=np.float32)
+        proj_list: List[torch.Tensor] = []
         for b in range(B):
-            volume_field.from_numpy(vol_np_all[b])
-            TaichiMainThreadExecutor.execute(
-                conebeam_forward_kernel,
-                volume_field,
-                projection_field,
-                angles_field,
-                geometry.detector_spacing[0],
-                geometry.detector_spacing[1],
-                geometry.detector_center[0],
-                geometry.detector_center[1],
-                geometry.detector_offset[0],
-                geometry.detector_offset[1],
-                geometry.source_distance,
-                geometry.detector_distance,
-                step_size,
-                geometry.voxel_size[0],
-                geometry.voxel_size[1],
-                geometry.voxel_size[2],
+            proj_auv = torch.empty(
+                (n_angles, nu, nv), device=vol_t.device, dtype=torch.float32
             )
-            proj_np_all[b] = projection_field.to_numpy()
+            TaichiMainThreadExecutor.execute(
+                conebeam_forward_ndarray_step_kernel,
+                vol_t[b, 0],
+                proj_auv,
+                cos_angles,
+                sin_angles,
+                float(geometry.detector_spacing[0]),
+                float(geometry.detector_spacing[1]),
+                float(geometry.detector_center[0]),
+                float(geometry.detector_center[1]),
+                float(geometry.detector_offset[0]),
+                float(geometry.detector_offset[1]),
+                float(geometry.source_distance),
+                float(geometry.detector_distance),
+                float(ctx.step_size),
+                float(geometry.voxel_size[0]),
+                float(geometry.voxel_size[1]),
+                float(geometry.voxel_size[2]),
+            )
+            proj_list.append(proj_auv)
 
-        snode_tree.destroy()
-        proj_t = torch.from_numpy(proj_np_all).to(volume.device)
+        proj_bauv = torch.stack(proj_list, dim=0)  # [B,A,U,V]
         if len(ctx.original_shape) == 3:
-            return proj_t[0]
+            return proj_bauv[0]
         if len(ctx.original_shape) == 4:
-            return proj_t
-        return proj_t.unsqueeze(1)
+            return proj_bauv
+        return proj_bauv.unsqueeze(1)
 
     @staticmethod
     def backward(ctx, grad_output):
-        (angles,) = ctx.saved_tensors
+        cos_angles, sin_angles = ctx.saved_tensors
         geometry = ctx.geometry
 
         grad_t = grad_output.detach()
@@ -3437,63 +3466,63 @@ class ConeBeamForwardFunction(Function):
                 f"ConeBeamForwardFunction backward expects 3D/4D/5D projection grad, got shape {tuple(grad_t.shape)}"
             )
 
-        grad_np_all = grad_t.cpu().numpy()[:, 0]  # [B,A,U,V]
-        B, n_angles, nu, nv = grad_np_all.shape
+        if grad_t.dtype != torch.float32:
+            grad_t = grad_t.float()
+        if not grad_t.is_contiguous():
+            grad_t = grad_t.contiguous()
+
+        B = int(grad_t.shape[0])
         nx, ny, nz = geometry.volume_size
+        nx, ny, nz = int(nx), int(ny), int(nz)
+        norm = float(getattr(ctx, "norm_factor", 0.0))
 
-        builder = ti.FieldsBuilder()
-        projection_field = ti.field(dtype=ti.f32)
-        volume_field = ti.field(dtype=ti.f32)
-        angles_field = ti.field(dtype=ti.f32)
-
-        builder.dense(ti.ijk, (n_angles, nu, nv)).place(projection_field)
-        builder.dense(ti.ijk, (nx, ny, nz)).place(volume_field)
-        builder.dense(ti.i, n_angles).place(angles_field)
-        snode_tree = builder.finalize()
-
-        angles_field.from_numpy(angles.detach().cpu().numpy())
-        grad_vol_all = np.empty((B, nx, ny, nz), dtype=np.float32)
+        grad_vol_list: List[torch.Tensor] = []
         for b in range(B):
-            projection_field.from_numpy(grad_np_all[b])
+            vol_xyz = torch.zeros((nx, ny, nz), device=grad_t.device, dtype=torch.float32)
             TaichiMainThreadExecutor.execute(
-                conebeam_backward_kernel,
-                projection_field,
-                volume_field,
-                angles_field,
-                geometry.detector_spacing[0],
-                geometry.detector_spacing[1],
-                geometry.detector_center[0],
-                geometry.detector_center[1],
-                geometry.detector_offset[0],
-                geometry.detector_offset[1],
-                geometry.source_distance,
-                geometry.detector_distance,
-                geometry.voxel_size[0],
-                geometry.voxel_size[1],
-                geometry.voxel_size[2],
+                conebeam_backward_add_fast_ndarray,
+                grad_t[b, 0],
+                vol_xyz,
+                cos_angles,
+                sin_angles,
+                float(geometry.detector_spacing[0]),
+                float(geometry.detector_spacing[1]),
+                float(geometry.detector_center[0]),
+                float(geometry.detector_center[1]),
+                float(geometry.detector_offset[0]),
+                float(geometry.detector_offset[1]),
+                float(geometry.source_distance),
+                float(geometry.detector_distance),
+                float(geometry.voxel_size[0]),
+                float(geometry.voxel_size[1]),
+                float(geometry.voxel_size[2]),
+                float(norm),
             )
-            grad_vol_all[b] = volume_field.to_numpy()
+            grad_vol_list.append(vol_xyz)
 
-        grad_vol_all *= ctx.step_size
-        snode_tree.destroy()
+        grad_bxyz = torch.stack(grad_vol_list, dim=0)  # [B,nx,ny,nz]
+        grad_bxyz = grad_bxyz * float(ctx.step_size)
 
-        grad_volume_t = torch.from_numpy(grad_vol_all).to(grad_output.device)
         if len(ctx.original_shape) == 3:
-            grad_volume_t = grad_volume_t[0]
+            grad_volume_t = grad_bxyz[0]
+        elif len(ctx.original_shape) == 4:
+            grad_volume_t = grad_bxyz
         elif len(ctx.original_shape) == 5:
-            grad_volume_t = grad_volume_t.unsqueeze(1)
+            grad_volume_t = grad_bxyz.unsqueeze(1)
+        else:
+            raise ValueError(f"Unexpected original shape: {ctx.original_shape}")
+
         return grad_volume_t, None, None, None
 
 
 class ConeBeamBackwardFunction(Function):
-    """锥束后向投影（可微分）- 修复版"""
+    """锥束后向投影（可微分，torch+Taichi ndarray 直连）。"""
 
     @staticmethod
-    def forward(ctx, projection, angles, geometry, step_size):  # ✅ 新增 step_size
-        ctx.save_for_backward(angles)
+    def forward(ctx, projection, angles, geometry, step_size):
         ctx.geometry = geometry
-        ctx.step_size = step_size  # ✅ 保存
-        ctx.original_shape = projection.shape
+        ctx.step_size = float(step_size)
+        ctx.original_shape = tuple(projection.shape)
 
         # 规范化到 [B,1,A,U,V]
         proj_t = projection.detach()
@@ -3506,56 +3535,69 @@ class ConeBeamBackwardFunction(Function):
                 f"ConeBeamBackwardFunction expects 3D/4D/5D projection, got shape {tuple(proj_t.shape)}"
             )
 
-        proj_np_all = proj_t.cpu().numpy()[:, 0]  # [B,A,U,V]
-        B, n_angles, nu, nv = proj_np_all.shape
+        if proj_t.dtype != torch.float32:
+            proj_t = proj_t.float()
+        if not proj_t.is_contiguous():
+            proj_t = proj_t.contiguous()
+
+        angles_t = angles.detach()
+        if angles_t.device != proj_t.device:
+            angles_t = angles_t.to(proj_t.device)
+        cos_angles = torch.cos(angles_t).float().contiguous()
+        sin_angles = torch.sin(angles_t).float().contiguous()
+        ctx.save_for_backward(cos_angles, sin_angles)
+
+        # 归一化系数（与 conebeam_backward_kernel 一致）
+        angles_np = geometry.angles
+        if len(angles_np) >= 2:
+            delta_theta = float(abs(angles_np[-1] - angles_np[0]) / (len(angles_np) - 1))
+        else:
+            delta_theta = 0.0
+        SID = float(geometry.source_distance + geometry.detector_distance)
+        magnification = SID / float(geometry.source_distance)
+        ctx.norm_factor = delta_theta / magnification
+
+        B = int(proj_t.shape[0])
         nx, ny, nz = geometry.volume_size
+        nx, ny, nz = int(nx), int(ny), int(nz)
+        norm = float(getattr(ctx, "norm_factor", 0.0))
 
-        builder = ti.FieldsBuilder()
-        projection_field = ti.field(dtype=ti.f32)
-        volume_field = ti.field(dtype=ti.f32)
-        angles_field = ti.field(dtype=ti.f32)
-
-        builder.dense(ti.ijk, (n_angles, nu, nv)).place(projection_field)
-        builder.dense(ti.ijk, (nx, ny, nz)).place(volume_field)
-        builder.dense(ti.i, n_angles).place(angles_field)
-        snode_tree = builder.finalize()
-
-        angles_field.from_numpy(angles.cpu().numpy())
-        vol_np_all = np.empty((B, nx, ny, nz), dtype=np.float32)
+        vol_list: List[torch.Tensor] = []
         for b in range(B):
-            projection_field.from_numpy(proj_np_all[b])
+            vol_xyz = torch.zeros((nx, ny, nz), device=proj_t.device, dtype=torch.float32)
             TaichiMainThreadExecutor.execute(
-                conebeam_backward_kernel,
-                projection_field,
-                volume_field,
-                angles_field,
-                geometry.detector_spacing[0],
-                geometry.detector_spacing[1],
-                geometry.detector_center[0],
-                geometry.detector_center[1],
-                geometry.detector_offset[0],
-                geometry.detector_offset[1],
-                geometry.source_distance,
-                geometry.detector_distance,
-                geometry.voxel_size[0],
-                geometry.voxel_size[1],
-                geometry.voxel_size[2],
+                conebeam_backward_add_fast_ndarray,
+                proj_t[b, 0],
+                vol_xyz,
+                cos_angles,
+                sin_angles,
+                float(geometry.detector_spacing[0]),
+                float(geometry.detector_spacing[1]),
+                float(geometry.detector_center[0]),
+                float(geometry.detector_center[1]),
+                float(geometry.detector_offset[0]),
+                float(geometry.detector_offset[1]),
+                float(geometry.source_distance),
+                float(geometry.detector_distance),
+                float(geometry.voxel_size[0]),
+                float(geometry.voxel_size[1]),
+                float(geometry.voxel_size[2]),
+                float(norm),
             )
-            vol_np_all[b] = volume_field.to_numpy()
+            vol_list.append(vol_xyz)
 
-        snode_tree.destroy()
-        volume_t = torch.from_numpy(vol_np_all).to(projection.device)
+        vol_bxyz = torch.stack(vol_list, dim=0)  # [B,nx,ny,nz]
         if len(ctx.original_shape) == 3:
-            return volume_t[0]
+            return vol_bxyz[0]
         if len(ctx.original_shape) == 4:
-            return volume_t
-        return volume_t.unsqueeze(1)
+            return vol_bxyz
+        return vol_bxyz.unsqueeze(1)
 
     @staticmethod
     def backward(ctx, grad_output):
-        (angles,) = ctx.saved_tensors
+        cos_angles, sin_angles = ctx.saved_tensors
         geometry = ctx.geometry
-        step_size = ctx.step_size  # ✅ 取出
+        step_size = float(ctx.step_size)
 
         grad_t = grad_output.detach()
         if grad_t.ndim == 3:
@@ -3567,52 +3609,48 @@ class ConeBeamBackwardFunction(Function):
                 f"ConeBeamBackwardFunction backward expects 3D/4D/5D volume grad, got shape {tuple(grad_t.shape)}"
             )
 
-        grad_np_all = grad_t.cpu().numpy()[:, 0]  # [B,nx,ny,nz]
-        B, nx, ny, nz = grad_np_all.shape
-        n_angles = len(angles)
+        if grad_t.dtype != torch.float32:
+            grad_t = grad_t.float()
+        if not grad_t.is_contiguous():
+            grad_t = grad_t.contiguous()
+
+        B = int(grad_t.shape[0])
+        n_angles = int(cos_angles.shape[0])
         nu, nv = geometry.detector_size
+        nu, nv = int(nu), int(nv)
 
-        builder = ti.FieldsBuilder()
-        volume_field = ti.field(dtype=ti.f32)
-        projection_field = ti.field(dtype=ti.f32)
-        angles_field = ti.field(dtype=ti.f32)
-
-        builder.dense(ti.ijk, (nx, ny, nz)).place(volume_field)
-        builder.dense(ti.ijk, (n_angles, nu, nv)).place(projection_field)
-        builder.dense(ti.i, n_angles).place(angles_field)
-        snode_tree = builder.finalize()
-
-        angles_field.from_numpy(angles.cpu().numpy())
-        grad_proj_all = np.empty((B, n_angles, nu, nv), dtype=np.float32)
+        grad_proj_list: List[torch.Tensor] = []
         for b in range(B):
-            volume_field.from_numpy(grad_np_all[b])
-            TaichiMainThreadExecutor.execute(
-                conebeam_forward_kernel,
-                volume_field,
-                projection_field,
-                angles_field,
-                geometry.detector_spacing[0],
-                geometry.detector_spacing[1],
-                geometry.detector_center[0],
-                geometry.detector_center[1],
-                geometry.detector_offset[0],
-                geometry.detector_offset[1],
-                geometry.source_distance,
-                geometry.detector_distance,
-                step_size,
-                geometry.voxel_size[0],
-                geometry.voxel_size[1],
-                geometry.voxel_size[2],
+            grad_proj_auv = torch.empty(
+                (n_angles, nu, nv), device=grad_t.device, dtype=torch.float32
             )
-            grad_proj_all[b] = projection_field.to_numpy()
+            TaichiMainThreadExecutor.execute(
+                conebeam_forward_ndarray_step_kernel,
+                grad_t[b, 0],
+                grad_proj_auv,
+                cos_angles,
+                sin_angles,
+                float(geometry.detector_spacing[0]),
+                float(geometry.detector_spacing[1]),
+                float(geometry.detector_center[0]),
+                float(geometry.detector_center[1]),
+                float(geometry.detector_offset[0]),
+                float(geometry.detector_offset[1]),
+                float(geometry.source_distance),
+                float(geometry.detector_distance),
+                float(step_size),
+                float(geometry.voxel_size[0]),
+                float(geometry.voxel_size[1]),
+                float(geometry.voxel_size[2]),
+            )
+            grad_proj_list.append(grad_proj_auv)
 
-        snode_tree.destroy()
-        grad_proj_t = torch.from_numpy(grad_proj_all).to(grad_output.device)
+        grad_bauv = torch.stack(grad_proj_list, dim=0)  # [B,A,U,V]
         if len(ctx.original_shape) == 3:
-            return grad_proj_t[0], None, None, None
+            return grad_bauv[0], None, None, None
         if len(ctx.original_shape) == 4:
-            return grad_proj_t, None, None, None
-        return grad_proj_t.unsqueeze(1), None, None, None
+            return grad_bauv, None, None, None
+        return grad_bauv.unsqueeze(1), None, None, None
 
 
 class ProjectionOperator(ABC, nn.Module):
@@ -3642,10 +3680,7 @@ class ProjectionOperator(ABC, nn.Module):
         # angles：torch backend 下放到 self.device（便于 Taichi ndarray 直连 / 避免频繁 H2D）
         angles_np = geometry.angles
         angles_t = torch.from_numpy(angles_np).float()
-        if self.backend == "torch":
-            angles_t = angles_t.to(self.device)
-        else:
-            angles_t = angles_t.cpu()
+        angles_t = angles_t.to(self.device)
         self.register_buffer("angles", angles_t)
 
         # 预存 sin/cos：避免 kernel 内部重复三角函数（Parallel/Fan 的 backprojection 同样受益）
@@ -3665,19 +3700,6 @@ class ProjectionOperator(ABC, nn.Module):
             SID = float(geometry.source_distance + geometry.detector_distance)
             magnification = SID / float(geometry.source_distance)
             self._angle_increment_divergent = self._angle_increment / magnification
-
-        # 配置 Taichi field 缓存：
-        # - 梯度模式：禁用（避免 Autograd/线程限制与显存波动）
-        # - ConeBeam：默认禁用（field 体积巨大，易 OOM；常用路径走 ti.ndarray 直连不需要缓存）
-        # - 其他 2D 几何：默认启用（field 小且复用收益明显）
-        if grad_enabled:
-            TaichiFieldManager.set_cache_mode(False)
-        elif isinstance(self.geometry, ConeBeamGeometry):
-            TaichiFieldManager.set_cache_mode(False)
-        elif isinstance(self.geometry, (ParallelBeamGeometry, FanBeamGeometry)):
-            TaichiFieldManager.set_cache_mode(True)
-        else:
-            TaichiFieldManager.set_cache_mode(False)
 
         if grad_enabled and ray_mode != "step":
             raise ValueError("Gradient mode currently仅支持步进法（ray_mode='step'）。")
@@ -3716,12 +3738,11 @@ class ProjectionOperator(ABC, nn.Module):
         original_ndim = t.ndim
         input_device = t.device if isinstance(data, torch.Tensor) else self.device
 
-        # backend 语义：numpy 模式下内部统一在 CPU；torch 模式保持输入设备（numpy 输入则用 self.device）
-        if self.backend == "numpy":
-            t = t.cpu()
-        else:
-            if not isinstance(data, torch.Tensor):
-                t = t.to(self.device)
+        # 内部统一用 torch 张量计算（numpy backend 仅影响 I/O 类型）
+        # - torch 输入：仍记录原始 device，用于输出恢复；内部计算使用 self.device
+        # - numpy 输入：转 torch 并放到 self.device
+        if t.device != self.device:
+            t = t.to(self.device)
 
         if isinstance(self.geometry, ConeBeamGeometry):
             # 3D volume
@@ -3779,11 +3800,9 @@ class ProjectionOperator(ABC, nn.Module):
         original_ndim = t.ndim
         input_device = t.device if isinstance(data, torch.Tensor) else self.device
 
-        if self.backend == "numpy":
-            t = t.cpu()
-        else:
-            if not isinstance(data, torch.Tensor):
-                t = t.to(self.device)
+        # 内部统一用 torch 张量计算（numpy backend 仅影响 I/O 类型）
+        if t.device != self.device:
+            t = t.to(self.device)
 
         if isinstance(self.geometry, ConeBeamGeometry):
             if t.ndim == 3:  # [A,U,V]
@@ -3849,12 +3868,12 @@ class ProjectionOperator(ABC, nn.Module):
         # torch backend: 保持原设备
         return out.to(meta["device"])
 
-    def _forward_no_grad(self, image_np: np.ndarray) -> np.ndarray:
-        """无梯度前向投影（使用缓存）"""
+    def _forward_no_grad(self, image: torch.Tensor) -> torch.Tensor:
+        """无梯度前向投影（torch-only 内核）"""
         raise NotImplementedError
 
-    def _backward_no_grad(self, sino_np: np.ndarray) -> np.ndarray:
-        """无梯度后向投影（使用缓存）"""
+    def _backward_no_grad(self, sino: torch.Tensor) -> torch.Tensor:
+        """无梯度后向投影（torch-only 内核）"""
         raise NotImplementedError
 
 
@@ -3872,23 +3891,9 @@ class ParallelBeamProjector(ProjectionOperator):
                 image_t, self.angles, self.geometry, self.step_size
             )  # [B,1,A,U]
         else:
-            # 非梯度模式：逐 batch 调用 Taichi kernel（torch backend 时尽量避免 CPU round-trip）
-            if self.backend == "torch":
-                sino_list = [
-                    self._forward_no_grad(image_t[b, 0]) for b in range(B)
-                ]
-            else:
-                img_np_all = image_t.detach().cpu().numpy()[:, 0]  # [B,H,W]
-                sino_list = [self._forward_no_grad(img_np_all[b]) for b in range(B)]
-
-            if isinstance(sino_list[0], torch.Tensor):
-                sinogram_t = torch.stack(sino_list, dim=0).unsqueeze(1)
-            else:
-                sinogram_np = np.stack(sino_list, axis=0)  # [B,A,U]
-                sinogram_t = torch.from_numpy(sinogram_np).unsqueeze(1)
-
-            if self.backend == "torch":
-                sinogram_t = sinogram_t.to(meta["device"])
+            # 非梯度模式：逐 batch 调用 torch-only Taichi ndarray kernel
+            sino_list = [self._forward_no_grad(image_t[b, 0]) for b in range(B)]
+            sinogram_t = torch.stack(sino_list, dim=0).unsqueeze(1)  # [B,1,A,U]
 
         return self._restore_output(sinogram_t, meta)
 
@@ -3902,225 +3907,98 @@ class ParallelBeamProjector(ProjectionOperator):
                 sino_t, self.angles, self.geometry, self.step_size
             )  # [B,1,H,W]
         else:
-            if self.backend == "torch":
-                img_list = [
-                    self._backward_no_grad(sino_t[b, 0]) for b in range(B)
-                ]
-            else:
-                sino_np_all = sino_t.detach().cpu().numpy()[:, 0]  # [B,A,U]
-                img_list = [self._backward_no_grad(sino_np_all[b]) for b in range(B)]
-
-            if isinstance(img_list[0], torch.Tensor):
-                image_t = torch.stack(img_list, dim=0).unsqueeze(1)
-            else:
-                image_np = np.stack(img_list, axis=0)  # [B,H,W]
-                image_t = torch.from_numpy(image_np).unsqueeze(1)
-
-            if self.backend == "torch":
-                image_t = image_t.to(meta["device"])
+            img_list = [self._backward_no_grad(sino_t[b, 0]) for b in range(B)]
+            image_t = torch.stack(img_list, dim=0).unsqueeze(1)  # [B,1,H,W]
 
         return self._restore_output(image_t, meta)
 
-    def _forward_no_grad(
-        self, image_np: Union[np.ndarray, torch.Tensor]
-    ) -> Union[np.ndarray, torch.Tensor]:
-        """无梯度前向投影（torch backend 时尽量走 taichi<->torch 直连）"""
-        # ✅ fast path: torch CUDA 张量直连 Taichi ndarray（避免额外 ti.field 分配/拷贝）
-        if isinstance(image_np, torch.Tensor) and image_np.device.type == "cuda":
-            img = image_np
-            if img.dtype != torch.float32:
-                img = img.float()
-            if not img.is_contiguous():
-                img = img.contiguous()
+    def _forward_no_grad(self, image: torch.Tensor) -> torch.Tensor:
+        """无梯度前向投影（Taichi ndarray 直连，torch-only）。"""
+        if not isinstance(image, torch.Tensor):
+            raise TypeError(f"Expected torch.Tensor, got {type(image)}")
 
-            n_angles = int(self.geometry.n_angles)
-            n_det = int(self.geometry.n_detectors)
-            sino_au = torch.empty(
-                (n_angles, n_det), device=img.device, dtype=torch.float32
-            )
+        img = image
+        if img.device != self.device:
+            img = img.to(self.device)
+        if img.dtype != torch.float32:
+            img = img.float()
+        if not img.is_contiguous():
+            img = img.contiguous()
 
-            cos_angles = self.angles_cos
-            sin_angles = self.angles_sin
-            if cos_angles.device != img.device:
-                cos_angles = cos_angles.to(img.device)
-            if sin_angles.device != img.device:
-                sin_angles = sin_angles.to(img.device)
+        n_angles = int(self.geometry.n_angles)
+        n_det = int(self.geometry.n_detectors)
+        sino_au = torch.empty((n_angles, n_det), device=img.device, dtype=torch.float32)
 
-            try:
-                if self.ray_mode == "joseph":
-                    parallel_forward_ndarray_joseph_kernel(
-                        img,
-                        sino_au,
-                        cos_angles,
-                        sin_angles,
-                        float(self.geometry.detector_spacing),
-                        float(self.geometry.detector_center),
-                        float(self.geometry.detector_offset),
-                        float(self.geometry.pixel_size),
-                    )
-                else:
-                    parallel_forward_ndarray_step_kernel(
-                        img,
-                        sino_au,
-                        cos_angles,
-                        sin_angles,
-                        float(self.geometry.detector_spacing),
-                        float(self.geometry.detector_center),
-                        float(self.geometry.detector_offset),
-                        float(self.step_size),
-                        float(self.geometry.pixel_size),
-                    )
-                ti.sync()
-                return sino_au
-            except Exception as e:
-                warnings.warn(
-                    f"[ParallelBeamProjector] forward ndarray 直连失败，回退到慢速 field 实现：{e}",
-                    RuntimeWarning,
-                )
-
-        img_size = int(image_np.shape[0])
-        n_angles = self.geometry.n_angles
-        n_det = self.geometry.n_detectors
-
-        image_field = TaichiFieldManager.get_field(
-            (img_size, img_size), key_prefix="pb_img"
-        )
-        sinogram_field = TaichiFieldManager.get_field(
-            (n_angles, n_det), key_prefix="pb_sino"
-        )
-        angles_field = TaichiFieldManager.get_field((n_angles,), key_prefix="pb_angles")
-
-        used_torch_io = False
-        if isinstance(image_np, torch.Tensor):
-            used_torch_io = _taichi_field_from_tensor(image_field, image_np)
-        if not used_torch_io:
-            img_np = (
-                image_np.detach().cpu().numpy()
-                if isinstance(image_np, torch.Tensor)
-                else image_np
-            )
-            image_field.from_numpy(img_np)
-        angles_field.from_numpy(self.geometry.angles)
+        cos_angles = self.angles_cos
+        sin_angles = self.angles_sin
+        if cos_angles.device != img.device:
+            cos_angles = cos_angles.to(img.device)
+        if sin_angles.device != img.device:
+            sin_angles = sin_angles.to(img.device)
 
         if self.ray_mode == "joseph":
-            parallel_forward_joseph_kernel(
-                image_field,
-                sinogram_field,
-                angles_field,
-                self.geometry.detector_spacing,
-                self.geometry.detector_center,
-                self.geometry.detector_offset,
-                self.geometry.pixel_size,
+            parallel_forward_ndarray_joseph_kernel(
+                img,
+                sino_au,
+                cos_angles,
+                sin_angles,
+                float(self.geometry.detector_spacing),
+                float(self.geometry.detector_center),
+                float(self.geometry.detector_offset),
+                float(self.geometry.pixel_size),
             )
         else:
-            parallel_forward_kernel(
-                image_field,
-                sinogram_field,
-                angles_field,
-                self.geometry.detector_spacing,
-                self.geometry.detector_center,
-                self.geometry.detector_offset,
-                self.step_size,
-                self.geometry.pixel_size,
+            parallel_forward_ndarray_step_kernel(
+                img,
+                sino_au,
+                cos_angles,
+                sin_angles,
+                float(self.geometry.detector_spacing),
+                float(self.geometry.detector_center),
+                float(self.geometry.detector_offset),
+                float(self.step_size),
+                float(self.geometry.pixel_size),
             )
         ti.sync()
+        return sino_au
 
-        if used_torch_io:
-            out_t = _taichi_field_to_tensor(
-                sinogram_field, image_np.device  # type: ignore[arg-type]
-            )
-            if out_t is not None:
-                return out_t
-        return sinogram_field.to_numpy()
+    def _backward_no_grad(self, sino: torch.Tensor) -> torch.Tensor:
+        """无梯度后向投影（Taichi ndarray 直连，torch-only）。"""
+        if not isinstance(sino, torch.Tensor):
+            raise TypeError(f"Expected torch.Tensor, got {type(sino)}")
 
-    def _backward_no_grad(
-        self, sino_np: Union[np.ndarray, torch.Tensor]
-    ) -> Union[np.ndarray, torch.Tensor]:
-        """无梯度后向投影（torch backend 时尽量走 taichi<->torch 直连）"""
-        # ✅ fast path: torch CUDA 张量直连 Taichi ndarray（避免额外 ti.field 分配/拷贝）
-        if isinstance(sino_np, torch.Tensor) and sino_np.device.type == "cuda":
-            sino = sino_np
-            if sino.dtype != torch.float32:
-                sino = sino.float()
-            if not sino.is_contiguous():
-                sino = sino.contiguous()
+        s = sino
+        if s.device != self.device:
+            s = s.to(self.device)
+        if s.dtype != torch.float32:
+            s = s.float()
+        if not s.is_contiguous():
+            s = s.contiguous()
 
-            n_angles, n_det = int(sino.shape[0]), int(sino.shape[1])
-            img_size = int(self.geometry.img_size_2d[0])
-            img_yx = torch.empty(
-                (img_size, img_size), device=sino.device, dtype=torch.float32
-            )
+        n_angles, n_det = int(s.shape[0]), int(s.shape[1])
+        img_size = int(self.geometry.img_size_2d[0])
+        img_yx = torch.empty((img_size, img_size), device=s.device, dtype=torch.float32)
 
-            cos_angles = self.angles_cos
-            sin_angles = self.angles_sin
-            if cos_angles.device != sino.device:
-                cos_angles = cos_angles.to(sino.device)
-            if sin_angles.device != sino.device:
-                sin_angles = sin_angles.to(sino.device)
+        cos_angles = self.angles_cos
+        sin_angles = self.angles_sin
+        if cos_angles.device != s.device:
+            cos_angles = cos_angles.to(s.device)
+        if sin_angles.device != s.device:
+            sin_angles = sin_angles.to(s.device)
 
-            angle_increment = float(self._angle_increment)
-
-            try:
-                parallel_backward_ndarray_kernel(
-                    sino,
-                    img_yx,
-                    cos_angles,
-                    sin_angles,
-                    float(self.geometry.detector_spacing),
-                    float(self.geometry.detector_center),
-                    float(self.geometry.detector_offset),
-                    float(self.geometry.pixel_size),
-                    float(angle_increment),
-                )
-                ti.sync()
-                return img_yx
-            except Exception as e:
-                warnings.warn(
-                    f"[ParallelBeamProjector] backward ndarray 直连失败，回退到慢速 field 实现：{e}",
-                    RuntimeWarning,
-                )
-
-        n_angles, n_det = int(sino_np.shape[0]), int(sino_np.shape[1])
-        img_size = self.geometry.img_size_2d[0]
-
-        sinogram_field = TaichiFieldManager.get_field(
-            (n_angles, n_det), key_prefix="pb_sino"
-        )
-        image_field = TaichiFieldManager.get_field(
-            (img_size, img_size), key_prefix="pb_img"
-        )
-        angles_field = TaichiFieldManager.get_field((n_angles,), key_prefix="pb_angles")
-
-        used_torch_io = False
-        if isinstance(sino_np, torch.Tensor):
-            used_torch_io = _taichi_field_from_tensor(sinogram_field, sino_np)
-        if not used_torch_io:
-            s_np = (
-                sino_np.detach().cpu().numpy()
-                if isinstance(sino_np, torch.Tensor)
-                else sino_np
-            )
-            sinogram_field.from_numpy(s_np)
-        angles_field.from_numpy(self.geometry.angles)
-
-        parallel_backward_kernel(
-            sinogram_field,
-            image_field,
-            angles_field,
-            self.geometry.detector_spacing,
-            self.geometry.detector_center,
-            self.geometry.detector_offset,
-            self.geometry.pixel_size,
+        parallel_backward_ndarray_kernel(
+            s,
+            img_yx,
+            cos_angles,
+            sin_angles,
+            float(self.geometry.detector_spacing),
+            float(self.geometry.detector_center),
+            float(self.geometry.detector_offset),
+            float(self.geometry.pixel_size),
+            float(self._angle_increment),
         )
         ti.sync()
-
-        if used_torch_io:
-            out_t = _taichi_field_to_tensor(
-                image_field, sino_np.device  # type: ignore[arg-type]
-            )
-            if out_t is not None:
-                return out_t
-        return image_field.to_numpy()
+        return img_yx
 
 
 class FanBeamProjector(ProjectionOperator):
@@ -4136,22 +4014,8 @@ class FanBeamProjector(ProjectionOperator):
                 image_t, self.angles, self.geometry, self.step_size
             )  # [B,1,A,U]
         else:
-            if self.backend == "torch":
-                sino_list = [
-                    self._forward_no_grad(image_t[b, 0]) for b in range(B)
-                ]
-            else:
-                img_np_all = image_t.detach().cpu().numpy()[:, 0]  # [B,H,W]
-                sino_list = [self._forward_no_grad(img_np_all[b]) for b in range(B)]
-
-            if isinstance(sino_list[0], torch.Tensor):
-                sinogram_t = torch.stack(sino_list, dim=0).unsqueeze(1)
-            else:
-                sinogram_np = np.stack(sino_list, axis=0)  # [B,A,U]
-                sinogram_t = torch.from_numpy(sinogram_np).unsqueeze(1)
-
-            if self.backend == "torch":
-                sinogram_t = sinogram_t.to(meta["device"])
+            sino_list = [self._forward_no_grad(image_t[b, 0]) for b in range(B)]
+            sinogram_t = torch.stack(sino_list, dim=0).unsqueeze(1)  # [B,1,A,U]
 
         return self._restore_output(sinogram_t, meta)
 
@@ -4165,239 +4029,109 @@ class FanBeamProjector(ProjectionOperator):
                 sino_t, self.angles, self.geometry, self.step_size
             )  # [B,1,H,W]
         else:
-            if self.backend == "torch":
-                img_list = [
-                    self._backward_no_grad(sino_t[b, 0]) for b in range(B)
-                ]
-            else:
-                sino_np_all = sino_t.detach().cpu().numpy()[:, 0]  # [B,A,U]
-                img_list = [self._backward_no_grad(sino_np_all[b]) for b in range(B)]
-
-            if isinstance(img_list[0], torch.Tensor):
-                image_t = torch.stack(img_list, dim=0).unsqueeze(1)
-            else:
-                image_np = np.stack(img_list, axis=0)  # [B,H,W]
-                image_t = torch.from_numpy(image_np).unsqueeze(1)
-
-            if self.backend == "torch":
-                image_t = image_t.to(meta["device"])
+            img_list = [self._backward_no_grad(sino_t[b, 0]) for b in range(B)]
+            image_t = torch.stack(img_list, dim=0).unsqueeze(1)  # [B,1,H,W]
 
         return self._restore_output(image_t, meta)
 
-    def _forward_no_grad(
-        self, image_np: Union[np.ndarray, torch.Tensor]
-    ) -> Union[np.ndarray, torch.Tensor]:
-        # ✅ fast path: torch CUDA 张量直连 Taichi ndarray（避免额外 ti.field 分配/拷贝）
-        if isinstance(image_np, torch.Tensor) and image_np.device.type == "cuda":
-            img = image_np
-            if img.dtype != torch.float32:
-                img = img.float()
-            if not img.is_contiguous():
-                img = img.contiguous()
+    def _forward_no_grad(self, image: torch.Tensor) -> torch.Tensor:
+        """无梯度前向投影（Taichi ndarray 直连，torch-only）。"""
+        if not isinstance(image, torch.Tensor):
+            raise TypeError(f"Expected torch.Tensor, got {type(image)}")
 
-            n_angles = int(self.geometry.n_angles)
-            n_det = int(self.geometry.n_detectors)
-            sino_au = torch.empty(
-                (n_angles, n_det), device=img.device, dtype=torch.float32
-            )
+        img = image
+        if img.device != self.device:
+            img = img.to(self.device)
+        if img.dtype != torch.float32:
+            img = img.float()
+        if not img.is_contiguous():
+            img = img.contiguous()
 
-            cos_angles = self.angles_cos
-            sin_angles = self.angles_sin
-            if cos_angles.device != img.device:
-                cos_angles = cos_angles.to(img.device)
-            if sin_angles.device != img.device:
-                sin_angles = sin_angles.to(img.device)
+        n_angles = int(self.geometry.n_angles)
+        n_det = int(self.geometry.n_detectors)
+        sino_au = torch.empty((n_angles, n_det), device=img.device, dtype=torch.float32)
 
-            try:
-                if self.ray_mode == "joseph":
-                    fanbeam_forward_ndarray_joseph_kernel(
-                        img,
-                        sino_au,
-                        cos_angles,
-                        sin_angles,
-                        float(self.geometry.detector_spacing),
-                        float(self.geometry.detector_center),
-                        float(self.geometry.detector_offset),
-                        float(self.geometry.source_distance),
-                        float(self.geometry.detector_distance),
-                        float(self.geometry.pixel_size),
-                    )
-                else:
-                    fanbeam_forward_ndarray_step_kernel(
-                        img,
-                        sino_au,
-                        cos_angles,
-                        sin_angles,
-                        float(self.geometry.detector_spacing),
-                        float(self.geometry.detector_center),
-                        float(self.geometry.detector_offset),
-                        float(self.geometry.source_distance),
-                        float(self.geometry.detector_distance),
-                        float(self.step_size),
-                        float(self.geometry.pixel_size),
-                    )
-                ti.sync()
-                return sino_au
-            except Exception as e:
-                warnings.warn(
-                    f"[FanBeamProjector] forward ndarray 直连失败，回退到慢速 field 实现：{e}",
-                    RuntimeWarning,
-                )
-
-        img_size = int(image_np.shape[0])
-        n_angles = self.geometry.n_angles
-        n_det = self.geometry.n_detectors
-
-        image_field = TaichiFieldManager.get_field(
-            (img_size, img_size), key_prefix="fb_img"
-        )
-        sinogram_field = TaichiFieldManager.get_field(
-            (n_angles, n_det), key_prefix="fb_sino"
-        )
-        angles_field = TaichiFieldManager.get_field((n_angles,), key_prefix="fb_angles")
-
-        used_torch_io = False
-        if isinstance(image_np, torch.Tensor):
-            used_torch_io = _taichi_field_from_tensor(image_field, image_np)
-        if not used_torch_io:
-            img_np = (
-                image_np.detach().cpu().numpy()
-                if isinstance(image_np, torch.Tensor)
-                else image_np
-            )
-            image_field.from_numpy(img_np)
-        angles_field.from_numpy(self.geometry.angles)
+        cos_angles = self.angles_cos
+        sin_angles = self.angles_sin
+        if cos_angles.device != img.device:
+            cos_angles = cos_angles.to(img.device)
+        if sin_angles.device != img.device:
+            sin_angles = sin_angles.to(img.device)
 
         if self.ray_mode == "joseph":
-            fanbeam_forward_joseph_kernel(
-                image_field,
-                sinogram_field,
-                angles_field,
-                self.geometry.detector_spacing,
-                self.geometry.detector_center,
-                self.geometry.detector_offset,
-                self.geometry.source_distance,
-                self.geometry.detector_distance,
-                self.geometry.pixel_size,
+            fanbeam_forward_ndarray_joseph_kernel(
+                img,
+                sino_au,
+                cos_angles,
+                sin_angles,
+                float(self.geometry.detector_spacing),
+                float(self.geometry.detector_center),
+                float(self.geometry.detector_offset),
+                float(self.geometry.source_distance),
+                float(self.geometry.detector_distance),
+                float(self.geometry.pixel_size),
             )
         else:
-            fanbeam_forward_kernel(
-                image_field,
-                sinogram_field,
-                angles_field,
-                self.geometry.detector_spacing,
-                self.geometry.detector_center,
-                self.geometry.detector_offset,
-                self.geometry.source_distance,
-                self.geometry.detector_distance,
-                self.step_size,
-                self.geometry.pixel_size,
+            fanbeam_forward_ndarray_step_kernel(
+                img,
+                sino_au,
+                cos_angles,
+                sin_angles,
+                float(self.geometry.detector_spacing),
+                float(self.geometry.detector_center),
+                float(self.geometry.detector_offset),
+                float(self.geometry.source_distance),
+                float(self.geometry.detector_distance),
+                float(self.step_size),
+                float(self.geometry.pixel_size),
             )
         ti.sync()
+        return sino_au
 
-        if used_torch_io:
-            out_t = _taichi_field_to_tensor(
-                sinogram_field, image_np.device  # type: ignore[arg-type]
-            )
-            if out_t is not None:
-                return out_t
-        return sinogram_field.to_numpy()
+    def _backward_no_grad(self, sino: torch.Tensor) -> torch.Tensor:
+        """无梯度后向投影（Taichi ndarray 直连，torch-only）。"""
+        if not isinstance(sino, torch.Tensor):
+            raise TypeError(f"Expected torch.Tensor, got {type(sino)}")
 
-    def _backward_no_grad(
-        self, sino_np: Union[np.ndarray, torch.Tensor]
-    ) -> Union[np.ndarray, torch.Tensor]:
-        # ✅ fast path: torch CUDA 张量直连 Taichi ndarray（避免额外 ti.field 分配/拷贝）
-        if isinstance(sino_np, torch.Tensor) and sino_np.device.type == "cuda":
-            sino = sino_np
-            if sino.dtype != torch.float32:
-                sino = sino.float()
-            if not sino.is_contiguous():
-                sino = sino.contiguous()
+        s = sino
+        if s.device != self.device:
+            s = s.to(self.device)
+        if s.dtype != torch.float32:
+            s = s.float()
+        if not s.is_contiguous():
+            s = s.contiguous()
 
-            n_angles, n_det = int(sino.shape[0]), int(sino.shape[1])
-            img_size = int(self.geometry.img_size_2d[0])
-            img_yx = torch.empty(
-                (img_size, img_size), device=sino.device, dtype=torch.float32
-            )
+        img_size = int(self.geometry.img_size_2d[0])
+        img_yx = torch.empty((img_size, img_size), device=s.device, dtype=torch.float32)
 
-            cos_angles = self.angles_cos
-            sin_angles = self.angles_sin
-            if cos_angles.device != sino.device:
-                cos_angles = cos_angles.to(sino.device)
-            if sin_angles.device != sino.device:
-                sin_angles = sin_angles.to(sino.device)
+        cos_angles = self.angles_cos
+        sin_angles = self.angles_sin
+        if cos_angles.device != s.device:
+            cos_angles = cos_angles.to(s.device)
+        if sin_angles.device != s.device:
+            sin_angles = sin_angles.to(s.device)
 
-            angle_increment = float(
-                self._angle_increment_divergent
-                if self._angle_increment_divergent is not None
-                else self._angle_increment
-            )
-
-            try:
-                fanbeam_backward_ndarray_kernel(
-                    sino,
-                    img_yx,
-                    cos_angles,
-                    sin_angles,
-                    float(self.geometry.detector_spacing),
-                    float(self.geometry.detector_center),
-                    float(self.geometry.detector_offset),
-                    float(self.geometry.source_distance),
-                    float(self.geometry.detector_distance),
-                    float(self.geometry.pixel_size),
-                    float(angle_increment),
-                )
-                ti.sync()
-                return img_yx
-            except Exception as e:
-                warnings.warn(
-                    f"[FanBeamProjector] backward ndarray 直连失败，回退到慢速 field 实现：{e}",
-                    RuntimeWarning,
-                )
-
-        n_angles, n_det = int(sino_np.shape[0]), int(sino_np.shape[1])
-        img_size = self.geometry.img_size_2d[0]
-
-        sinogram_field = TaichiFieldManager.get_field(
-            (n_angles, n_det), key_prefix="fb_sino"
+        angle_increment = float(
+            self._angle_increment_divergent
+            if self._angle_increment_divergent is not None
+            else self._angle_increment
         )
-        image_field = TaichiFieldManager.get_field(
-            (img_size, img_size), key_prefix="fb_img"
-        )
-        angles_field = TaichiFieldManager.get_field((n_angles,), key_prefix="fb_angles")
 
-        used_torch_io = False
-        if isinstance(sino_np, torch.Tensor):
-            used_torch_io = _taichi_field_from_tensor(sinogram_field, sino_np)
-        if not used_torch_io:
-            s_np = (
-                sino_np.detach().cpu().numpy()
-                if isinstance(sino_np, torch.Tensor)
-                else sino_np
-            )
-            sinogram_field.from_numpy(s_np)
-        angles_field.from_numpy(self.geometry.angles)
-
-        fanbeam_backward_kernel(
-            sinogram_field,
-            image_field,
-            angles_field,
-            self.geometry.detector_spacing,
-            self.geometry.detector_center,
-            self.geometry.detector_offset,
-            self.geometry.source_distance,
-            self.geometry.detector_distance,
-            self.geometry.pixel_size,
+        fanbeam_backward_ndarray_kernel(
+            s,
+            img_yx,
+            cos_angles,
+            sin_angles,
+            float(self.geometry.detector_spacing),
+            float(self.geometry.detector_center),
+            float(self.geometry.detector_offset),
+            float(self.geometry.source_distance),
+            float(self.geometry.detector_distance),
+            float(self.geometry.pixel_size),
+            float(angle_increment),
         )
         ti.sync()
-
-        if used_torch_io:
-            out_t = _taichi_field_to_tensor(
-                image_field, sino_np.device  # type: ignore[arg-type]
-            )
-            if out_t is not None:
-                return out_t
-        return image_field.to_numpy()
+        return img_yx
 
 
 class ConeBeamProjector(ProjectionOperator):
@@ -4413,22 +4147,8 @@ class ConeBeamProjector(ProjectionOperator):
                 volume_t, self.angles, self.geometry, self.step_size
             )  # [B,1,A,U,V]
         else:
-            if self.backend == "torch":
-                proj_list = [
-                    self._forward_no_grad(volume_t[b, 0]) for b in range(B)
-                ]
-            else:
-                vol_np_all = volume_t.detach().cpu().numpy()[:, 0]  # [B,H,W,L]
-                proj_list = [self._forward_no_grad(vol_np_all[b]) for b in range(B)]
-
-            if isinstance(proj_list[0], torch.Tensor):
-                projection_t = torch.stack(proj_list, dim=0).unsqueeze(1)
-            else:
-                proj_np = np.stack(proj_list, axis=0)  # [B,A,U,V]
-                projection_t = torch.from_numpy(proj_np).unsqueeze(1)
-
-            if self.backend == "torch":
-                projection_t = projection_t.to(meta["device"])
+            proj_list = [self._forward_no_grad(volume_t[b, 0]) for b in range(B)]
+            projection_t = torch.stack(proj_list, dim=0).unsqueeze(1)  # [B,1,A,U,V]
 
         return self._restore_output(projection_t, meta)
 
@@ -4447,23 +4167,8 @@ class ConeBeamProjector(ProjectionOperator):
                 projection_t, self.angles, self.geometry, self.step_size
             )  # [B,1,H,W,L]
         else:
-            # ✅ 常用/推荐：torch+CUDA 直连 Taichi（不额外分配 taichi field）
-            if self.backend == "torch" and projection_t.device.type == "cuda":
-                vol_list = [
-                    self._backward_no_grad_torch_fast(projection_t[b, 0])
-                    for b in range(B)
-                ]  # each: [nx,ny,nz] on CUDA
-                volume_t = torch.stack(vol_list, dim=0).unsqueeze(1)  # [B,1,nx,ny,nz]
-            else:
-                # 兜底：保持旧逻辑（会发生 H2D/D2H 往返，速度较慢）
-                proj_np_all = projection_t.detach().cpu().numpy()[:, 0]  # [B,A,U,V]
-                vol_list = [
-                    self._backward_no_grad_chunked(proj_np_all[b]) for b in range(B)
-                ]
-                volume_np = np.stack(vol_list, axis=0)  # [B,H,W,L]
-                volume_t = torch.from_numpy(volume_np).unsqueeze(1)  # [B,1,H,W,L]
-                if self.backend == "torch":
-                    volume_t = volume_t.to(meta["device"])
+            vol_list = [self._backward_no_grad(projection_t[b, 0]) for b in range(B)]
+            volume_t = torch.stack(vol_list, dim=0).unsqueeze(1)  # [B,1,nx,ny,nz]
 
         return self._restore_output(volume_t, meta)
 
@@ -4480,35 +4185,36 @@ class ConeBeamProjector(ProjectionOperator):
         magnification = SID / float(self.geometry.source_distance)
         return angle_range / (magnification * (n_angles - 1))
 
-    def _backward_no_grad_torch_fast(self, proj_auv: torch.Tensor) -> torch.Tensor:
-        """
-        torch CUDA -> Taichi ndarray 直连的后向投影（FDK）。
+    # 注：旧版 ConeBeam 的 ti.field 分块后向投影已移除（torch+CUDA 张量直连 ti.ndarray 为主路径）
 
-        Args:
-            proj_auv: shape [A,U,V]，torch.float32，device=cuda
+    def _forward_no_grad(self, volume: torch.Tensor) -> torch.Tensor:
+        """无梯度前向投影（Taichi ndarray 直连，torch-only）。"""
+        if not isinstance(volume, torch.Tensor):
+            raise TypeError(f"Expected torch.Tensor, got {type(volume)}")
 
-        Returns:
-            volume_xyz: shape [nx,ny,nz]，torch.float32，device=cuda
-        """
-        if proj_auv.dtype != torch.float32:
-            proj_auv = proj_auv.float()
-        if not proj_auv.is_contiguous():
-            proj_auv = proj_auv.contiguous()
+        vol = volume
+        if vol.device != self.device:
+            vol = vol.to(self.device)
+        if vol.dtype != torch.float32:
+            vol = vol.float()
+        if not vol.is_contiguous():
+            vol = vol.contiguous()
 
-        nx, ny, nz = self.geometry.volume_size
-        volume_xyz = torch.zeros(
-            (nx, ny, nz), device=proj_auv.device, dtype=torch.float32
-        )
+        n_angles = int(self.geometry.n_angles)
+        nu, nv = self.geometry.detector_size
+        proj_auv = torch.empty((n_angles, nu, nv), device=vol.device, dtype=torch.float32)
 
-        # 小张量：允许按需 to(device)（避免多 GPU/CPU 情况下 device 不一致）
-        cos_angles = self.angles_cos.to(proj_auv.device)
-        sin_angles = self.angles_sin.to(proj_auv.device)
-        norm = float(self._compute_backprojection_normalization_factor())
+        cos_angles = self.angles_cos
+        sin_angles = self.angles_sin
+        if cos_angles.device != vol.device:
+            cos_angles = cos_angles.to(vol.device)
+        if sin_angles.device != vol.device:
+            sin_angles = sin_angles.to(vol.device)
 
-        try:
-            conebeam_backward_add_fast_ndarray(
+        if self.ray_mode == "joseph":
+            conebeam_forward_ndarray_joseph_kernel(
+                vol,
                 proj_auv,
-                volume_xyz,
                 cos_angles,
                 sin_angles,
                 float(self.geometry.detector_spacing[0]),
@@ -4522,340 +4228,74 @@ class ConeBeamProjector(ProjectionOperator):
                 float(self.geometry.voxel_size[0]),
                 float(self.geometry.voxel_size[1]),
                 float(self.geometry.voxel_size[2]),
-                norm,
             )
-            ti.sync()
-            return volume_xyz
-        except Exception as e:
-            warnings.warn(
-                f"[ConeBeamProjector] Taichi ndarray 直连失败，回退到慢速 field 实现：{e}",
-                RuntimeWarning,
+        else:
+            conebeam_forward_ndarray_step_kernel(
+                vol,
+                proj_auv,
+                cos_angles,
+                sin_angles,
+                float(self.geometry.detector_spacing[0]),
+                float(self.geometry.detector_spacing[1]),
+                float(self.geometry.detector_center[0]),
+                float(self.geometry.detector_center[1]),
+                float(self.geometry.detector_offset[0]),
+                float(self.geometry.detector_offset[1]),
+                float(self.geometry.source_distance),
+                float(self.geometry.detector_distance),
+                float(self.step_size),
+                float(self.geometry.voxel_size[0]),
+                float(self.geometry.voxel_size[1]),
+                float(self.geometry.voxel_size[2]),
             )
-            vol_np = self._backward_no_grad_chunked(proj_auv.detach().cpu().numpy())
-            return torch.from_numpy(vol_np).to(proj_auv.device)
 
-    def _backward_no_grad_chunked(
-        self, proj_np: np.ndarray, n_angle_chunks: int = 8
-    ) -> np.ndarray:
-        """
-        分块后向投影（Taichi 1.7+ 兼容版）
+        ti.sync()
+        return proj_auv
 
-        Args:
-            proj_np: [n_angles, nu, nv] 投影数据
-            n_angle_chunks: 角度分块数（改为 4，更稳定）
-        """
-        n_angles, nu, nv = proj_np.shape
+    def _backward_no_grad(self, proj_auv: torch.Tensor) -> torch.Tensor:
+        """无梯度后向投影（FDK backprojection，Taichi ndarray 直连，torch-only）。"""
+        if not isinstance(proj_auv, torch.Tensor):
+            raise TypeError(f"Expected torch.Tensor, got {type(proj_auv)}")
+
+        proj = proj_auv
+        if proj.device != self.device:
+            proj = proj.to(self.device)
+        if proj.dtype != torch.float32:
+            proj = proj.float()
+        if not proj.is_contiguous():
+            proj = proj.contiguous()
+
         nx, ny, nz = self.geometry.volume_size
+        volume_xyz = torch.zeros((nx, ny, nz), device=proj.device, dtype=torch.float32)
 
-        volume_accumulated = np.zeros((nx, ny, nz), dtype=np.float32)
-        chunk_size = (n_angles + n_angle_chunks - 1) // n_angle_chunks
+        cos_angles = self.angles_cos
+        sin_angles = self.angles_sin
+        if cos_angles.device != proj.device:
+            cos_angles = cos_angles.to(proj.device)
+        if sin_angles.device != proj.device:
+            sin_angles = sin_angles.to(proj.device)
 
-        print(f"\nCone Beam Backward Projection (Chunked)")
-        print(f"{'=' * 70}")
-        print(f"Total Angles        : {n_angles}")
-        print(f"Angle Chunks        : {n_angle_chunks}")
-        print(f"Angles per Chunk    : {chunk_size}")
-        print(f"{'=' * 70}\n")
-
-        for chunk_idx in range(n_angle_chunks):
-            angle_start = chunk_idx * chunk_size
-            angle_end = min((chunk_idx + 1) * chunk_size, n_angles)
-
-            if angle_start >= n_angles:
-                break
-
-            print(
-                f"Processing chunk {chunk_idx + 1}/{n_angle_chunks} (angles {angle_start}-{angle_end})...",
-                end=" ",
-                flush=True,
-            )
-
-            # 提取当前角度块
-            proj_chunk = proj_np[angle_start:angle_end, :, :]
-            angles_chunk = self.geometry.angles[angle_start:angle_end]
-            n_angles_chunk = angle_end - angle_start
-
-            # ✅ 使用时间戳确保键的唯一性
-            import time
-
-            unique_key = f"cb_{chunk_idx}_{int(time.time() * 1e6)}"
-
-            # 初始化 field 引用
-            projection_field = None
-            volume_field = None
-            angles_field = None
-
-            try:
-                # ✅ 强制不使用缓存
-                projection_field = TaichiFieldManager.get_field(
-                    (n_angles_chunk, nu, nv),
-                    key_prefix=f"{unique_key}_proj",
-                    use_cache=False,
-                )
-                volume_field = TaichiFieldManager.get_field(
-                    (nx, ny, nz), key_prefix=f"{unique_key}_vol", use_cache=False
-                )
-                angles_field = TaichiFieldManager.get_field(
-                    (n_angles_chunk,),
-                    key_prefix=f"{unique_key}_angles",
-                    use_cache=False,
-                )
-
-                # 填充数据
-                projection_field.from_numpy(proj_chunk)
-                angles_field.from_numpy(angles_chunk)
-                volume_field.from_numpy(np.zeros((nx, ny, nz), dtype=np.float32))
-
-                # 执行后向投影
-                conebeam_backward_kernel(
-                    projection_field,
-                    volume_field,
-                    angles_field,
-                    self.geometry.detector_spacing[0],
-                    self.geometry.detector_spacing[1],
-                    self.geometry.detector_center[0],
-                    self.geometry.detector_center[1],
-                    self.geometry.detector_offset[0],
-                    self.geometry.detector_offset[1],
-                    self.geometry.source_distance,
-                    self.geometry.detector_distance,
-                    self.geometry.voxel_size[0],
-                    self.geometry.voxel_size[1],
-                    self.geometry.voxel_size[2],
-                )
-                ti.sync()
-
-                # 累加结果
-                volume_chunk = volume_field.to_numpy()
-                volume_accumulated += volume_chunk
-
-                print(f"OK ({volume_chunk.min():.3f}, {volume_chunk.max():.3f})")
-
-            finally:
-                # ✅ 正确销毁 fields
-                if projection_field is not None:
-                    TaichiFieldManager.destroy_field(projection_field)
-                if volume_field is not None:
-                    TaichiFieldManager.destroy_field(volume_field)
-                if angles_field is not None:
-                    TaichiFieldManager.destroy_field(angles_field)
-
-                # 清理引用
-                del projection_field, volume_field, angles_field
-
-                # ✅ 强制同步和清理
-                ti.sync()
-
-                # 强制垃圾回收
-                import gc
-
-                gc.collect()
-
-        print(f"\nBackward projection completed")
-        print(
-            f"Volume range: [{volume_accumulated.min():.3f}, {volume_accumulated.max():.3f}]\n"
+        norm = float(self._compute_backprojection_normalization_factor())
+        conebeam_backward_add_fast_ndarray(
+            proj,
+            volume_xyz,
+            cos_angles,
+            sin_angles,
+            float(self.geometry.detector_spacing[0]),
+            float(self.geometry.detector_spacing[1]),
+            float(self.geometry.detector_center[0]),
+            float(self.geometry.detector_center[1]),
+            float(self.geometry.detector_offset[0]),
+            float(self.geometry.detector_offset[1]),
+            float(self.geometry.source_distance),
+            float(self.geometry.detector_distance),
+            float(self.geometry.voxel_size[0]),
+            float(self.geometry.voxel_size[1]),
+            float(self.geometry.voxel_size[2]),
+            norm,
         )
-
-        return volume_accumulated
-
-    def _forward_no_grad(
-        self, volume_np: Union[np.ndarray, torch.Tensor]
-    ) -> Union[np.ndarray, torch.Tensor]:
-        # ✅ fast path: torch CUDA 张量直连 Taichi ndarray（避免额外 ti.field 分配/拷贝）
-        if isinstance(volume_np, torch.Tensor) and volume_np.device.type == "cuda":
-            vol = volume_np
-            if vol.dtype != torch.float32:
-                vol = vol.float()
-            if not vol.is_contiguous():
-                vol = vol.contiguous()
-
-            n_angles = int(self.geometry.n_angles)
-            nu, nv = self.geometry.detector_size
-            proj_auv = torch.empty(
-                (n_angles, nu, nv), device=vol.device, dtype=torch.float32
-            )
-
-            cos_angles = self.angles_cos.to(vol.device)
-            sin_angles = self.angles_sin.to(vol.device)
-
-            try:
-                if self.ray_mode == "joseph":
-                    conebeam_forward_ndarray_joseph_kernel(
-                        vol,
-                        proj_auv,
-                        cos_angles,
-                        sin_angles,
-                        float(self.geometry.detector_spacing[0]),
-                        float(self.geometry.detector_spacing[1]),
-                        float(self.geometry.detector_center[0]),
-                        float(self.geometry.detector_center[1]),
-                        float(self.geometry.detector_offset[0]),
-                        float(self.geometry.detector_offset[1]),
-                        float(self.geometry.source_distance),
-                        float(self.geometry.detector_distance),
-                        float(self.geometry.voxel_size[0]),
-                        float(self.geometry.voxel_size[1]),
-                        float(self.geometry.voxel_size[2]),
-                    )
-                else:
-                    conebeam_forward_ndarray_step_kernel(
-                        vol,
-                        proj_auv,
-                        cos_angles,
-                        sin_angles,
-                        float(self.geometry.detector_spacing[0]),
-                        float(self.geometry.detector_spacing[1]),
-                        float(self.geometry.detector_center[0]),
-                        float(self.geometry.detector_center[1]),
-                        float(self.geometry.detector_offset[0]),
-                        float(self.geometry.detector_offset[1]),
-                        float(self.geometry.source_distance),
-                        float(self.geometry.detector_distance),
-                        float(self.step_size),
-                        float(self.geometry.voxel_size[0]),
-                        float(self.geometry.voxel_size[1]),
-                        float(self.geometry.voxel_size[2]),
-                    )
-
-                ti.sync()
-                return proj_auv
-            except Exception as e:
-                warnings.warn(
-                    f"[ConeBeamProjector] forward ndarray 直连失败，回退到慢速 field 实现：{e}",
-                    RuntimeWarning,
-                )
-
-        nx, ny, nz = int(volume_np.shape[0]), int(volume_np.shape[1]), int(volume_np.shape[2])
-        n_angles = self.geometry.n_angles
-        nu, nv = self.geometry.detector_size
-
-        volume_field = TaichiFieldManager.get_field((nx, ny, nz), key_prefix="cb_vol")
-        projection_field = TaichiFieldManager.get_field(
-            (n_angles, nu, nv), key_prefix="cb_proj"
-        )
-        angles_field = TaichiFieldManager.get_field((n_angles,), key_prefix="cb_angles")
-
-        use_cache = TaichiFieldManager._cache_enabled
-        try:
-            used_torch_io = False
-            if isinstance(volume_np, torch.Tensor):
-                used_torch_io = _taichi_field_from_tensor(volume_field, volume_np)
-            if not used_torch_io:
-                v_np = (
-                    volume_np.detach().cpu().numpy()
-                    if isinstance(volume_np, torch.Tensor)
-                    else volume_np
-                )
-                volume_field.from_numpy(v_np)
-            angles_field.from_numpy(self.geometry.angles)
-
-            if self.ray_mode == "joseph":
-                conebeam_forward_joseph_kernel(
-                    volume_field,
-                    projection_field,
-                    angles_field,
-                    self.geometry.detector_spacing[0],
-                    self.geometry.detector_spacing[1],
-                    self.geometry.detector_center[0],
-                    self.geometry.detector_center[1],
-                    self.geometry.detector_offset[0],
-                    self.geometry.detector_offset[1],
-                    self.geometry.source_distance,
-                    self.geometry.detector_distance,
-                    self.geometry.voxel_size[0],
-                    self.geometry.voxel_size[1],
-                    self.geometry.voxel_size[2],
-                )
-            else:
-                conebeam_forward_kernel(
-                    volume_field,
-                    projection_field,
-                    angles_field,
-                    self.geometry.detector_spacing[0],
-                    self.geometry.detector_spacing[1],
-                    self.geometry.detector_center[0],
-                    self.geometry.detector_center[1],
-                    self.geometry.detector_offset[0],
-                    self.geometry.detector_offset[1],
-                    self.geometry.source_distance,
-                    self.geometry.detector_distance,
-                    self.step_size,
-                    self.geometry.voxel_size[0],
-                    self.geometry.voxel_size[1],
-                    self.geometry.voxel_size[2],
-                )
-            ti.sync()
-            if used_torch_io:
-                out_t = _taichi_field_to_tensor(
-                    projection_field, volume_np.device  # type: ignore[arg-type]
-                )
-                result_np = out_t if out_t is not None else projection_field.to_numpy()
-            else:
-                result_np = projection_field.to_numpy()
-        finally:
-            # 当全局缓存关闭时，这里创建的是一次性 field，需要显式销毁
-            if not use_cache:
-                TaichiFieldManager.destroy_field(volume_field)
-                TaichiFieldManager.destroy_field(projection_field)
-                TaichiFieldManager.destroy_field(angles_field)
-        return result_np
-
-    def _backward_no_grad(
-        self, proj_np: Union[np.ndarray, torch.Tensor]
-    ) -> Union[np.ndarray, torch.Tensor]:
-        n_angles, nu, nv = int(proj_np.shape[0]), int(proj_np.shape[1]), int(proj_np.shape[2])
-        nx, ny, nz = self.geometry.volume_size
-
-        projection_field = TaichiFieldManager.get_field(
-            (n_angles, nu, nv), key_prefix="cb_proj"
-        )
-        volume_field = TaichiFieldManager.get_field((nx, ny, nz), key_prefix="cb_vol")
-        angles_field = TaichiFieldManager.get_field((n_angles,), key_prefix="cb_angles")
-
-        use_cache = TaichiFieldManager._cache_enabled
-        try:
-            used_torch_io = False
-            if isinstance(proj_np, torch.Tensor):
-                used_torch_io = _taichi_field_from_tensor(projection_field, proj_np)
-            if not used_torch_io:
-                p_np = (
-                    proj_np.detach().cpu().numpy()
-                    if isinstance(proj_np, torch.Tensor)
-                    else proj_np
-                )
-                projection_field.from_numpy(p_np)
-            angles_field.from_numpy(self.geometry.angles)
-
-            conebeam_backward_kernel(
-                projection_field,
-                volume_field,
-                angles_field,
-                self.geometry.detector_spacing[0],
-                self.geometry.detector_spacing[1],
-                self.geometry.detector_center[0],
-                self.geometry.detector_center[1],
-                self.geometry.detector_offset[0],
-                self.geometry.detector_offset[1],
-                self.geometry.source_distance,
-                self.geometry.detector_distance,
-                self.geometry.voxel_size[0],
-                self.geometry.voxel_size[1],
-                self.geometry.voxel_size[2],
-            )
-            ti.sync()
-            if used_torch_io:
-                out_t = _taichi_field_to_tensor(
-                    volume_field, proj_np.device  # type: ignore[arg-type]
-                )
-                result_np = out_t if out_t is not None else volume_field.to_numpy()
-            else:
-                result_np = volume_field.to_numpy()
-        finally:
-            if not use_cache:
-                TaichiFieldManager.destroy_field(projection_field)
-                TaichiFieldManager.destroy_field(volume_field)
-                TaichiFieldManager.destroy_field(angles_field)
-        return result_np
+        ti.sync()
+        return volume_xyz
 
 
 # ==================== Filters ====================
@@ -4896,13 +4336,28 @@ class ParallelBeamFilter(nn.Module):
         self._cache[cache_key] = H
         return H
 
-    def forward(self, sinogram: TensorType, det_spacing: float) -> TensorType:
-        """应用滤波器：支持 2D(A,U) / 3D(A,U,V) / 4D(B,C,A,U) / 5D(B,C,A,U,V)"""
-        # 统一到 torch
-        if self.backend == "numpy":
+    def forward(
+        self, sinogram: TensorType, det_spacing: float, return_torch: bool = False
+    ) -> TensorType:
+        """
+        应用滤波器：沿探测器 U 方向做 1D FFT 滤波。
+
+        Args:
+            sinogram: 输入投影数据（numpy/torch），支持：
+                - 2D: (A, U)
+                - 3D: (B, A, U) 或 (A, U, V)
+                - 4D: (B, C, A, U)
+                - 5D: (B, C, A, U, V)
+            det_spacing: 探测器采样间距（物理单位）。
+            return_torch: True 时强制返回 torch.Tensor（用于内部流水线避免 numpy 往返）。
+        """
+        # 内部统一用 torch 做计算：backend 仅控制“默认输出类型”
+        if isinstance(sinogram, torch.Tensor):
+            sino_torch = sinogram
+        elif isinstance(sinogram, np.ndarray):
             sino_torch = torch.from_numpy(sinogram)
         else:
-            sino_torch = sinogram
+            raise TypeError(f"Unsupported sinogram type: {type(sinogram)}")
 
         original_shape = tuple(sino_torch.shape)
         device, dtype = sino_torch.device, sino_torch.dtype
@@ -4967,8 +4422,10 @@ class ParallelBeamFilter(nn.Module):
         result4 = filtered[..., :U]
         result = reshape_back(result4)
 
+        if return_torch:
+            return result
         if self.backend == "numpy":
-            result = result.detach().cpu().numpy()
+            return result.detach().cpu().numpy()
         return result
 
 
@@ -5169,6 +4626,7 @@ class FanBeamFilter(nn.Module):
         self,
         sinogram: TensorType,
         geometry: FanBeamGeometry,
+        return_torch: bool = False,
     ) -> TensorType:
         """
         扇形束滤波（正确步骤）：
@@ -5180,10 +4638,13 @@ class FanBeamFilter(nn.Module):
         source_dist = geometry.source_distance
         detector_dist = geometry.detector_distance
 
-        if self.backend == "numpy":
+        # 内部统一用 torch 做计算：backend 仅控制“默认输出类型”
+        if isinstance(sinogram, torch.Tensor):
+            sino_torch = sinogram
+        elif isinstance(sinogram, np.ndarray):
             sino_torch = torch.from_numpy(sinogram)
         else:
-            sino_torch = sinogram
+            raise TypeError(f"Unsupported sinogram type: {type(sinogram)}")
 
         device, dtype = sino_torch.device, sino_torch.dtype
         original_shape = tuple(sino_torch.shape)
@@ -5215,7 +4676,15 @@ class FanBeamFilter(nn.Module):
         cos_weight = self._compute_cosine_weight(
             U, det_center, det_spacing, geometry.detector_offset, source_dist, detector_dist, device
         )  # shape: [U]
-        weighted_sino = sino_torch * cos_weight  # 广播到 [B,C,A,U]
+        cos_weight = cos_weight.to(dtype=dtype)
+
+        # 为避免额外的同尺寸临时张量，在无梯度场景下尽量用原地乘法
+        inplace_ok = not (torch.is_grad_enabled() and sino_torch.requires_grad)
+        if inplace_ok:
+            sino_torch.mul_(cos_weight)  # 广播到 [B,C,A,U]
+            weighted_sino = sino_torch
+        else:
+            weighted_sino = sino_torch * cos_weight  # 广播到 [B,C,A,U]
 
         # ✅ 第二步：1D ramp 滤波
         padded_size = 2 ** int(np.ceil(np.log2(2 * U)))
@@ -5234,9 +4703,10 @@ class FanBeamFilter(nn.Module):
         elif squeeze_mode == "c":
             result = result.squeeze(1)
 
+        if return_torch:
+            return result
         if self.backend == "numpy":
-            result = result.detach().cpu().numpy()
-
+            return result.detach().cpu().numpy()
         return result
 
 
@@ -5249,12 +4719,14 @@ class FDKFilter(nn.Module):
         backend: Backend = "torch",
         memory_margin: float = 0.5,
         aggressive_cuda_cache_clear: bool = False,
+        verbose: bool = False,
     ):  # ✅ 增加到 50% 安全边际
         super().__init__()
         self.filter_type = filter_type
         self.backend = backend
         self.memory_margin = memory_margin
         self.aggressive_cuda_cache_clear = aggressive_cuda_cache_clear
+        self.verbose = verbose
         self._cache = {}
 
     def _create_filter_kernel(
@@ -5448,23 +4920,7 @@ class FDKFilter(nn.Module):
                 )
                 iteration += 1
 
-            # 打印详细信息
-            print(f"\n{'=' * 70}")
-            print(f"FDK Filter Dynamic Memory Allocation (Fixed)")
-            print(f"{'=' * 70}")
-            print(f"Total GPU Memory       : {total_memory / 1e9:.2f} GB")
-            print(f"Currently Used         : {used_memory / 1e9:.2f} GB")
-            print(f"Available Memory       : {available_memory / 1e9:.2f} GB")
-            print(f"Usable Memory (50%)    : {usable_memory / 1e9:.2f} GB")
-            print(f"Single V-slice Memory  : {single_v_memory / 1e9:.3f} GB")
-            print(f"Theoretical Min Chunks : {min_chunks}")
-            print(f"Safety Factor          : {safety_factor:.1f}x")
-            print(f"Optimal Chunks         : {optimal_chunks}")
-            print(f"Chunk Size (V-dim)     : {chunk_v_size}")
-            print(f"Per-Chunk Memory       : {per_chunk_memory / 1e9:.2f} GB")
-            print(f"Peak Memory per Chunk  : {per_chunk_memory / 1e9:.2f} GB")
-
-            # ✅ 警告检查
+            # ✅ 警告检查（无论是否 verbose 都保留）
             if per_chunk_memory > usable_memory:
                 warnings.warn(
                     f"WARNING: Per-chunk memory ({per_chunk_memory / 1e9:.2f} GB) exceeds "
@@ -5472,7 +4928,22 @@ class FDKFilter(nn.Module):
                     f"Consider reducing detector resolution or volume size."
                 )
 
-            print(f"{'=' * 70}\n")
+            if self.verbose:
+                print(f"\n{'=' * 70}")
+                print("FDK Filter Dynamic Memory Allocation (Fixed)")
+                print(f"{'=' * 70}")
+                print(f"Total GPU Memory       : {total_memory / 1e9:.2f} GB")
+                print(f"Currently Used         : {used_memory / 1e9:.2f} GB")
+                print(f"Available Memory       : {available_memory / 1e9:.2f} GB")
+                print(f"Usable Memory (50%)    : {usable_memory / 1e9:.2f} GB")
+                print(f"Single V-slice Memory  : {single_v_memory / 1e9:.3f} GB")
+                print(f"Theoretical Min Chunks : {min_chunks}")
+                print(f"Safety Factor          : {safety_factor:.1f}x")
+                print(f"Optimal Chunks         : {optimal_chunks}")
+                print(f"Chunk Size (V-dim)     : {chunk_v_size}")
+                print(f"Per-Chunk Memory       : {per_chunk_memory / 1e9:.2f} GB")
+                print(f"Peak Memory per Chunk  : {per_chunk_memory / 1e9:.2f} GB")
+                print(f"{'=' * 70}\n")
 
             return optimal_chunks
 
@@ -5486,6 +4957,7 @@ class FDKFilter(nn.Module):
         self,
         projection: TensorType,
         geometry: ConeBeamGeometry,
+        return_torch: bool = False,
     ) -> TensorType:
         """FDK 滤波（流式处理版）"""
         det_spacing_u = geometry.detector_spacing[0]
@@ -5495,10 +4967,13 @@ class FDKFilter(nn.Module):
         source_dist = geometry.source_distance
         detector_dist = geometry.detector_distance
 
-        if self.backend == "numpy":
+        # 内部统一用 torch 做计算：backend 仅控制“默认输出类型”
+        if isinstance(projection, torch.Tensor):
+            proj_torch = projection
+        elif isinstance(projection, np.ndarray):
             proj_torch = torch.from_numpy(projection)
         else:
-            proj_torch = projection
+            raise TypeError(f"Unsupported projection type: {type(projection)}")
 
         device, dtype = proj_torch.device, proj_torch.dtype
 
@@ -5626,9 +5101,10 @@ class FDKFilter(nn.Module):
         elif squeeze_mode == "c":
             result = result.squeeze(1)
 
+        if return_torch:
+            return result
         if self.backend == "numpy":
-            result = result.detach().cpu().numpy()
-
+            return result.detach().cpu().numpy()
         return result
 
 
@@ -5686,16 +5162,42 @@ class FBPReconstructor(AnalyticalReconstruction):
             self.filter = ParallelBeamFilter(filter_type, projector.backend)
 
     def reconstruct(self, sinogram: TensorType) -> TensorType:
-        """FBP 重建"""
-        if isinstance(self.geometry, FanBeamGeometry):
-            # 扇形束滤波（传入几何参数）
-            filtered_sino = self.filter(sinogram, self.geometry)
-        else:
-            # 平行束滤波
-            filtered_sino = self.filter(sinogram, self.geometry.detector_spacing)
+        """
+        FBP 重建。
 
-        reconstruction = self.projector.backward_project(filtered_sino)
-        return reconstruction
+        设计目标：
+        - 外部遵循 projector.backend（numpy/torch）I/O 语义；
+        - 内部尽量保持 torch 张量，避免 filter->backproject 的 numpy 往返拷贝。
+        """
+        # 统一输入到 projector 的 torch 规范形态 [B,1,A,U]
+        sino_t, meta = self.projector._prepare_sinogram_input(sinogram)
+
+        # 滤波（保持 torch 输出，供后续 backprojection 直接消费）
+        if isinstance(self.geometry, FanBeamGeometry):
+            filtered_t = self.filter(sino_t, self.geometry, return_torch=True)
+        else:
+            filtered_t = self.filter(
+                sino_t, self.geometry.detector_spacing, return_torch=True
+            )
+
+        # 后向投影：梯度模式走 autograd，否则走 torch+Taichi ndarray 快速路径
+        if self.projector.grad_enabled and filtered_t.requires_grad:
+            if isinstance(self.geometry, FanBeamGeometry):
+                recon_t = FanBeamBackwardFunction.apply(
+                    filtered_t, self.projector.angles, self.geometry, self.projector.step_size
+                )  # [B,1,H,W]
+            else:
+                recon_t = ParallelBackwardFunction.apply(
+                    filtered_t, self.projector.angles, self.geometry, self.projector.step_size
+                )  # [B,1,H,W]
+        else:
+            B = int(filtered_t.shape[0])
+            img_list = [
+                self.projector._backward_no_grad(filtered_t[b, 0]) for b in range(B)
+            ]
+            recon_t = torch.stack(img_list, dim=0).unsqueeze(1)  # [B,1,H,W]
+
+        return self.projector._restore_output(recon_t, meta)
 
 
 class FDKReconstructor(AnalyticalReconstruction):
@@ -5711,13 +5213,28 @@ class FDKReconstructor(AnalyticalReconstruction):
         self.filter = FDKFilter(filter_type, projector.backend)
 
     def reconstruct(self, projection: TensorType) -> TensorType:
-        """FDK 重建（正确步骤）"""
-        # ✅ 滤波（已包含余弦加权）
-        filtered_proj = self.filter(projection, self.geometry)
+        """
+        FDK 重建（标准流程：冗余权重/余弦权重 + 1D ramp 滤波 + FDK backprojection）。
 
-        # 后向投影
-        reconstruction = self.projector.backward_project(filtered_proj)
-        return reconstruction
+        设计目标同 FBP：内部保持 torch，避免 numpy 往返。
+        """
+        proj_t, meta = self.projector._prepare_sinogram_input(projection)  # [B,1,A,U,V]
+
+        # ✅ 滤波（已包含冗余加权 + 余弦加权），保持 torch 输出
+        filtered_t = self.filter(proj_t, self.geometry, return_torch=True)  # [B,1,A,U,V]
+
+        if self.projector.grad_enabled and filtered_t.requires_grad:
+            recon_t = ConeBeamBackwardFunction.apply(
+                filtered_t, self.projector.angles, self.geometry, self.projector.step_size
+            )  # [B,1,nx,ny,nz]
+        else:
+            B = int(filtered_t.shape[0])
+            vol_list = [
+                self.projector._backward_no_grad(filtered_t[b, 0]) for b in range(B)
+            ]
+            recon_t = torch.stack(vol_list, dim=0).unsqueeze(1)  # [B,1,nx,ny,nz]
+
+        return self.projector._restore_output(recon_t, meta)
 
 
 class IterativeReconstruction(ReconstructionAlgorithm):
@@ -5842,123 +5359,11 @@ class CTSimulator:
 
         # ✅ 关键修改：在这里转换为物理单位
         self.step_size_physical = self._convert_step_size_to_physical(step_size)
-
-        TaichiFieldManager.set_cache_mode(not grad_enabled)
-        self._configure_cache_strategy()
         self.projector = self._create_projector(
             self.step_size_physical
         )  # ✅ 传入物理单位
         self.reconstructor = self._create_reconstructor(filter_type)
         self.timing = {}
-
-    def _configure_cache_strategy(self):
-        """
-        根据几何类型配置缓存策略
-
-        策略说明：
-        - 平行束（ParallelBeam）：启用缓存 ✅
-          理由：显存占用小（~100MB），缓存收益明显
-
-        - 扇形束（FanBeam）：启用缓存 ✅
-          理由：显存占用中等（~500MB），缓存收益中等
-
-        - 锥形束（ConeBeam）：禁用缓存 ❌
-          理由：显存占用巨大（1-5GB），易发生 OOM
-        """
-        geometry_type = type(self.geometry).__name__
-
-        if isinstance(self.geometry, ParallelBeamGeometry):
-            use_cache = True
-            reason = "小显存占用（~100MB）"
-            memory_estimate = self._estimate_field_memory(self.geometry)
-
-        elif isinstance(self.geometry, FanBeamGeometry):
-            use_cache = True
-            reason = "中等显存占用（~500MB）"
-            memory_estimate = self._estimate_field_memory(self.geometry)
-
-        elif isinstance(self.geometry, ConeBeamGeometry):
-            use_cache = False
-            reason = "大显存占用（1-5GB），避免 OOM"
-            memory_estimate = self._estimate_field_memory(self.geometry)
-
-        else:
-            # 未知几何类型，保守策略
-            use_cache = False
-            reason = "未知几何类型，保守策略"
-            memory_estimate = None
-
-        # 应用缓存策略
-        TaichiFieldManager.set_cache_mode(use_cache)
-
-        # 打印配置信息
-        print(f"\n{'=' * 70}")
-        print(f"Taichi Field 缓存策略配置")
-        print(f"{'=' * 70}")
-        print(f"几何类型:        {geometry_type}")
-        print(f"缓存状态:        {'启用' if use_cache else '禁用'}")
-        print(f"原因:            {reason}")
-        if memory_estimate is not None:
-            print(f"预估显存占用:    {memory_estimate:.2f} GB")
-        print(f"{'=' * 70}\n")
-
-    def _estimate_field_memory(self, geometry: CTGeometry) -> float:
-        """
-        估算 Taichi Field 的显存占用
-
-        Args:
-            geometry: CT 几何配置（基类）
-
-        Returns:
-            显存占用（GB）
-        """
-        bytes_per_float32 = 4
-
-        if isinstance(geometry, ParallelBeamGeometry):
-            # projection_field: [n_angles, n_det]
-            # image_field: [img_h, img_w]
-            # angles_field: [n_angles]
-            proj_size = geometry.n_angles * geometry.n_detectors * bytes_per_float32
-            img_size = (
-                geometry.img_size_2d[0] * geometry.img_size_2d[1] * bytes_per_float32
-            )
-            angles_size = geometry.n_angles * bytes_per_float32
-            total_bytes = proj_size + img_size + angles_size
-
-        elif isinstance(geometry, FanBeamGeometry):
-            # projection_field: [n_angles, n_det]
-            # image_field: [img_h, img_w]
-            # angles_field: [n_angles]
-            proj_size = geometry.n_angles * geometry.n_detectors * bytes_per_float32
-            img_size = (
-                geometry.img_size_2d[0] * geometry.img_size_2d[1] * bytes_per_float32
-            )
-            angles_size = geometry.n_angles * bytes_per_float32
-            total_bytes = proj_size + img_size + angles_size
-
-        elif isinstance(geometry, ConeBeamGeometry):
-            # projection_field: [n_angles, nu, nv]
-            # volume_field: [nx, ny, nz]
-            # angles_field: [n_angles]
-            proj_size = (
-                geometry.n_angles
-                * geometry.detector_size[0]
-                * geometry.detector_size[1]
-                * bytes_per_float32
-            )
-            vol_size = (
-                geometry.volume_size[0]
-                * geometry.volume_size[1]
-                * geometry.volume_size[2]
-                * bytes_per_float32
-            )
-            angles_size = geometry.n_angles * bytes_per_float32
-            total_bytes = proj_size + vol_size + angles_size
-
-        else:
-            return 0.0
-
-        return total_bytes / (1024**3)  # 转换为 GB
 
     def _convert_step_size_to_physical(self, step_size: float) -> float:
         """将像素单位的 step_size 转换为物理单位"""
@@ -6086,9 +5491,8 @@ class CTSimulator:
         print("=" * 60)
 
     def __del__(self):
-        """清理资源"""
-        if not self.grad_enabled:
-            TaichiFieldManager.clear_cache()
+        """清理资源（torch/taichi 的缓存由各自运行时管理）。"""
+        return
 
 
 # ==================== Export ====================
