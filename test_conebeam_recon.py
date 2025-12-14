@@ -42,7 +42,7 @@ DCM_PATH = Path(r"E:\Liaofeiyang\c-arm cbct cases\INNVOLUTION_CBCT\Patient1\pati
 PHANTOM_SOURCE: str = "dicom"
 
 VOXEL_SIZE_MM = (0.24, 0.24, 0.24)
-VOLUME_SIZE = (576, 576, 576)  # (nx, ny, nz)
+VOLUME_SIZE = (576, 576, 690)  # (nx, ny, nz)
 
 DET_PIXEL_SIZE_MM = (0.154, 0.154)
 DET_SIZE = (1344, 1344)
