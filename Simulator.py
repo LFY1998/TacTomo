@@ -2150,7 +2150,7 @@ def conebeam_forward_joseph_kernel(
 @ti.kernel
 def conebeam_backward_kernel(
     projection: ti.types.ndarray(dtype=ti.f32, ndim=3),
-    volume_chunk: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    volume: ti.types.ndarray(dtype=ti.f32, ndim=3),
     cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
     sin_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
     det_spacing_u: ti.f32,
@@ -2165,130 +2165,62 @@ def conebeam_backward_kernel(
     voxel_size_y: ti.f32,
     voxel_size_z: ti.f32,
     normalization_factor: ti.f32,
-    z_phys_start: ti.f32,
 ):
-    """锥束后向投影（Bicubic插值 + DDA优化版）"""
+    """
+    锥束后向投影（高速版，直接写入/累加外部 ndarray）。
+
+    设计目标：
+    - 避免 Ti field / FieldsBuilder 的反复创建与销毁
+    - 避免 torch<->numpy 往返拷贝
+    - 使用圆轨迹几何的闭式映射，减少每角度计算量
+    """
     n_angles = cos_angles.shape[0]
     nu, nv = projection.shape[1], projection.shape[2]
-    nx, ny, chunk_nz = (
-        volume_chunk.shape[0],
-        volume_chunk.shape[1],
-        volume_chunk.shape[2],
-    )
+    nx, ny, nz = volume.shape[0], volume.shape[1], volume.shape[2]
     center_x = (nx - 1) * 0.5
     center_y = (ny - 1) * 0.5
+    center_z = (nz - 1) * 0.5
 
-    ti.loop_config(block_dim=128)
-    for x, y in ti.ndrange(nx, ny):
+    SID = source_dist + detector_dist
+
+    # GPU: 用较大的 block_dim 提升吞吐（Taichi 会自行做线性化映射）
+    ti.loop_config(block_dim=256)
+    for x, y, z in ti.ndrange(nx, ny, nz):
         voxel_x = (x - center_x) * voxel_size_x
         voxel_y = (y - center_y) * voxel_size_y
+        voxel_z = (z - center_z) * voxel_size_z
 
+        sum_val = 0.0
         for angle_idx in range(n_angles):
             cos_a = cos_angles[angle_idx]
             sin_a = sin_angles[angle_idx]
+
             Xr = voxel_x * cos_a + voxel_y * sin_a
             Yr = -voxel_x * sin_a + voxel_y * cos_a
-            U_src = source_dist + Xr
 
-            if U_src > 1e-4:
-                scale = (source_dist + detector_dist) / U_src
-                weight = (scale * scale) * normalization_factor
+            U = source_dist + Xr
+            if U > 1e-6:
+                s = SID / U
+                u_phys = Yr * s
+                v_phys = voxel_z * s
 
-                u_phys = Yr * scale
                 u_pos = (u_phys - det_offset_u) / det_spacing_u + det_center_u
+                v_pos = (v_phys - det_offset_v) / det_spacing_v + det_center_v
 
-                # 提前 U 边界检查
-                if 1.0 <= u_pos < nu - 2.001:
-                    v_slope = voxel_size_z * scale / det_spacing_v
-                    v_start = (
-                        z_phys_start * scale - det_offset_v
-                    ) / det_spacing_v + det_center_v
+                if 0 <= u_pos < nu - 1 and 0 <= v_pos < nv - 1:
+                    u0, v0 = int(ti.floor(u_pos)), int(ti.floor(v_pos))
+                    fu, fv = u_pos - u0, v_pos - v0
 
-                    for z in range(chunk_nz):
-                        v_pos = v_start + z * v_slope
+                    p = (
+                        projection[angle_idx, u0, v0] * (1 - fu) * (1 - fv)
+                        + projection[angle_idx, u0 + 1, v0] * fu * (1 - fv)
+                        + projection[angle_idx, u0, v0 + 1] * (1 - fu) * fv
+                        + projection[angle_idx, u0 + 1, v0 + 1] * fu * fv
+                    )
+                    sum_val += p * (s * s)
 
-                        # ✅ 替换为 Bicubic 插值 (边界检查包含在 func 内)
-                        if 0 <= v_pos < nv:
-                            val = bicubic_interp_2d(
-                                projection, angle_idx, u_pos, v_pos, nu, nv
-                            )
-                            volume_chunk[x, y, z] += val * weight
-
-
-# @ti.kernel
-# def conebeam_backward_kernel(
-#     projection: ti.types.ndarray(dtype=ti.f32, ndim=3),
-#     volume: ti.types.ndarray(dtype=ti.f32, ndim=3),
-#     cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
-#     sin_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
-#     det_spacing_u: ti.f32,
-#     det_spacing_v: ti.f32,
-#     det_center_u: ti.f32,
-#     det_center_v: ti.f32,
-#     det_offset_u: ti.f32,
-#     det_offset_v: ti.f32,
-#     source_dist: ti.f32,
-#     detector_dist: ti.f32,
-#     voxel_size_x: ti.f32,
-#     voxel_size_y: ti.f32,
-#     voxel_size_z: ti.f32,
-#     normalization_factor: ti.f32,
-# ):
-#     """
-#     锥束后向投影（高速版，直接写入/累加外部 ndarray）。
-
-#     设计目标：
-#     - 避免 Ti field / FieldsBuilder 的反复创建与销毁
-#     - 避免 torch<->numpy 往返拷贝
-#     - 使用圆轨迹几何的闭式映射，减少每角度计算量
-#     """
-#     n_angles = cos_angles.shape[0]
-#     nu, nv = projection.shape[1], projection.shape[2]
-#     nx, ny, nz = volume.shape[0], volume.shape[1], volume.shape[2]
-#     center_x = (nx - 1) * 0.5
-#     center_y = (ny - 1) * 0.5
-#     center_z = (nz - 1) * 0.5
-
-#     SID = source_dist + detector_dist
-
-#     # GPU: 用较大的 block_dim 提升吞吐（Taichi 会自行做线性化映射）
-#     ti.loop_config(block_dim=256)
-#     for x, y, z in ti.ndrange(nx, ny, nz):
-#         voxel_x = (x - center_x) * voxel_size_x
-#         voxel_y = (y - center_y) * voxel_size_y
-#         voxel_z = (z - center_z) * voxel_size_z
-
-#         sum_val = 0.0
-#         for angle_idx in range(n_angles):
-#             cos_a = cos_angles[angle_idx]
-#             sin_a = sin_angles[angle_idx]
-
-#             Xr = voxel_x * cos_a + voxel_y * sin_a
-#             Yr = -voxel_x * sin_a + voxel_y * cos_a
-
-#             U = source_dist + Xr
-#             if U > 1e-6:
-#                 s = SID / U
-#                 u_phys = Yr * s
-#                 v_phys = voxel_z * s
-
-#                 u_pos = (u_phys - det_offset_u) / det_spacing_u + det_center_u
-#                 v_pos = (v_phys - det_offset_v) / det_spacing_v + det_center_v
-
-#                 if 0 <= u_pos < nu - 1 and 0 <= v_pos < nv - 1:
-#                     u0, v0 = int(ti.floor(u_pos)), int(ti.floor(v_pos))
-#                     fu, fv = u_pos - u0, v_pos - v0
-
-#                     p = (
-#                         projection[angle_idx, u0, v0] * (1 - fu) * (1 - fv)
-#                         + projection[angle_idx, u0 + 1, v0] * fu * (1 - fv)
-#                         + projection[angle_idx, u0, v0 + 1] * (1 - fu) * fv
-#                         + projection[angle_idx, u0 + 1, v0 + 1] * fu * fv
-#                     )
-#                     sum_val += p * (s * s)
-
-#         # 直接累加到外部 volume（用于分块角度时多次调用）
-#         volume[x, y, z] += sum_val * normalization_factor
+        # 直接累加到外部 volume（用于分块角度时多次调用）
+        volume[x, y, z] += sum_val * normalization_factor
 
 
 # ==================== Legacy Taichi Field Manager (Deprecated) ====================

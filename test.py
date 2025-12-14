@@ -610,6 +610,6 @@ if __name__ == "__main__":
     #         print(f"Available tests: {', '.join(tests.keys())}")
     # else:
     #     run_all_tests()
-    test_parallel_beam_no_grad()
+    # test_parallel_beam_no_grad()
     # test_fanbeam_no_grad()
-    # test_conebeam_fdk_no_grad()
+    test_conebeam_fdk_no_grad()
