@@ -1934,7 +1934,8 @@ def fanbeam_backward_kernel(
 
                 # ✅ 替换为 Cubic 插值
                 if 0 <= det_pos < n_det:
-                    val = cubic_interp_1d(sinogram, angle_idx, det_pos, n_det)
+                    # val = cubic_interp_1d(sinogram, angle_idx, det_pos, n_det)
+                    val = lanczos2_interpolate_1d(sinogram, angle_idx, det_pos, n_det)
                     sum_val += val * (scale * scale)
 
         image[y, x] = sum_val * angle_increment
@@ -3405,6 +3406,7 @@ class ProjectionOperator(ABC, nn.Module):
         grad_enabled: bool = False,
         device: Optional[torch.device] = None,
         ray_mode: Literal["step", "joseph"] = "step",
+        inplace: bool = True,
     ):  # ✅ 新增参数
         super().__init__()
         self.geometry = geometry
@@ -3412,6 +3414,7 @@ class ProjectionOperator(ABC, nn.Module):
         self.backend = backend
         self.grad_enabled = grad_enabled
         self.ray_mode = ray_mode
+        self.inplace = inplace
 
         # ✅ 设置 device（优先使用传入的，否则使用 CUDA/CPU）
         if device is None:
@@ -3458,9 +3461,9 @@ class ProjectionOperator(ABC, nn.Module):
     def _to_torch(self, data: TensorType) -> torch.Tensor:
         """将输入安全地转换为 torch.Tensor（不改变 numpy/torch backend 的外部语义）"""
         if isinstance(data, torch.Tensor):
-            return data
+            return data if self.inplace else data.clone()
         if isinstance(data, np.ndarray):
-            return torch.from_numpy(data)
+            return torch.from_numpy(data if self.inplace else data.copy())
         raise TypeError(f"Unsupported input type: {type(data)}")
 
     def _prepare_image_input(self, data: TensorType) -> Tuple[torch.Tensor, Dict[str, Any]]:
@@ -5416,6 +5419,7 @@ class CTSimulator:
         device: Optional[torch.device] = None,
         grad_enabled: bool = False,
         ray_mode: Literal["step", "joseph"] = "step",
+        inplace: bool = True,
     ):
         """
         Args:
@@ -5430,6 +5434,7 @@ class CTSimulator:
         )
         self.grad_enabled = grad_enabled
         self.ray_mode = ray_mode
+        self.inplace = inplace
 
         # ✅ 关键修改：在这里转换为物理单位
         self.step_size_physical = self._convert_step_size_to_physical(step_size)
@@ -5461,6 +5466,7 @@ class CTSimulator:
                 self.grad_enabled,
                 self.device,
                 self.ray_mode,  # ✅ 传递 device + 射线模式
+                self.inplace,
             )
         elif isinstance(self.geometry, FanBeamGeometry):
             return FanBeamProjector(
@@ -5470,6 +5476,7 @@ class CTSimulator:
                 self.grad_enabled,
                 self.device,
                 self.ray_mode,  # ✅ 传递 device + 射线模式
+                self.inplace,
             )
         elif isinstance(self.geometry, ConeBeamGeometry):
             return ConeBeamProjector(
@@ -5479,6 +5486,7 @@ class CTSimulator:
                 self.grad_enabled,
                 self.device,
                 self.ray_mode,  # ✅ 传递 device + 射线模式
+                self.inplace,
             )
         else:
             raise ValueError(f"Unsupported geometry type: {type(self.geometry)}")
