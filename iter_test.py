@@ -24,7 +24,7 @@ class IterativeReconstructionAnalyzer:
         self.geometry = geometry
         self.device = torch.device(device if torch.cuda.is_available() else 'cpu')
 
-        from Simulator import CTSimulator  # 替换为你的实际模块
+        from Simulator_copy import CTSimulator  # 替换为你的实际模块
         self.simulator = CTSimulator(
             geometry=geometry,
             reconstruction_method=reconstruction_method,
@@ -32,7 +32,8 @@ class IterativeReconstructionAnalyzer:
             step_size=step_size,
             backend='torch',
             device=self.device,
-            grad_enabled=False
+            grad_enabled=False,
+            ray_mode='joseph'
         )
 
         self.results = {
@@ -269,10 +270,10 @@ class IterativeReconstructionAnalyzer:
 
 def main():
     """主函数 (改进版)"""
-    from Simulator import FanBeamGeometry, ReconstructionMethod, FilterType  # 替换实际路径
+    from Simulator_copy import FanBeamGeometry, ReconstructionMethod, FilterType  # 替换实际路径
 
     # 1. 加载数据
-    phantom_path = r'J:/MAR Data/Test/Image/Target/body3/target_2500.npy'
+    phantom_path = r'J:/MAR Data/Train/Image/Target/body3/target_2500.npy'
     phantom = np.load(phantom_path)
     print(f"✅ 加载数据: {phantom_path}")
     print(f"   图像尺寸: {phantom.shape}")
@@ -282,7 +283,7 @@ def main():
     geometry = FanBeamGeometry(
         image_size=512, n_angles=805, n_detectors=1525,
         detector_spacing=0.1, pixel_size=42 / 512,
-        source_distance=200, detector_distance=200, unit="cm"
+        source_distance=200, detector_distance=200, unit="cm",
     )
 
     # 3. 创建分析器

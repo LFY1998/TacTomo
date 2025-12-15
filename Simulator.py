@@ -432,7 +432,7 @@ class ParallelBeamGeometry(CTGeometry):
     pixel_size: float = 1.0  # 像素物理尺寸
     unit: PhysicalUnit = "mm"  # 物理单位
     # ✅ 新增：是否在初始化时自动验证
-    auto_validate_sampling: bool = True
+    auto_validate_sampling: bool = False
 
     def __post_init__(self):
         self.validate()
@@ -443,6 +443,7 @@ class ParallelBeamGeometry(CTGeometry):
         if self.auto_validate_sampling:
             self._validate_sampling()
         self._report_scan_mode()
+       
 
     def _validate_sampling(self) -> None:
         """验证采样参数（新增方法）"""
@@ -627,8 +628,8 @@ class FanBeamGeometry(CTGeometry):
     # ✅ 新增参数
     pixel_size: float = 1.0
     unit: PhysicalUnit = "mm"
-    auto_validate_sampling: bool = True  # ✅ 新增
-
+    auto_validate_sampling: bool = False  # ✅ 新增
+    
     def __post_init__(self):
         self.validate()
         if self.pixel_size != 1.0 or self.unit != "normalized":
@@ -637,6 +638,8 @@ class FanBeamGeometry(CTGeometry):
         # ✅ 新增：采样定理验证
         if self.auto_validate_sampling:
             self._validate_sampling()
+        self._report_scan_mode()
+    
 
     def _validate_sampling(self) -> None:
         """验证采样参数（新增方法）"""
@@ -841,7 +844,7 @@ class ConeBeamGeometry(CTGeometry):
     # ✅ 新增参数
     voxel_size: Tuple[float, float, float] = (1.0, 1.0, 1.0)
     unit: PhysicalUnit = "mm"
-    auto_validate_sampling: bool = True  # ✅ 新增
+    auto_validate_sampling: bool = False  # ✅ 新增
 
     def __post_init__(self):
         self.validate()
@@ -1402,6 +1405,10 @@ def parallel_forward_step_kernel(
     img_size = image.shape[0]
     half_extent = (img_size - 1) * pixel_size * 0.5
     center_offset = (img_size - 1) * 0.5
+    inv_pixel_size = 1.0 / pixel_size
+    inv_step_size = 1.0 / step_size
+    inv_pixel_size = 1.0 / pixel_size
+    inv_step_size = 1.0 / step_size
 
     ti.loop_config(block_dim=256)
     for angle_idx, det_idx in ti.ndrange(n_angles, n_det):
@@ -1428,7 +1435,7 @@ def parallel_forward_step_kernel(
 
         sum_val = 0.0
         if t_min < t_max:
-            n_steps = int(ti.ceil((t_max - t_min) / step_size))
+            n_steps = int(ti.ceil((t_max - t_min) * inv_step_size))
             for step in range(n_steps):
                 s = t_min + (step + 0.5) * step_size
                 if s >= t_max:
@@ -1436,8 +1443,8 @@ def parallel_forward_step_kernel(
 
                 x_phys = start_x + s * ray_dir_x
                 y_phys = start_y + s * ray_dir_y
-                x = x_phys / pixel_size + center_offset
-                y = y_phys / pixel_size + center_offset
+                x = x_phys * inv_pixel_size + center_offset
+                y = y_phys * inv_pixel_size + center_offset
 
                 if 0 <= x < img_size and 0 <= y < img_size:
                     sum_val += bilinear_interpolate(image, x, y)
@@ -1560,6 +1567,7 @@ def parallel_backward_kernel(
     n_det = sinogram.shape[1]
     img_size = image.shape[0]
     center_offset = (img_size - 1) * 0.5
+    inv_det_spacing = 1.0 / det_spacing
 
     ti.loop_config(block_dim=256)
     for x, y in ti.ndrange(img_size, img_size):
@@ -1571,7 +1579,7 @@ def parallel_backward_kernel(
             cos_a = cos_angles[angle_idx]
             sin_a = sin_angles[angle_idx]
             t = pixel_x * cos_a + pixel_y * sin_a
-            det_pos = (t - det_offset) / det_spacing + det_center
+            det_pos = (t - det_offset) * inv_det_spacing + det_center
 
             # ✅ 替换为 Cubic 插值
             if 0 <= det_pos < n_det:
@@ -1616,8 +1624,9 @@ def fanbeam_forward_step_kernel(
         ray_dir_x = det_x - source_x
         ray_dir_y = det_y - source_y
         ray_length = ti.sqrt(ray_dir_x * ray_dir_x + ray_dir_y * ray_dir_y)
-        ray_dir_x /= ray_length
-        ray_dir_y /= ray_length
+        inv_ray_length = 1.0 / ray_length
+        ray_dir_x *= inv_ray_length
+        ray_dir_y *= inv_ray_length
 
         t_min, t_max = 0.0, ray_length
 
@@ -1635,7 +1644,7 @@ def fanbeam_forward_step_kernel(
 
         sum_val = 0.0
         if t_min < t_max:
-            n_steps = int(ti.ceil((t_max - t_min) / step_size))
+            n_steps = int(ti.ceil((t_max - t_min) * inv_step_size))
             for step in range(n_steps):
                 s = t_min + (step + 0.5) * step_size
                 if s >= t_max:
@@ -1643,8 +1652,8 @@ def fanbeam_forward_step_kernel(
 
                 x_phys = source_x + s * ray_dir_x
                 y_phys = source_y + s * ray_dir_y
-                x = x_phys / pixel_size + center_offset
-                y = y_phys / pixel_size + center_offset
+                x = x_phys * inv_pixel_size + center_offset
+                y = y_phys * inv_pixel_size + center_offset
 
                 if 0 <= x < img_size and 0 <= y < img_size:
                     sum_val += bilinear_interpolate(image, x, y)
@@ -1687,8 +1696,9 @@ def fanbeam_forward_joseph_kernel(
         dir_x = det_x - source_x
         dir_y = det_y - source_y
         ray_len = ti.sqrt(dir_x * dir_x + dir_y * dir_y)
-        dir_x /= ray_len
-        dir_y /= ray_len
+        inv_ray_len = 1.0 / ray_len
+        dir_x *= inv_ray_len
+        dir_y *= inv_ray_len
 
         t_min = 0.0
         t_max = ray_len
@@ -1902,6 +1912,7 @@ def fanbeam_backward_kernel(
     img_size = image.shape[0]
     center_offset = (img_size - 1) * 0.5
     SID = source_dist + detector_dist
+    inv_det_spacing = 1.0 / det_spacing
 
     ti.loop_config(block_dim=256)
     for x, y in ti.ndrange(img_size, img_size):
@@ -1919,7 +1930,7 @@ def fanbeam_backward_kernel(
             if U > 1e-4:
                 scale = SID / U
                 u_phys = Yr * scale
-                det_pos = (u_phys - det_offset) / det_spacing + det_center
+                det_pos = (u_phys - det_offset) * inv_det_spacing + det_center
 
                 # ✅ 替换为 Cubic 插值
                 if 0 <= det_pos < n_det:
@@ -1961,6 +1972,10 @@ def conebeam_forward_step_kernel(
     center_x = (nx - 1) * 0.5
     center_y = (ny - 1) * 0.5
     center_z = (nz - 1) * 0.5
+    inv_voxel_size_x = 1.0 / voxel_size_x
+    inv_voxel_size_y = 1.0 / voxel_size_y
+    inv_voxel_size_z = 1.0 / voxel_size_z
+    inv_step_size = 1.0 / step_size
 
     ti.loop_config(block_dim=256)
     for angle_idx, u_idx, v_idx in ti.ndrange(n_angles, nu, nv):
@@ -1982,9 +1997,10 @@ def conebeam_forward_step_kernel(
         ray_dir_y = det_y - source_y
         ray_dir_z = det_z - source_z
         ray_length = ti.sqrt(ray_dir_x * ray_dir_x + ray_dir_y * ray_dir_y + ray_dir_z * ray_dir_z)
-        ray_dir_x /= ray_length
-        ray_dir_y /= ray_length
-        ray_dir_z /= ray_length
+        inv_ray_length = 1.0 / ray_length
+        ray_dir_x *= inv_ray_length
+        ray_dir_y *= inv_ray_length
+        ray_dir_z *= inv_ray_length
 
         t_min, t_max = 0.0, ray_length
 
@@ -2008,7 +2024,7 @@ def conebeam_forward_step_kernel(
 
         sum_val = 0.0
         if t_min < t_max:
-            n_steps = int(ti.ceil((t_max - t_min) / step_size))
+            n_steps = int(ti.ceil((t_max - t_min) * inv_step_size))
             for step in range(n_steps):
                 s = t_min + (step + 0.5) * step_size
                 if s >= t_max:
@@ -2018,9 +2034,9 @@ def conebeam_forward_step_kernel(
                 y_phys = source_y + s * ray_dir_y
                 z_phys = source_z + s * ray_dir_z
 
-                x = x_phys / voxel_size_x + center_x
-                y = y_phys / voxel_size_y + center_y
-                z = z_phys / voxel_size_z + center_z
+                x = x_phys * inv_voxel_size_x + center_x
+                y = y_phys * inv_voxel_size_y + center_y
+                z = z_phys * inv_voxel_size_z + center_z
 
                 if 0 <= x < nx - 1 and 0 <= y < ny - 1 and 0 <= z < nz - 1:
                     x0, y0, z0 = int(ti.floor(x)), int(ti.floor(y)), int(ti.floor(z))
@@ -2090,9 +2106,10 @@ def conebeam_forward_joseph_kernel(
         dir_y = det_y - source_y
         dir_z = det_z - source_z
         ray_len = ti.sqrt(dir_x * dir_x + dir_y * dir_y + dir_z * dir_z)
-        dir_x /= ray_len
-        dir_y /= ray_len
-        dir_z /= ray_len
+        inv_ray_len = 1.0 / ray_len
+        dir_x *= inv_ray_len
+        dir_y *= inv_ray_len
+        dir_z *= inv_ray_len
 
         t_min = 0.0
         t_max = ray_len
@@ -2182,6 +2199,8 @@ def conebeam_backward_kernel(
     center_z = (nz - 1) * 0.5
 
     SID = source_dist + detector_dist
+    inv_det_spacing_u = 1.0 / det_spacing_u
+    inv_det_spacing_v = 1.0 / det_spacing_v
 
     # GPU: 用较大的 block_dim 提升吞吐（Taichi 会自行做线性化映射）
     ti.loop_config(block_dim=256)
@@ -2204,8 +2223,8 @@ def conebeam_backward_kernel(
                 u_phys = Yr * s
                 v_phys = voxel_z * s
 
-                u_pos = (u_phys - det_offset_u) / det_spacing_u + det_center_u
-                v_pos = (v_phys - det_offset_v) / det_spacing_v + det_center_v
+                u_pos = (u_phys - det_offset_u) * inv_det_spacing_u + det_center_u
+                v_pos = (v_phys - det_offset_v) * inv_det_spacing_v + det_center_v
 
                 if 0 <= u_pos < nu - 1 and 0 <= v_pos < nv - 1:
                     u0, v0 = int(ti.floor(u_pos)), int(ti.floor(v_pos))
@@ -2221,6 +2240,219 @@ def conebeam_backward_kernel(
 
         # 直接累加到外部 volume（用于分块角度时多次调用）
         volume[x, y, z] += sum_val * normalization_factor
+
+
+@ti.kernel
+def conebeam_backward_set_kernel(
+    projection: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    volume: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
+    sin_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
+    det_spacing_u: ti.f32,
+    det_spacing_v: ti.f32,
+    det_center_u: ti.f32,
+    det_center_v: ti.f32,
+    det_offset_u: ti.f32,
+    det_offset_v: ti.f32,
+    source_dist: ti.f32,
+    detector_dist: ti.f32,
+    voxel_size_x: ti.f32,
+    voxel_size_y: ti.f32,
+    voxel_size_z: ti.f32,
+    normalization_factor: ti.f32,
+):
+    """Cone-beam backprojection (set): volume = sum(...)."""
+    n_angles = cos_angles.shape[0]
+    nu, nv = projection.shape[1], projection.shape[2]
+    nx, ny, nz = volume.shape[0], volume.shape[1], volume.shape[2]
+    center_x = (nx - 1) * 0.5
+    center_y = (ny - 1) * 0.5
+    center_z = (nz - 1) * 0.5
+
+    SID = source_dist + detector_dist
+    inv_det_spacing_u = 1.0 / det_spacing_u
+    inv_det_spacing_v = 1.0 / det_spacing_v
+
+    ti.loop_config(block_dim=256)
+    for x, y, z in ti.ndrange(nx, ny, nz):
+        voxel_x = (x - center_x) * voxel_size_x
+        voxel_y = (y - center_y) * voxel_size_y
+        voxel_z = (z - center_z) * voxel_size_z
+
+        sum_val = 0.0
+        for angle_idx in range(n_angles):
+            cos_a = cos_angles[angle_idx]
+            sin_a = sin_angles[angle_idx]
+
+            Xr = voxel_x * cos_a + voxel_y * sin_a
+            Yr = -voxel_x * sin_a + voxel_y * cos_a
+
+            U = source_dist + Xr
+            if U > 1e-6:
+                s = SID / U
+                u_phys = Yr * s
+                v_phys = voxel_z * s
+
+                u_pos = (u_phys - det_offset_u) * inv_det_spacing_u + det_center_u
+                v_pos = (v_phys - det_offset_v) * inv_det_spacing_v + det_center_v
+
+                if 0 <= u_pos < nu - 1 and 0 <= v_pos < nv - 1:
+                    u0, v0 = int(ti.floor(u_pos)), int(ti.floor(v_pos))
+                    fu, fv = u_pos - u0, v_pos - v0
+
+                    p = (
+                        projection[angle_idx, u0, v0] * (1 - fu) * (1 - fv)
+                        + projection[angle_idx, u0 + 1, v0] * fu * (1 - fv)
+                        + projection[angle_idx, u0, v0 + 1] * (1 - fu) * fv
+                        + projection[angle_idx, u0 + 1, v0 + 1] * fu * fv
+                    )
+                    sum_val += p * (s * s)
+
+        volume[x, y, z] = sum_val * normalization_factor
+
+
+@ti.kernel
+def conebeam_backward_zslab_kernel(
+    projection: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    volume: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
+    sin_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
+    det_spacing_u: ti.f32,
+    det_spacing_v: ti.f32,
+    det_center_u: ti.f32,
+    det_center_v: ti.f32,
+    det_offset_u: ti.f32,
+    det_offset_v: ti.f32,
+    source_dist: ti.f32,
+    detector_dist: ti.f32,
+    voxel_size_x: ti.f32,
+    voxel_size_y: ti.f32,
+    voxel_size_z: ti.f32,
+    normalization_factor: ti.f32,
+    z_offset: ti.i32,
+    nz_total: ti.i32,
+):
+    """Cone-beam backprojection (add) on a Z-slab with global z indexing."""
+    n_angles = cos_angles.shape[0]
+    nu, nv = projection.shape[1], projection.shape[2]
+    nx, ny, nz = volume.shape[0], volume.shape[1], volume.shape[2]
+    center_x = (nx - 1) * 0.5
+    center_y = (ny - 1) * 0.5
+    center_z = (nz_total - 1) * 0.5
+
+    SID = source_dist + detector_dist
+    inv_det_spacing_u = 1.0 / det_spacing_u
+    inv_det_spacing_v = 1.0 / det_spacing_v
+
+    ti.loop_config(block_dim=256)
+    for x, y, z in ti.ndrange(nx, ny, nz):
+        voxel_x = (x - center_x) * voxel_size_x
+        voxel_y = (y - center_y) * voxel_size_y
+        z_global = ti.cast(z_offset, ti.f32) + ti.cast(z, ti.f32)
+        voxel_z = (z_global - center_z) * voxel_size_z
+
+        sum_val = 0.0
+        for angle_idx in range(n_angles):
+            cos_a = cos_angles[angle_idx]
+            sin_a = sin_angles[angle_idx]
+
+            Xr = voxel_x * cos_a + voxel_y * sin_a
+            Yr = -voxel_x * sin_a + voxel_y * cos_a
+
+            U = source_dist + Xr
+            if U > 1e-6:
+                s = SID / U
+                u_phys = Yr * s
+                v_phys = voxel_z * s
+
+                u_pos = (u_phys - det_offset_u) * inv_det_spacing_u + det_center_u
+                v_pos = (v_phys - det_offset_v) * inv_det_spacing_v + det_center_v
+
+                if 0 <= u_pos < nu - 1 and 0 <= v_pos < nv - 1:
+                    u0, v0 = int(ti.floor(u_pos)), int(ti.floor(v_pos))
+                    fu, fv = u_pos - u0, v_pos - v0
+
+                    p = (
+                        projection[angle_idx, u0, v0] * (1 - fu) * (1 - fv)
+                        + projection[angle_idx, u0 + 1, v0] * fu * (1 - fv)
+                        + projection[angle_idx, u0, v0 + 1] * (1 - fu) * fv
+                        + projection[angle_idx, u0 + 1, v0 + 1] * fu * fv
+                    )
+                    sum_val += p * (s * s)
+
+        volume[x, y, z] += sum_val * normalization_factor
+
+
+@ti.kernel
+def conebeam_backward_set_zslab_kernel(
+    projection: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    volume: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
+    sin_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
+    det_spacing_u: ti.f32,
+    det_spacing_v: ti.f32,
+    det_center_u: ti.f32,
+    det_center_v: ti.f32,
+    det_offset_u: ti.f32,
+    det_offset_v: ti.f32,
+    source_dist: ti.f32,
+    detector_dist: ti.f32,
+    voxel_size_x: ti.f32,
+    voxel_size_y: ti.f32,
+    voxel_size_z: ti.f32,
+    normalization_factor: ti.f32,
+    z_offset: ti.i32,
+    nz_total: ti.i32,
+):
+    """Cone-beam backprojection (set) on a Z-slab with global z indexing."""
+    n_angles = cos_angles.shape[0]
+    nu, nv = projection.shape[1], projection.shape[2]
+    nx, ny, nz = volume.shape[0], volume.shape[1], volume.shape[2]
+    center_x = (nx - 1) * 0.5
+    center_y = (ny - 1) * 0.5
+    center_z = (nz_total - 1) * 0.5
+
+    SID = source_dist + detector_dist
+    inv_det_spacing_u = 1.0 / det_spacing_u
+    inv_det_spacing_v = 1.0 / det_spacing_v
+
+    ti.loop_config(block_dim=256)
+    for x, y, z in ti.ndrange(nx, ny, nz):
+        voxel_x = (x - center_x) * voxel_size_x
+        voxel_y = (y - center_y) * voxel_size_y
+        z_global = ti.cast(z_offset, ti.f32) + ti.cast(z, ti.f32)
+        voxel_z = (z_global - center_z) * voxel_size_z
+
+        sum_val = 0.0
+        for angle_idx in range(n_angles):
+            cos_a = cos_angles[angle_idx]
+            sin_a = sin_angles[angle_idx]
+
+            Xr = voxel_x * cos_a + voxel_y * sin_a
+            Yr = -voxel_x * sin_a + voxel_y * cos_a
+
+            U = source_dist + Xr
+            if U > 1e-6:
+                s = SID / U
+                u_phys = Yr * s
+                v_phys = voxel_z * s
+
+                u_pos = (u_phys - det_offset_u) * inv_det_spacing_u + det_center_u
+                v_pos = (v_phys - det_offset_v) * inv_det_spacing_v + det_center_v
+
+                if 0 <= u_pos < nu - 1 and 0 <= v_pos < nv - 1:
+                    u0, v0 = int(ti.floor(u_pos)), int(ti.floor(v_pos))
+                    fu, fv = u_pos - u0, v_pos - v0
+
+                    p = (
+                        projection[angle_idx, u0, v0] * (1 - fu) * (1 - fv)
+                        + projection[angle_idx, u0 + 1, v0] * fu * (1 - fv)
+                        + projection[angle_idx, u0, v0 + 1] * (1 - fu) * fv
+                        + projection[angle_idx, u0 + 1, v0 + 1] * fu * fv
+                    )
+                    sum_val += p * (s * s)
+
+        volume[x, y, z] = sum_val * normalization_factor
 
 
 # ==================== Legacy Taichi Field Manager (Deprecated) ====================
@@ -2987,9 +3219,9 @@ class ConeBeamForwardFunction(Function):
 
         grad_vol_list: List[torch.Tensor] = []
         for b in range(B):
-            vol_xyz = torch.zeros((nx, ny, nz), device=grad_t.device, dtype=torch.float32)
+            vol_xyz = torch.empty((nx, ny, nz), device=grad_t.device, dtype=torch.float32)
             TaichiMainThreadExecutor.execute(
-                conebeam_backward_kernel,
+                conebeam_backward_set_kernel,
                 grad_t[b, 0],
                 vol_xyz,
                 cos_angles,
@@ -3073,9 +3305,9 @@ class ConeBeamBackwardFunction(Function):
 
         vol_list: List[torch.Tensor] = []
         for b in range(B):
-            vol_xyz = torch.zeros((nx, ny, nz), device=proj_t.device, dtype=torch.float32)
+            vol_xyz = torch.empty((nx, ny, nz), device=proj_t.device, dtype=torch.float32)
             TaichiMainThreadExecutor.execute(
-                conebeam_backward_kernel,
+                conebeam_backward_set_kernel,
                 proj_t[b, 0],
                 vol_xyz,
                 cos_angles,
@@ -3375,7 +3607,8 @@ class ProjectionOperator(ABC, nn.Module):
         if self.backend == "numpy":
             return out.detach().cpu().numpy()
         # torch backend: 保持原设备
-        return out.to(meta["device"])
+        target_device = meta.get("force_output_device", meta["device"])
+        return out.to(target_device)
 
     def _forward_no_grad(self, image: torch.Tensor) -> torch.Tensor:
         """无梯度前向投影（torch-only 内核）"""
@@ -3679,6 +3912,9 @@ class ConeBeamProjector(ProjectionOperator):
             vol_list = [self._backward_no_grad(projection_t[b, 0]) for b in range(B)]
             volume_t = torch.stack(vol_list, dim=0).unsqueeze(1)  # [B,1,nx,ny,nz]
 
+        if self.device.type == "cuda" and isinstance(volume_t, torch.Tensor):
+            if volume_t.device.type == "cpu" and meta.get("device", None) is not None:
+                meta["force_output_device"] = torch.device("cpu")
         return self._restore_output(volume_t, meta)
 
     def _compute_backprojection_normalization_factor(self) -> float:
@@ -3766,44 +4002,355 @@ class ConeBeamProjector(ProjectionOperator):
         if not isinstance(proj_auv, torch.Tensor):
             raise TypeError(f"Expected torch.Tensor, got {type(proj_auv)}")
 
+        device_obj = self.device if isinstance(self.device, torch.device) else torch.device(self.device)
+
         proj = proj_auv
-        if proj.device != self.device:
-            proj = proj.to(self.device)
+        if proj.device != device_obj:
+            try:
+                proj = proj.to(device_obj)
+            except RuntimeError as e:
+                if device_obj.type == "cuda" and "out of memory" in str(e).lower():
+                    warnings.warn(
+                        "Cone-beam backprojection: projection too large for GPU; "
+                        "falling back to angle-chunked CPU->GPU streaming.",
+                        UserWarning,
+                    )
+                else:
+                    raise
         if proj.dtype != torch.float32:
             proj = proj.float()
         if not proj.is_contiguous():
             proj = proj.contiguous()
 
         nx, ny, nz = self.geometry.volume_size
-        volume_xyz = torch.zeros((nx, ny, nz), device=proj.device, dtype=torch.float32)
 
         cos_angles = self.angles_cos
         sin_angles = self.angles_sin
-        if cos_angles.device != proj.device:
-            cos_angles = cos_angles.to(proj.device)
-        if sin_angles.device != proj.device:
-            sin_angles = sin_angles.to(proj.device)
+        if cos_angles.device != device_obj:
+            cos_angles = cos_angles.to(device_obj)
+        if sin_angles.device != device_obj:
+            sin_angles = sin_angles.to(device_obj)
 
         norm = float(self._compute_backprojection_normalization_factor())
-        conebeam_backward_kernel(
-            proj,
-            volume_xyz,
-            cos_angles,
-            sin_angles,
-            float(self.geometry.detector_spacing[0]),
-            float(self.geometry.detector_spacing[1]),
-            float(self.geometry.detector_center[0]),
-            float(self.geometry.detector_center[1]),
-            float(self.geometry.detector_offset[0]),
-            float(self.geometry.detector_offset[1]),
-            float(self.geometry.source_distance),
-            float(self.geometry.detector_distance),
-            float(self.geometry.voxel_size[0]),
-            float(self.geometry.voxel_size[1]),
-            float(self.geometry.voxel_size[2]),
-            norm,
-        )
-        ti.sync()
+        recon_mode: Optional[str] = None
+        warned_full = False
+        warned_angle = False
+        warned_z = False
+        warned_z_angle = False
+
+        try:
+            volume_xyz = torch.empty(
+                (nx, ny, nz), device=device_obj, dtype=torch.float32
+            )
+        except RuntimeError as e:
+            if device_obj.type == "cuda" and "out of memory" in str(e).lower():
+                warnings.warn(
+                    "Cone-beam backprojection: output volume too large for GPU; "
+                    "falling back to z-slab reconstruction with CPU output.",
+                    UserWarning,
+                )
+                torch.cuda.empty_cache()
+
+                # Allocate CPU output and compute Z-slabs on GPU (maximize chunk sizes by available VRAM).
+                volume_cpu = torch.empty((nx, ny, nz), device="cpu", dtype=torch.float32)
+
+                A = int(proj.shape[0])
+                U = int(proj.shape[1])
+                V = int(proj.shape[2])
+
+                def _available_cuda_bytes() -> int:
+                    dev_for_mem = device_obj if device_obj.index is not None else None
+                    try:
+                        free_mem, _ = torch.cuda.mem_get_info(dev_for_mem)
+                    except TypeError:
+                        free_mem, _ = torch.cuda.mem_get_info()
+                    try:
+                        reserved = torch.cuda.memory_reserved(dev_for_mem)
+                        allocated = torch.cuda.memory_allocated(dev_for_mem)
+                    except TypeError:
+                        reserved = torch.cuda.memory_reserved()
+                        allocated = torch.cuda.memory_allocated()
+                    return int(free_mem + max(0, reserved - allocated))
+
+                bytes_per_z = max(1, int(nx) * int(ny) * 4)  # float32
+                bytes_per_angle = max(1, U * V * 4)  # float32
+
+                available = _available_cuda_bytes()
+                target_bytes = int(available * 0.8)
+
+                if proj.device == device_obj:
+                    chunk_a = A
+                    chunk_z = int(max(1, min(int(nz), target_bytes // bytes_per_z)))
+                else:
+                    z_min = min(int(nz), 16)
+                    max_a_for_zmin = (target_bytes - z_min * bytes_per_z) // bytes_per_angle
+                    chunk_a = int(max(1, min(A, max_a_for_zmin)))
+                    remaining = target_bytes - chunk_a * bytes_per_angle
+                    if remaining < bytes_per_z:
+                        remaining = max(bytes_per_z, target_bytes // 2)
+                    chunk_z = int(max(1, min(int(nz), remaining // bytes_per_z)))
+
+                z_start = 0
+                while z_start < int(nz):
+                    z_end = min(z_start + chunk_z, int(nz))
+                    slab_depth = int(z_end - z_start)
+
+                    try:
+                        slab_xyz = torch.empty((int(nx), int(ny), slab_depth), device=device_obj, dtype=torch.float32)
+                    except RuntimeError as e2:
+                        if device_obj.type == "cuda" and "out of memory" in str(e2).lower():
+                            torch.cuda.empty_cache()
+                            if slab_depth == 1 and proj.device == device_obj:
+                                warnings.warn(
+                                    "Cone-beam backprojection: insufficient GPU memory even for z-slab; "
+                                    "moving projection to CPU and enabling angle-chunked streaming.",
+                                    UserWarning,
+                                )
+                                proj = proj.detach().cpu().contiguous()
+                                available = _available_cuda_bytes()
+                                target_bytes = int(available * 0.8)
+                                z_min = min(int(nz), 16)
+                                max_a_for_zmin = (
+                                    target_bytes - z_min * bytes_per_z
+                                ) // bytes_per_angle
+                                chunk_a = int(max(1, min(A, max_a_for_zmin)))
+                                remaining = target_bytes - chunk_a * bytes_per_angle
+                                chunk_z = int(max(1, min(int(nz), remaining // bytes_per_z)))
+                                continue
+
+                            new_chunk_z = max(1, chunk_z // 2)
+                            if new_chunk_z == chunk_z:
+                                raise
+                            chunk_z = new_chunk_z
+                            continue
+                        raise
+
+                    if proj.device == device_obj:
+                        if recon_mode is None:
+                            recon_mode = "z_slab_gpu_cpu_output"
+                        if not warned_z:
+                            warned_z = True
+                            warnings.warn(
+                                "Cone-beam backprojection path: Z-slab on GPU, volume stored on CPU.",
+                                UserWarning,
+                            )
+                        conebeam_backward_set_zslab_kernel(
+                            proj,
+                            slab_xyz,
+                            cos_angles,
+                            sin_angles,
+                            float(self.geometry.detector_spacing[0]),
+                            float(self.geometry.detector_spacing[1]),
+                            float(self.geometry.detector_center[0]),
+                            float(self.geometry.detector_center[1]),
+                            float(self.geometry.detector_offset[0]),
+                            float(self.geometry.detector_offset[1]),
+                            float(self.geometry.source_distance),
+                            float(self.geometry.detector_distance),
+                            float(self.geometry.voxel_size[0]),
+                            float(self.geometry.voxel_size[1]),
+                            float(self.geometry.voxel_size[2]),
+                            norm,
+                            int(z_start),
+                            int(nz),
+                        )
+                        ti.sync()
+                    else:
+                        a_start = 0
+                        first = True
+                        while a_start < A:
+                            a_end = min(a_start + chunk_a, A)
+                            try:
+                                proj_chunk = proj[a_start:a_end].to(device_obj).contiguous()
+                                cos_chunk = cos_angles[a_start:a_end].contiguous()
+                                sin_chunk = sin_angles[a_start:a_end].contiguous()
+
+                                if first:
+                                    if recon_mode is None:
+                                        recon_mode = "z_slab_angle_chunk"
+                                    if not warned_z_angle:
+                                        warned_z_angle = True
+                                        warnings.warn(
+                                            "Cone-beam backprojection path: Z-slab on GPU + angle-chunked projection streaming.",
+                                            UserWarning,
+                                        )
+                                    conebeam_backward_set_zslab_kernel(
+                                        proj_chunk,
+                                        slab_xyz,
+                                        cos_chunk,
+                                        sin_chunk,
+                                        float(self.geometry.detector_spacing[0]),
+                                        float(self.geometry.detector_spacing[1]),
+                                        float(self.geometry.detector_center[0]),
+                                        float(self.geometry.detector_center[1]),
+                                        float(self.geometry.detector_offset[0]),
+                                        float(self.geometry.detector_offset[1]),
+                                        float(self.geometry.source_distance),
+                                        float(self.geometry.detector_distance),
+                                        float(self.geometry.voxel_size[0]),
+                                        float(self.geometry.voxel_size[1]),
+                                        float(self.geometry.voxel_size[2]),
+                                        norm,
+                                        int(z_start),
+                                        int(nz),
+                                    )
+                                    first = False
+                                else:
+                                    conebeam_backward_zslab_kernel(
+                                        proj_chunk,
+                                        slab_xyz,
+                                        cos_chunk,
+                                        sin_chunk,
+                                        float(self.geometry.detector_spacing[0]),
+                                        float(self.geometry.detector_spacing[1]),
+                                        float(self.geometry.detector_center[0]),
+                                        float(self.geometry.detector_center[1]),
+                                        float(self.geometry.detector_offset[0]),
+                                        float(self.geometry.detector_offset[1]),
+                                        float(self.geometry.source_distance),
+                                        float(self.geometry.detector_distance),
+                                        float(self.geometry.voxel_size[0]),
+                                        float(self.geometry.voxel_size[1]),
+                                        float(self.geometry.voxel_size[2]),
+                                        norm,
+                                        int(z_start),
+                                        int(nz),
+                                    )
+
+                                ti.sync()
+                                del proj_chunk
+                                a_start = a_end
+                            except RuntimeError as e3:
+                                if "out of memory" in str(e3).lower():
+                                    torch.cuda.empty_cache()
+                                    chunk_a = max(1, chunk_a // 2)
+                                    if chunk_a == 1 and (a_end - a_start) == 1:
+                                        raise
+                                else:
+                                    raise
+
+                    volume_cpu[:, :, z_start:z_end].copy_(slab_xyz)
+                    del slab_xyz
+                    z_start = z_end
+
+                return volume_cpu
+            raise
+        if proj.device == device_obj:
+            # 一次性重建：用 set-kernel 避免 volume 的读-改-写
+            conebeam_backward_set_kernel(
+                proj,
+                volume_xyz,
+                cos_angles,
+                sin_angles,
+                float(self.geometry.detector_spacing[0]),
+                float(self.geometry.detector_spacing[1]),
+                float(self.geometry.detector_center[0]),
+                float(self.geometry.detector_center[1]),
+                float(self.geometry.detector_offset[0]),
+                float(self.geometry.detector_offset[1]),
+                float(self.geometry.source_distance),
+                float(self.geometry.detector_distance),
+                float(self.geometry.voxel_size[0]),
+                float(self.geometry.voxel_size[1]),
+                float(self.geometry.voxel_size[2]),
+                norm,
+            )
+            ti.sync()
+            if not warned_full:
+                warned_full = True
+                warnings.warn(
+                    "Cone-beam backprojection path: full GPU (no chunk, set-kernel).",
+                    UserWarning,
+                )
+            return volume_xyz
+
+        # OOM 回退：projection 在 CPU，按角度流式搬运并累加
+        if device_obj.type != "cuda":
+            raise RuntimeError(
+                f"Cone-beam backprojection fallback expects CUDA device, got {device_obj}."
+            )
+
+        A = int(proj.shape[0])
+        U = int(proj.shape[1])
+        V = int(proj.shape[2])
+
+        dev_for_mem = device_obj if device_obj.index is not None else None
+        try:
+            free_mem, _ = torch.cuda.mem_get_info(dev_for_mem)
+        except TypeError:
+            free_mem, _ = torch.cuda.mem_get_info()
+
+        bytes_per_angle = max(1, U * V * 4)  # float32
+        target_bytes = int(free_mem * 0.5)
+        chunk_a = int(max(1, min(A, target_bytes // bytes_per_angle)))
+
+        first = True
+        a_start = 0
+        while a_start < A:
+            a_end = min(a_start + chunk_a, A)
+            try:
+                proj_chunk = proj[a_start:a_end].to(device_obj).contiguous()
+                cos_chunk = cos_angles[a_start:a_end].contiguous()
+                sin_chunk = sin_angles[a_start:a_end].contiguous()
+
+                if first:
+                    if not warned_angle:
+                        warned_angle = True
+                        warnings.warn(
+                            "Cone-beam backprojection path: angle-chunked projection streaming on GPU.",
+                            UserWarning,
+                        )
+                    conebeam_backward_set_kernel(
+                        proj_chunk,
+                        volume_xyz,
+                        cos_chunk,
+                        sin_chunk,
+                        float(self.geometry.detector_spacing[0]),
+                        float(self.geometry.detector_spacing[1]),
+                        float(self.geometry.detector_center[0]),
+                        float(self.geometry.detector_center[1]),
+                        float(self.geometry.detector_offset[0]),
+                        float(self.geometry.detector_offset[1]),
+                        float(self.geometry.source_distance),
+                        float(self.geometry.detector_distance),
+                        float(self.geometry.voxel_size[0]),
+                        float(self.geometry.voxel_size[1]),
+                        float(self.geometry.voxel_size[2]),
+                        norm,
+                    )
+                    first = False
+                else:
+                    conebeam_backward_kernel(
+                        proj_chunk,
+                        volume_xyz,
+                        cos_chunk,
+                        sin_chunk,
+                        float(self.geometry.detector_spacing[0]),
+                        float(self.geometry.detector_spacing[1]),
+                        float(self.geometry.detector_center[0]),
+                        float(self.geometry.detector_center[1]),
+                        float(self.geometry.detector_offset[0]),
+                        float(self.geometry.detector_offset[1]),
+                        float(self.geometry.source_distance),
+                        float(self.geometry.detector_distance),
+                        float(self.geometry.voxel_size[0]),
+                        float(self.geometry.voxel_size[1]),
+                        float(self.geometry.voxel_size[2]),
+                        norm,
+                    )
+
+                ti.sync()
+                del proj_chunk
+                a_start = a_end
+            except RuntimeError as e:
+                if "out of memory" in str(e).lower():
+                    torch.cuda.empty_cache()
+                    chunk_a = max(1, chunk_a // 2)
+                    if chunk_a == 1 and (a_end - a_start) == 1:
+                        raise
+                else:
+                    raise
+
         return volume_xyz
 
 
@@ -3829,7 +4376,7 @@ class ParallelBeamFilter(nn.Module):
         if cache_key in self._cache:
             return self._cache[cache_key]
 
-        freq = torch.fft.fftfreq(padded_size, d=det_spacing, device=device)
+        freq = torch.fft.rfftfreq(padded_size, d=det_spacing, device=device)
         fc = freq.abs().max() + 1e-12  # 防除零
         H = freq.abs()  # ramp ∝ |f|
 
@@ -3924,9 +4471,9 @@ class ParallelBeamFilter(nn.Module):
         filter_kernel = self._create_filter_kernel(
             U, det_spacing, padded_size, device
         )  # [padded]
-        fft_sino = torch.fft.fft(padded, dim=-1)
-        fft_sino = fft_sino * filter_kernel  # 依靠广播沿最后一维相乘
-        filtered = torch.fft.ifft(fft_sino, dim=-1).real
+        fft_sino = torch.fft.rfft(padded, dim=-1)
+        fft_sino.mul_(filter_kernel)  # 依靠广播沿最后一维相乘
+        filtered = torch.fft.irfft(fft_sino, n=padded_size, dim=-1)
 
         result4 = filtered[..., :U]
         result = reshape_back(result4)
@@ -4094,7 +4641,7 @@ class FanBeamFilter(nn.Module):
         if cache_key in self._cache:
             return self._cache[cache_key]
 
-        freq = torch.fft.fftfreq(padded_size, d=det_spacing, device=device)
+        freq = torch.fft.rfftfreq(padded_size, d=det_spacing, device=device)
         fc = freq.abs().max() + 1e-12  # 防除零
         H = freq.abs()  # ramp ∝ |f|
 
@@ -4201,9 +4748,9 @@ class FanBeamFilter(nn.Module):
         padded[..., :U] = weighted_sino
 
         filter_kernel = self._create_filter_kernel(U, det_spacing, padded_size, device)
-        fft_sino = torch.fft.fft(padded, dim=-1)
-        fft_sino = fft_sino * filter_kernel
-        filtered = torch.fft.ifft(fft_sino, dim=-1).real[..., :U]
+        fft_sino = torch.fft.rfft(padded, dim=-1)
+        fft_sino.mul_(filter_kernel)
+        filtered = torch.fft.irfft(fft_sino, n=padded_size, dim=-1)[..., :U]
 
         result = filtered
 
@@ -4246,7 +4793,7 @@ class FDKFilter(nn.Module):
         if cache_key in self._cache:
             return self._cache[cache_key]
 
-        freq = torch.fft.fftfreq(padded_size, d=det_spacing, device=device)
+        freq = torch.fft.rfftfreq(padded_size, d=det_spacing, device=device)
         fc = freq.abs().max() + 1e-12
         H = freq.abs()
 
@@ -4316,9 +4863,10 @@ class FDKFilter(nn.Module):
 
         # 4. Zero-padding（最大显存消耗点）
         padded_memory = B * C * A * chunk_v * padded_size * bytes_per_element
+        freq_bins = padded_size // 2 + 1
 
         # 5. ✅ FFT 结果（复数，2倍！）
-        fft_memory = B * C * A * chunk_v * padded_size * bytes_per_element * 2
+        fft_memory = B * C * A * chunk_v * freq_bins * bytes_per_element * 2
 
         # 6. ✅ FFT 滤波后（仍是复数）
         filtered_fft_memory = fft_memory
@@ -4364,8 +4912,7 @@ class FDKFilter(nn.Module):
 
         try:
             # ✅ 清理缓存，获取更准确的可用显存
-            torch.cuda.empty_cache()
-            torch.cuda.synchronize()
+            # 注意：此处不强制 empty_cache()，避免破坏 PyTorch caching allocator 的吞吐
 
             # ✅ 关键修复：使用全局 CUDA 空闲显存（包含 Taichi 等非 PyTorch 占用）
             # 否则会高估可用显存，导致后续大张量/FFT 临时缓冲 OOM。
@@ -4376,7 +4923,17 @@ class FDKFilter(nn.Module):
                 free_memory, total_memory = torch.cuda.mem_get_info()
 
             used_memory = total_memory - free_memory
-            available_memory = free_memory
+
+            # PyTorch 自身的 caching allocator 中，reserved 但未 allocated 的部分也可被复用
+            try:
+                reserved = torch.cuda.memory_reserved(device)
+                allocated = torch.cuda.memory_allocated(device)
+            except TypeError:
+                reserved = torch.cuda.memory_reserved()
+                allocated = torch.cuda.memory_allocated()
+            torch_free_pool = max(0, int(reserved - allocated))
+
+            available_memory = free_memory + torch_free_pool
 
             # ✅ 只使用一部分空闲显存（memory_margin=0.5 -> 使用 50%）
             usable_memory = available_memory * (1 - self.memory_margin)
@@ -4388,7 +4945,7 @@ class FDKFilter(nn.Module):
 
             # ✅ 计算理论最小分块数
             if single_v_memory * V <= usable_memory:
-                min_chunks = 1
+                return 1
             else:
                 # 每块的 V 尺寸
                 chunk_v_size = int(usable_memory / single_v_memory)
@@ -4412,6 +4969,9 @@ class FDKFilter(nn.Module):
             optimal_chunks = min(optimal_chunks, 64)  # 绝对上限 64 块
 
             # 计算实际分块大小
+            # 防止极端情况下 optimal_chunks 被夹到 0（例如 V=1 且使用 V//2 上限）
+            optimal_chunks = max(int(optimal_chunks), 1)
+            optimal_chunks = min(int(optimal_chunks), int(V))
             chunk_v_size = (V + optimal_chunks - 1) // optimal_chunks
             per_chunk_memory = self._estimate_memory_usage(
                 B, C, A, chunk_v_size, U, padded_size, dtype
@@ -4423,6 +4983,8 @@ class FDKFilter(nn.Module):
             while per_chunk_memory > usable_memory and iteration < max_iterations:
                 optimal_chunks = int(optimal_chunks * 1.5)
                 optimal_chunks = min(optimal_chunks, V // 2)
+                optimal_chunks = max(int(optimal_chunks), 1)
+                optimal_chunks = min(int(optimal_chunks), int(V))
                 chunk_v_size = (V + optimal_chunks - 1) // optimal_chunks
                 per_chunk_memory = self._estimate_memory_usage(
                     B, C, A, chunk_v_size, U, padded_size, dtype
@@ -4460,7 +5022,7 @@ class FDKFilter(nn.Module):
             warnings.warn(
                 f"Failed to calculate optimal chunks: {e}. Using conservative default."
             )
-            return min(32, V // 4)  # 保守默认值
+            return max(1, min(32, V // 4))  # 保守默认值
 
     def forward(
         self,
@@ -4582,11 +5144,11 @@ class FDKFilter(nn.Module):
             )
 
             # 原地操作
-            fft_proj = torch.fft.fft(padded, dim=-1)
+            fft_proj = torch.fft.rfft(padded, dim=-1)
             del padded
 
             fft_proj.mul_(filter_kernel)
-            filtered = torch.fft.ifft(fft_proj, dim=-1).real[..., :U].contiguous()
+            filtered = torch.fft.irfft(fft_proj, n=padded_size, dim=-1)[..., :U].contiguous()
             del fft_proj
 
             # 还原形状
@@ -4743,6 +5305,9 @@ class FDKReconstructor(AnalyticalReconstruction):
             ]
             recon_t = torch.stack(vol_list, dim=0).unsqueeze(1)  # [B,1,nx,ny,nz]
 
+        if self.projector.device.type == "cuda" and isinstance(recon_t, torch.Tensor):
+            if recon_t.device.type == "cpu" and meta.get("device", None) is not None:
+                meta["force_output_device"] = torch.device("cpu")
         return self.projector._restore_output(recon_t, meta)
 
 

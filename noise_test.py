@@ -44,7 +44,8 @@ class GaussianNoiseReconstructionAnalyzer:
             step_size=step_size,
             backend='torch',
             device=self.device,
-            grad_enabled=False
+            grad_enabled=False,
+            ray_mode='joseph'
         )
 
     def generate_gaussian_noise(self, shape=(512, 512), mean=0.0, std=1.0):
