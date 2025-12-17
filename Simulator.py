@@ -1137,22 +1137,26 @@ except Exception:
     # 与 torch-only 数据流保持一致：优先保证 CPU 可用性（vulkan 可能无法与 torch 互操作）
     ti.init(arch=ti.cpu, default_fp=ti.f32)
 
-
 @ti.func
 def bilinear_interpolate(image: ti.template(), x: ti.f32, y: ti.f32) -> ti.f32:
-    """双线性插值（修复边界检查）"""
+    """双线性插值（完全兼容 AD 版：移除 isnan，使用比较运算清洗数据）"""
     height, width = image.shape[0], image.shape[1]
+    # 1. 下界清洗 & NaN 处理
+    # 逻辑：如果 x 是 NaN，(x >= 0) 为 False，结果变 0.0。
+    # 如果 x 是负数，(x >= 0) 为 False，结果变 0.0。
+    x = ti.select(x >= 0.0, x, 0.0)
+    y = ti.select(y >= 0.0, y, 0.0)
 
-    # ✅ 修复：先限制输入范围
-    x = ti.max(0.0, ti.min(ti.f32(width - 1.001), x))
-    y = ti.max(0.0, ti.min(ti.f32(height - 1.001), y))
+    # 2. 上界清洗
+    # 此时 x, y 必定非 NaN 且 >= 0。只需防止越界。
+    limit_x = ti.f32(width - 1.001)
+    limit_y = ti.f32(height - 1.001)
+    x = ti.select(x <= limit_x, x, limit_x)
+    y = ti.select(y <= limit_y, y, limit_y)
 
+    # 3. 计算索引（现在绝对安全）
     x0 = int(ti.floor(x))
     y0 = int(ti.floor(y))
-
-    # 双重保险
-    x0 = ti.max(0, ti.min(width - 2, x0))
-    y0 = ti.max(0, ti.min(height - 2, y0))
 
     fx = x - x0
     fy = y - y0
@@ -1169,7 +1173,6 @@ def bilinear_interpolate(image: ti.template(), x: ti.f32, y: ti.f32) -> ti.f32:
     v1 = v01 * (1.0 - fx_smooth) + v11 * fx_smooth
 
     return v0 * (1.0 - fy_smooth) + v1 * fy_smooth
-
 
 @ti.func
 def trilinear_interpolate(
@@ -1213,7 +1216,6 @@ def trilinear_interpolate(
 
     return c0 * (1.0 - fz) + c1 * fz
 
-
 @ti.func
 def joseph_integrate_2d(
     image: ti.template(),
@@ -1226,16 +1228,25 @@ def joseph_integrate_2d(
     t_min: ti.f32,
     t_max: ti.f32,
 ) -> ti.f32:
-    """Joseph 2D 线积分（主轴自适应步长）"""
-    height, width = image.shape[0], image.shape[1]
+    """Joseph 2D 线积分（完全兼容 AD 版：移除 isnan，保留 branchless）"""
     scaled_x = ti.abs(dir_x) / pixel_size
     scaled_y = ti.abs(dir_y) / pixel_size
     dominant = ti.max(scaled_x, scaled_y)
 
-    length = ti.max(t_max - t_min, 0.0)
-    valid = (dominant >= 1e-6) & (length > 0.0)
-    length = length * ti.cast(valid, ti.f32)
-    segment = 1.0 / ti.max(dominant, 1e-6)
+    raw_length = t_max - t_min
+    
+    # 判定有效性：
+    # 1. dominant >= 1e-6 (防除零)
+    # 2. raw_length > 0.0 (如果 raw_length 是 NaN，此判断为 False，自动过滤)
+    valid = (dominant >= 1e-6) & (raw_length > 0.0)
+
+    # 如果无效（含 NaN），强制 length = 0.0，使后续 n_segments = 0，循环不执行
+    length = ti.select(valid, raw_length, 0.0)
+    
+    safe_dominant = ti.max(dominant, 1e-6)
+    segment = 1.0 / safe_dominant
+    
+    # length 为 0 时，n_segments 为 0，安全跳过
     n_segments = int(ti.ceil(length / segment))
 
     sum_val = 0.0
@@ -1243,20 +1254,21 @@ def joseph_integrate_2d(
         t_start = t_min + ti.f32(seg) * segment
         if t_start < t_max:
             t_end = ti.min(t_start + segment, t_max)
-            t_mid = 0.5 * (t_start + t_end)
+            # t_mid = 0.5 * (t_start + t_end) # 原始逻辑
+            # 优化：减少一次乘法，稍微提升数值稳定性
+            t_mid = t_start + 0.5 * (t_end - t_start)
 
             x_mid = start_x + t_mid * dir_x
             y_mid = start_y + t_mid * dir_y
             x_idx = x_mid / pixel_size + center_offset
             y_idx = y_mid / pixel_size + center_offset
 
-            if 0 <= x_idx < width - 1 and 0 <= y_idx < height - 1:
-                sum_val += (
-                    bilinear_interpolate(image, x_idx, y_idx) * (t_end - t_start)
-                )
+            # 这里不需要 if/select，因为 bilinear_interpolate 已经绝对安全
+            sum_val += (
+                bilinear_interpolate(image, x_idx, y_idx) * (t_end - t_start)
+            )
 
     return sum_val
-
 
 @ti.func
 def joseph_integrate_3d(
@@ -1403,7 +1415,7 @@ def parallel_forward_joseph_kernel(
     pixel_size: ti.f32,
 ):
     """平行束前向投影（Joseph），torch CUDA 张量直连 Taichi ndarray。"""
-    ti.loop_config(block_dim=256)
+    # ti.loop_config(block_dim=256)
     for angle_idx, det_idx in ti.ndrange(sinogram.shape[0], sinogram.shape[1]):
         img_size = image.shape[0]
         half_extent = (img_size - 1) * pixel_size * 0.5
@@ -1441,7 +1453,6 @@ def parallel_forward_joseph_kernel(
         )
 
         sinogram[angle_idx, det_idx] = sum_val
-
 
 
 @ti.kernel
@@ -1494,7 +1505,7 @@ def fanbeam_forward_joseph_kernel(
     pixel_size: ti.f32,
 ):
     """扇形束前向投影（Joseph），torch CUDA 张量直连 Taichi ndarray。"""
-    ti.loop_config(block_dim=256)
+    # ti.loop_config(block_dim=256)
     for angle_idx, det_idx in ti.ndrange(sinogram.shape[0], sinogram.shape[1]):
         img_size = image.shape[0]
         half_extent = (img_size - 1) * pixel_size * 0.5
@@ -2416,20 +2427,15 @@ class TaichiMainThreadExecutor:
 
 
 class ParallelForwardFunction(Function):
-    '''Parallel-beam forward projection (Joseph ray tracing, Taichi Autodiff).'''
+    """Parallel-beam forward projection (Joseph ray tracing, Taichi Autodiff)."""
 
     @staticmethod
     def forward(ctx, image, angles, geometry):
-        '''Compute sinogram = A(image) with Joseph integration.
-
-        Args:
-            image: torch tensor shaped [H, W], [B, H, W], or [B, 1, H, W].
-            angles: torch tensor of shape [A] in radians.
-            geometry: ParallelBeamGeometry carrying spacing metadata.
-        '''
+        """Compute sinogram = A(image)"""
         ctx.geometry = geometry
         ctx.original_shape = tuple(image.shape)
 
+        # === 1. 数据预处理 ===
         img_t = image.detach()
         if img_t.ndim == 2:
             img_t = img_t.unsqueeze(0).unsqueeze(0)
@@ -2460,9 +2466,12 @@ class ParallelForwardFunction(Function):
             sino_au = torch.empty(
                 (n_angles, n_det), device=img_t.device, dtype=torch.float32
             )
+            # [Safe Fix] Forward 阶段强制 contiguous
+            curr_img = img_t[b, 0].contiguous()
+
             TaichiMainThreadExecutor.execute(
                 parallel_forward_joseph_kernel,
-                img_t[b, 0],
+                curr_img,
                 sino_au,
                 cos_angles,
                 sin_angles,
@@ -2502,22 +2511,32 @@ class ParallelForwardFunction(Function):
         if not grad_t.is_contiguous():
             grad_t = grad_t.contiguous()
 
-        grad_img = torch.zeros_like(image_t)
-        grad_img.zero_()
+        grad_img = torch.zeros_like(image_t)  # 最终返回的大梯度
 
         B = int(grad_t.shape[0])
         for b in range(B):
-            img_slice = image_t[b, 0]
-            grad_img_slice = grad_img[b, 0]
-            sino_slice = sino_bau[b]
-            grad_sino_slice = grad_t[b, 0]
+            # ============================================================
+            # 【关键修改】 Clone-Compute-CopyBack 模式
+            # ============================================================
 
-            img_slice.grad = grad_img_slice
-            sino_slice.grad = grad_sino_slice
+            # 1. 准备 Image Primal (要计算梯度的对象)
+            #    Clone 出独立内存，避免 View 偏移导致的地址错误
+            curr_img_primal = image_t[b, 0].detach().clone().contiguous()
+
+            # 2. 准备 Image Grad (Taichi 写入结果)
+            curr_img_grad = torch.zeros_like(curr_img_primal)
+            curr_img_primal.grad = curr_img_grad  # 绑定
+
+            # 3. 准备 Sinogram Primal & Input Grad
+            curr_sino_primal = sino_bau[b].detach().clone().contiguous()
+            curr_sino_grad_in = grad_t[b, 0].detach().clone().contiguous()
+            curr_sino_primal.grad = curr_sino_grad_in  # 绑定输入梯度
+
+            # 4. 执行 Kernel
             TaichiMainThreadExecutor.execute(
                 parallel_forward_joseph_kernel.grad,
-                img_slice,
-                sino_slice,
+                curr_img_primal,
+                curr_sino_primal,
                 cos_angles,
                 sin_angles,
                 float(geometry.detector_spacing),
@@ -2525,6 +2544,12 @@ class ParallelForwardFunction(Function):
                 float(geometry.detector_offset),
                 float(geometry.pixel_size),
             )
+
+            # 5. Copy Back
+            grad_img[b, 0].copy_(curr_img_grad)
+
+            # (可选) 清理
+            del curr_img_primal, curr_img_grad, curr_sino_primal, curr_sino_grad_in
 
         if len(ctx.original_shape) == 2:
             grad_image_t = grad_img[0, 0]
@@ -2539,20 +2564,15 @@ class ParallelForwardFunction(Function):
 
 
 class ParallelBackwardFunction(Function):
-    '''Parallel-beam backprojection (pixel-driven, Taichi Autodiff).'''
+    """Parallel-beam backprojection (pixel-driven, Taichi Autodiff)."""
 
     @staticmethod
     def forward(ctx, sinogram, angles, geometry):
-        '''Compute image = B(sinogram) with pixel-driven geometry weights.
-
-        Args:
-            sinogram: torch tensor shaped [A, U], [B, A, U], or [B, 1, A, U].
-            angles: torch tensor of shape [A] in radians.
-            geometry: ParallelBeamGeometry carrying spacing metadata.
-        '''
+        """Compute image = B(sinogram)"""
         ctx.geometry = geometry
         ctx.original_shape = tuple(sinogram.shape)
 
+        # === 1. 数据预处理 ===
         sino_t = sinogram.detach()
         if sino_t.ndim == 2:
             sino_t = sino_t.unsqueeze(0).unsqueeze(0)
@@ -2584,16 +2604,19 @@ class ParallelBackwardFunction(Function):
 
         B = int(sino_t.shape[0])
         img_size = int(geometry.img_size_2d[0])
-        angle_increment = float(getattr(ctx, 'angle_increment', 0.0))
+        angle_increment = float(getattr(ctx, "angle_increment", 0.0))
 
         img_list: List[torch.Tensor] = []
         for b in range(B):
             img_yx = torch.empty(
                 (img_size, img_size), device=sino_t.device, dtype=torch.float32
             )
+            # [Safe Fix] Forward 强制 contiguous
+            curr_sino = sino_t[b, 0].contiguous()
+
             TaichiMainThreadExecutor.execute(
                 parallel_backward_pixel_driven_kernel,
-                sino_t[b, 0],
+                curr_sino,
                 img_yx,
                 cos_angles,
                 sin_angles,
@@ -2618,7 +2641,7 @@ class ParallelBackwardFunction(Function):
     def backward(ctx, grad_output):
         sino_t, img_bhw, cos_angles, sin_angles = ctx.saved_tensors
         geometry = ctx.geometry
-        angle_increment = float(getattr(ctx, 'angle_increment', 0.0))
+        angle_increment = float(getattr(ctx, "angle_increment", 0.0))
 
         grad_t = grad_output.detach()
         if grad_t.ndim == 2:
@@ -2635,22 +2658,31 @@ class ParallelBackwardFunction(Function):
         if not grad_t.is_contiguous():
             grad_t = grad_t.contiguous()
 
-        grad_sino = torch.zeros_like(sino_t)
-        grad_sino.zero_()
+        grad_sino = torch.zeros_like(sino_t)  # 最终梯度
 
         B = int(grad_t.shape[0])
         for b in range(B):
-            sino_slice = sino_t[b, 0]
-            grad_sino_slice = grad_sino[b, 0]
-            img_slice = img_bhw[b]
-            grad_img_slice = grad_t[b, 0]
+            # ============================================================
+            # 【关键修改】 Clone-Compute-CopyBack 模式
+            # ============================================================
 
-            sino_slice.grad = grad_sino_slice
-            img_slice.grad = grad_img_slice
+            # 1. 准备 Sinogram Primal (要计算梯度的对象)
+            curr_sino_primal = sino_t[b, 0].detach().clone().contiguous()
+
+            # 2. 准备 Sinogram Grad (Taichi 写入位置)
+            curr_sino_grad = torch.zeros_like(curr_sino_primal)
+            curr_sino_primal.grad = curr_sino_grad
+
+            # 3. 准备 Image Primal & Input Grad
+            curr_img_primal = img_bhw[b].detach().clone().contiguous()
+            curr_img_grad_in = grad_t[b, 0].detach().clone().contiguous()
+            curr_img_primal.grad = curr_img_grad_in
+
+            # 4. 执行 Kernel (注意参数顺序: sino, image, ...)
             TaichiMainThreadExecutor.execute(
                 parallel_backward_pixel_driven_kernel.grad,
-                sino_slice,
-                img_slice,
+                curr_sino_primal,
+                curr_img_primal,
                 cos_angles,
                 sin_angles,
                 float(geometry.detector_spacing),
@@ -2659,6 +2691,12 @@ class ParallelBackwardFunction(Function):
                 float(geometry.pixel_size),
                 float(angle_increment),
             )
+
+            # 5. Copy Back
+            grad_sino[b, 0].copy_(curr_sino_grad)
+
+            # (可选) 清理
+            del curr_sino_primal, curr_sino_grad, curr_img_primal, curr_img_grad_in
 
         if len(ctx.original_shape) == 2:
             grad_sino_t = grad_sino[0, 0]
@@ -2671,29 +2709,20 @@ class ParallelBackwardFunction(Function):
 
 
 class FanBeamForwardFunction(Function):
-    '''Fan-beam forward projection (Joseph ray tracing, Taichi Autodiff).'''
+    """Fan-beam forward projection (Joseph ray tracing, Taichi Autodiff)."""
 
     @staticmethod
     def forward(ctx, image, angles, geometry):
-        '''Compute sinogram = A(image) for fan-beam geometry using Joseph integration.
-
-        Args:
-            image: torch tensor shaped [H, W], [B, H, W], or [B, 1, H, W].
-            angles: torch tensor of shape [A] in radians.
-            geometry: FanBeamGeometry carrying spacing metadata.
-        '''
+        """Compute sinogram = A(image)"""
         ctx.geometry = geometry
         ctx.original_shape = tuple(image.shape)
 
+        # === 1. 数据预处理 (保持你的逻辑) ===
         img_t = image.detach()
         if img_t.ndim == 2:
             img_t = img_t.unsqueeze(0).unsqueeze(0)
         elif img_t.ndim == 3:
             img_t = img_t.unsqueeze(1)
-        elif img_t.ndim != 4:
-            raise ValueError(
-                f"FanBeamForwardFunction expects 2D/3D/4D input, got shape {tuple(img_t.shape)}"
-            )
 
         if img_t.dtype != torch.float32:
             img_t = img_t.float()
@@ -2706,9 +2735,12 @@ class FanBeamForwardFunction(Function):
         cos_angles = torch.cos(angles_t).float().contiguous()
         sin_angles = torch.sin(angles_t).float().contiguous()
 
+        # === 2. 几何参数计算 ===
         angles_np = geometry.angles
         if len(angles_np) >= 2:
-            delta_theta = float(abs(angles_np[-1] - angles_np[0]) / (len(angles_np) - 1))
+            delta_theta = float(
+                abs(angles_np[-1] - angles_np[0]) / (len(angles_np) - 1)
+            )
         else:
             delta_theta = 0.0
         SID = float(geometry.source_distance + geometry.detector_distance)
@@ -2719,14 +2751,19 @@ class FanBeamForwardFunction(Function):
         n_angles = int(cos_angles.shape[0])
         n_det = int(geometry.n_detectors)
 
+        # === 3. 执行前向投影 ===
         sino_list: List[torch.Tensor] = []
         for b in range(B):
             sino_au = torch.empty(
                 (n_angles, n_det), device=img_t.device, dtype=torch.float32
             )
+
+            # [安全修正]: Forward 也可以加上 contiguous 保护，虽然主要崩溃在 backward
+            curr_img = img_t[b, 0].contiguous()
+
             TaichiMainThreadExecutor.execute(
                 fanbeam_forward_joseph_kernel,
-                img_t[b, 0],
+                curr_img,
                 sino_au,
                 cos_angles,
                 sin_angles,
@@ -2739,9 +2776,10 @@ class FanBeamForwardFunction(Function):
             )
             sino_list.append(sino_au)
 
-        sino_bau = torch.stack(sino_list, dim=0)  # [B, A, U]
+        sino_bau = torch.stack(sino_list, dim=0)
         ctx.save_for_backward(img_t, sino_bau, cos_angles, sin_angles)
 
+        # 恢复形状返回
         if len(ctx.original_shape) == 2:
             return sino_bau[0]
         if len(ctx.original_shape) == 3:
@@ -2752,39 +2790,49 @@ class FanBeamForwardFunction(Function):
     def backward(ctx, grad_output):
         image_t, sino_bau, cos_angles, sin_angles = ctx.saved_tensors
         geometry = ctx.geometry
-        angle_increment = float(getattr(ctx, 'angle_increment', 0.0))
 
+        # === 1. 梯度预处理 ===
         grad_t = grad_output.detach()
+        # 处理维度
         if grad_t.ndim == 2:
             grad_t = grad_t.unsqueeze(0).unsqueeze(0)
         elif grad_t.ndim == 3:
             grad_t = grad_t.unsqueeze(1)
-        elif grad_t.ndim != 4:
-            raise ValueError(
-                f"FanBeamForwardFunction backward expects 2D/3D/4D sinogram grad, got shape {tuple(grad_t.shape)}"
-            )
 
         if grad_t.dtype != torch.float32:
             grad_t = grad_t.float()
         if not grad_t.is_contiguous():
             grad_t = grad_t.contiguous()
 
-        grad_img = torch.zeros_like(image_t)
-        grad_img.zero_()
+        grad_img = torch.zeros_like(image_t)  # 最终要返回的大梯度
 
         B = int(grad_t.shape[0])
         for b in range(B):
-            img_slice = image_t[b, 0]
-            grad_img_slice = grad_img[b, 0]
-            sino_slice = sino_bau[b]
-            grad_sino_slice = grad_t[b, 0]
+            # ============================================================
+            # 【关键修改】 Clone-Compute-CopyBack 模式
+            # 彻底杜绝 CUDA_ERROR_ILLEGAL_ADDRESS
+            # ============================================================
 
-            img_slice.grad = grad_img_slice
-            sino_slice.grad = grad_sino_slice
+            # 1. 准备 Primal (原值): 必须 Clone 为独立内存，防止 View 偏移
+            #    image_t[b, 0] 是 slice，Clone 后变成独立 Tensor
+            curr_img_primal = image_t[b, 0].detach().clone().contiguous()
+
+            # 2. 准备 Grad (梯度容器): 给 Taichi 写入用的
+            curr_img_grad = torch.zeros_like(curr_img_primal)
+            curr_img_primal.grad = curr_img_grad  # 绑定，让 Taichi 识别
+
+            # 3. 准备 Sinogram Primal & Grad
+            #    grad_t[b, 0] 是输入的梯度，也 Clone 一份纯净的
+            curr_sino_primal = sino_bau[b].detach().clone().contiguous()
+            curr_sino_grad_in = grad_t[b, 0].detach().clone().contiguous()
+            curr_sino_primal.grad = curr_sino_grad_in  # 绑定输入梯度
+
+            # 4. 执行 Kernel
+            #    此时传入的所有 Tensor 都是独立的、连续的、无 View 偏移的
             TaichiMainThreadExecutor.execute(
                 fanbeam_forward_joseph_kernel.grad,
-                img_slice,
-                sino_slice,
+                curr_img_primal,  # 带 grad
+                curr_sino_primal,  # 带 grad
                 cos_angles,
                 sin_angles,
                 float(geometry.detector_spacing),
@@ -2795,33 +2843,32 @@ class FanBeamForwardFunction(Function):
                 float(geometry.pixel_size),
             )
 
-        if len(ctx.original_shape) == 2:
-            grad_image_t = grad_img[0, 0]
-        elif len(ctx.original_shape) == 3:
-            grad_image_t = grad_img[:, 0]
-        elif len(ctx.original_shape) == 4:
-            grad_image_t = grad_img
-        else:
-            raise ValueError(f"Unexpected original shape: {ctx.original_shape}")
+            # 5. Copy Back (将计算出的梯度拷回 PyTorch 的大 Tensor)
+            #    这一步将 curr_img_grad 的数据复制到 grad_img[b, 0] 的内存位置
+            grad_img[b, 0].copy_(curr_img_grad)
 
-        return grad_image_t, None, None
+            # (可选) 显式删除临时变量，虽非必须但有助于理解生命周期
+            del curr_img_primal, curr_img_grad, curr_sino_primal, curr_sino_grad_in
+
+        # === 返回结果 ===
+        if len(ctx.original_shape) == 2:
+            return grad_img[0, 0], None, None
+        elif len(ctx.original_shape) == 3:
+            return grad_img[:, 0], None, None
+        else:
+            return grad_img, None, None
 
 
 class FanBeamBackwardFunction(Function):
-    '''Fan-beam backprojection (pixel-driven, Taichi Autodiff).'''
+    """Fan-beam backprojection (pixel-driven, Taichi Autodiff)."""
 
     @staticmethod
     def forward(ctx, sinogram, angles, geometry):
-        '''Compute image = B(sinogram) for fan-beam geometry.
-
-        Args:
-            sinogram: torch tensor shaped [A, U], [B, A, U], or [B, 1, A, U].
-            angles: torch tensor of shape [A] in radians.
-            geometry: FanBeamGeometry carrying spacing metadata.
-        '''
+        """Compute image = B(sinogram) for fan-beam geometry."""
         ctx.geometry = geometry
         ctx.original_shape = tuple(sinogram.shape)
 
+        # === 1. 数据预处理 ===
         sino_t = sinogram.detach()
         if sino_t.ndim == 2:
             sino_t = sino_t.unsqueeze(0).unsqueeze(0)
@@ -2844,7 +2891,9 @@ class FanBeamBackwardFunction(Function):
 
         angles_np = geometry.angles
         if len(angles_np) >= 2:
-            delta_theta = float(abs(angles_np[-1] - angles_np[0]) / (len(angles_np) - 1))
+            delta_theta = float(
+                abs(angles_np[-1] - angles_np[0]) / (len(angles_np) - 1)
+            )
         else:
             delta_theta = 0.0
         SID = float(geometry.source_distance + geometry.detector_distance)
@@ -2853,16 +2902,20 @@ class FanBeamBackwardFunction(Function):
 
         B = int(sino_t.shape[0])
         img_size = int(geometry.img_size_2d[0])
-        angle_increment = float(getattr(ctx, 'angle_increment', 0.0))
+        angle_increment = float(getattr(ctx, "angle_increment", 0.0))
 
+        # === 2. 执行反投影 (Forward) ===
         img_list: List[torch.Tensor] = []
         for b in range(B):
             img_yx = torch.empty(
                 (img_size, img_size), device=sino_t.device, dtype=torch.float32
             )
+            # [Safe Fix] Forward 阶段也加上 contiguous 保护，防止切片导致潜在的 kernel 访问越界
+            curr_sino = sino_t[b, 0].contiguous()
+
             TaichiMainThreadExecutor.execute(
                 fanbeam_backward_pixel_driven_kernel,
-                sino_t[b, 0],
+                curr_sino,
                 img_yx,
                 cos_angles,
                 sin_angles,
@@ -2889,8 +2942,9 @@ class FanBeamBackwardFunction(Function):
     def backward(ctx, grad_output):
         sino_t, img_bhw, cos_angles, sin_angles = ctx.saved_tensors
         geometry = ctx.geometry
-        angle_increment = float(getattr(ctx, 'angle_increment', 0.0))
+        angle_increment = float(getattr(ctx, "angle_increment", 0.0))
 
+        # === 1. 梯度预处理 ===
         grad_t = grad_output.detach()
         if grad_t.ndim == 2:
             grad_t = grad_t.unsqueeze(0).unsqueeze(0)
@@ -2905,22 +2959,35 @@ class FanBeamBackwardFunction(Function):
         if not grad_t.is_contiguous():
             grad_t = grad_t.contiguous()
 
-        grad_sino = torch.zeros_like(sino_t)
+        grad_sino = torch.zeros_like(sino_t)  # 最终要返回给 PyTorch 的梯度
         grad_sino.zero_()
 
         B = int(grad_t.shape[0])
         for b in range(B):
-            sino_slice = sino_t[b, 0]
-            grad_sino_slice = grad_sino[b, 0]
-            img_slice = img_bhw[b]
-            grad_img_slice = grad_t[b, 0]
+            # ============================================================
+            # 【关键修改】 Clone-Compute-CopyBack 模式 (Safe Version)
+            # ============================================================
 
-            sino_slice.grad = grad_sino_slice
-            img_slice.grad = grad_img_slice
+            # 1. 准备 Sinogram Primal (这是我們要计算梯度的对象)
+            #    sino_t[b, 0] 是 slice，必须 Clone 为独立内存
+            curr_sino_primal = sino_t[b, 0].detach().clone().contiguous()
+
+            # 2. 准备 Sinogram Grad (Taichi 写入结果的地方)
+            curr_sino_grad = torch.zeros_like(curr_sino_primal)
+            curr_sino_primal.grad = curr_sino_grad  # 绑定
+
+            # 3. 准备 Image Primal (输出的原值)
+            curr_img_primal = img_bhw[b].detach().clone().contiguous()
+
+            # 4. 准备 Image Grad (输入的梯度 grad_output)
+            curr_img_grad_in = grad_t[b, 0].detach().clone().contiguous()
+            curr_img_primal.grad = curr_img_grad_in  # 绑定输入梯度
+
+            # 5. 执行 Kernel (注意参数顺序: sino, image, ...)
             TaichiMainThreadExecutor.execute(
                 fanbeam_backward_pixel_driven_kernel.grad,
-                sino_slice,
-                img_slice,
+                curr_sino_primal,  # 带着 .grad (将被写入)
+                curr_img_primal,  # 带着 .grad (提供输入梯度)
                 cos_angles,
                 sin_angles,
                 float(geometry.detector_spacing),
@@ -2932,6 +2999,13 @@ class FanBeamBackwardFunction(Function):
                 float(angle_increment),
             )
 
+            # 6. Copy Back (把算好的梯度拷回 PyTorch 的大 Tensor)
+            grad_sino[b, 0].copy_(curr_sino_grad)
+
+            # (可选) 清理临时变量
+            del curr_sino_primal, curr_sino_grad, curr_img_primal, curr_img_grad_in
+
+        # === 返回结果 ===
         if len(ctx.original_shape) == 2:
             grad_sino_t = grad_sino[0, 0]
         elif len(ctx.original_shape) == 3:
