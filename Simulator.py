@@ -1138,59 +1138,46 @@ except Exception:
     ti.init(arch=ti.cpu, default_fp=ti.f32)
 
 @ti.func
-def bilinear_interpolate(image: ti.template(), x: ti.f32, y: ti.f32) -> ti.f32:
+def bilinear_interpolate_linear(image: ti.template(), x: ti.f32, y: ti.f32) -> ti.f32:
     """
-    双线性插值（绝对安全版）：
-    不依赖坐标钳制，而是对 4 个采样点分别进行严格的边界检查。
-    遇到越界直接返回 0，反向传播时自动丢弃对应梯度，彻底防止 illegal memory access。
+    标准双线性插值 (Linear Interpolation)：
+    直接使用坐标小数部分作为权重，物理意义更明确，符合 Radon 变换特性。
     """
     height, width = image.shape[0], image.shape[1]
 
     # === 1. NaN/Inf 清洗 ===
-    # 防止传入 NaN 导致后续逻辑崩溃。如果不是有限数值，强制归零。
-    # (x >= -1e9) 对 NaN 会返回 False，从而触发重置。
     if not (x > -1e10 and x < 1e10): x = 0.0
     if not (y > -1e10 and y < 1e10): y = 0.0
 
     # === 2. 计算基础整数索引 ===
-    # 不做 clamp，保持原始值，由后续的 if 判断来决定是否读取
     x0_f = ti.floor(x)
     y0_f = ti.floor(y)
     x0 = int(x0_f)
     y0 = int(y0_f)
 
-    # === 3. 计算权重 ===
+    # === 3. 计算权重 (标准线性) ===
+    # fx, fy 范围在 [0, 1)
     fx = x - x0_f
     fy = y - y0_f
     
-    # Smoothstep 平滑 (可选，保持你原有的逻辑)
-    fx_s = fx * fx * (3.0 - 2.0 * fx)
-    fy_s = fy * fy * (3.0 - 2.0 * fy)
-    
-    w00 = (1.0 - fx_s) * (1.0 - fy_s)
-    w10 = fx_s * (1.0 - fy_s)
-    w01 = (1.0 - fx_s) * fy_s
-    w11 = fx_s * fy_s
+    # 【关键修改】这里不再使用 fx*fx*(3-2fx)，而是直接用线性距离
+    w00 = (1.0 - fx) * (1.0 - fy)
+    w10 = fx * (1.0 - fy)
+    w01 = (1.0 - fx) * fy
+    w11 = fx * fy
 
-    # === 4. 安全采样 (Safe Sample) ===
-    # 对 4 个邻域像素分别检查边界。只有在界内才读取。
-    # 约定：前向越界读 0；反向梯度在对应的 splat 中同样做边界保护（避免越界写）。
-    
+    # === 4. 安全采样 (Safe Gather) ===
     val = 0.0
 
-    # Top-Left (x0, y0)
     if x0 >= 0 and x0 < width and y0 >= 0 and y0 < height:
         val += image[y0, x0] * w00
         
-    # Top-Right (x0+1, y0)
     if (x0 + 1) >= 0 and (x0 + 1) < width and y0 >= 0 and y0 < height:
         val += image[y0, x0 + 1] * w10
         
-    # Bottom-Left (x0, y0+1)
     if x0 >= 0 and x0 < width and (y0 + 1) >= 0 and (y0 + 1) < height:
         val += image[y0 + 1, x0] * w01
         
-    # Bottom-Right (x0+1, y0+1)
     if (x0 + 1) >= 0 and (x0 + 1) < width and (y0 + 1) >= 0 and (y0 + 1) < height:
         val += image[y0 + 1, x0 + 1] * w11
 
@@ -1198,42 +1185,46 @@ def bilinear_interpolate(image: ti.template(), x: ti.f32, y: ti.f32) -> ti.f32:
 
 
 @ti.func
-def bilinear_splat_smoothstep(
+def bilinear_splat_linear(
     image_grad: ti.template(), x: ti.f32, y: ti.f32, val: ti.f32
 ) -> None:
-    """`bilinear_interpolate` 的伴随：将 val 按同样权重散射回 image_grad（使用 atomic_add）。"""
+    """
+    bilinear_interpolate_linear 的伴随算子 (Splat)：
+    将梯度按完全相同的线性权重散射回 image_grad。
+    """
     height, width = image_grad.shape[0], image_grad.shape[1]
 
-    # === 1. NaN/Inf 清洗（与 bilinear_interpolate 保持一致）===
-    if not (x > -1e10 and x < 1e10):
-        x = 0.0
-    if not (y > -1e10 and y < 1e10):
-        y = 0.0
+    # === 1. NaN/Inf 清洗 ===
+    if not (x > -1e10 and x < 1e10): x = 0.0
+    if not (y > -1e10 and y < 1e10): y = 0.0
 
-    # === 2. 计算基础索引与权重（与 bilinear_interpolate 保持一致）===
+    # === 2. 计算基础整数索引 ===
     x0_f = ti.floor(x)
     y0_f = ti.floor(y)
     x0 = int(x0_f)
     y0 = int(y0_f)
 
+    # === 3. 计算权重 (标准线性) ===
+    # 必须与前向完全一致，保证共轭性
     fx = x - x0_f
     fy = y - y0_f
+    
+    w00 = (1.0 - fx) * (1.0 - fy)
+    w10 = fx * (1.0 - fy)
+    w01 = (1.0 - fx) * fy
+    w11 = fx * fy
 
-    fx_s = fx * fx * (3.0 - 2.0 * fx)
-    fy_s = fy * fy * (3.0 - 2.0 * fy)
-
-    w00 = (1.0 - fx_s) * (1.0 - fy_s)
-    w10 = fx_s * (1.0 - fy_s)
-    w01 = (1.0 - fx_s) * fy_s
-    w11 = fx_s * fy_s
-
-    # === 3. 与 forward 一致的安全边界检查（越界则不写入梯度）===
+    # === 4. 安全散射 (Safe Scatter / Atomic Add) ===
+    
     if x0 >= 0 and x0 < width and y0 >= 0 and y0 < height:
         ti.atomic_add(image_grad[y0, x0], w00 * val)
+        
     if (x0 + 1) >= 0 and (x0 + 1) < width and y0 >= 0 and y0 < height:
         ti.atomic_add(image_grad[y0, x0 + 1], w10 * val)
+        
     if x0 >= 0 and x0 < width and (y0 + 1) >= 0 and (y0 + 1) < height:
         ti.atomic_add(image_grad[y0 + 1, x0], w01 * val)
+        
     if (x0 + 1) >= 0 and (x0 + 1) < width and (y0 + 1) >= 0 and (y0 + 1) < height:
         ti.atomic_add(image_grad[y0 + 1, x0 + 1], w11 * val)
 
@@ -1333,7 +1324,7 @@ def joseph_integrate_2d(
 
             # 调用那个“绝对安全”的 bilinear_interpolate
             # 权重乘以步长
-            val = bilinear_interpolate(image, x_idx, y_idx)
+            val = bilinear_interpolate_linear(image, x_idx, y_idx)
             sum_val += val * (t_end - t_start)
 
     return sum_val
@@ -1379,7 +1370,7 @@ def joseph_splat_2d(
             x_idx = x_mid / pixel_size + center_offset
             y_idx = y_mid / pixel_size + center_offset
 
-            bilinear_splat_smoothstep(
+            bilinear_splat_linear(
                 image_grad, x_idx, y_idx, incoming * (t_end - t_start)
             )
 

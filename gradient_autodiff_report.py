@@ -388,7 +388,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--det", type=int, default=90, help="Number of detectors.")
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu", help="cuda or cpu.")
     parser.add_argument("--iters", type=int, default=10, help="Iterations for performance timing.")
-    parser.add_argument("--eps", type=float, default=1e-3, help="Finite-difference epsilon.")
+    parser.add_argument("--eps", type=float, default=1e-2, help="Finite-difference epsilon.")
     return parser.parse_args()
 
 

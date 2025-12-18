@@ -160,7 +160,8 @@ def test_fanbeam_no_grad():
 
     simulator = CTSimulator(
         geometry=geometry,
-        reconstruction_method=ReconstructionMethod.FBP,
+        # reconstruction_method=ReconstructionMethod.FBP,
+        reconstruction_method= ReconstructionMethod.SART,
         filter_type=FilterType.RAMP,
         backend='torch',
         grad_enabled=False,
