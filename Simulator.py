@@ -1651,6 +1651,73 @@ def parallel_forward_joseph_kernel_grad(
 
 
 @ti.kernel
+def parallel_ossart_subset_correction_kernel(
+    image: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    sinogram_measured: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    image_correction: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
+    sin_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
+    det_spacing: ti.f32,
+    det_center: ti.f32,
+    det_offset: ti.f32,
+    pixel_size: ti.f32,
+):
+    """OS-SART 子集修正项：image_correction += A^T (b - A(image))（子集角度）。"""
+    # ti.loop_config(block_dim=256)
+    for angle_idx, det_idx in ti.ndrange(
+        sinogram_measured.shape[0], sinogram_measured.shape[1]
+    ):
+        img_size = image.shape[0]
+        half_extent = (img_size - 1) * pixel_size * 0.5
+        center = (img_size - 1) * 0.5
+        cos_a = cos_angles[angle_idx]
+        sin_a = sin_angles[angle_idx]
+
+        dir_x, dir_y = sin_a, -cos_a
+        t = (det_idx - det_center) * det_spacing + det_offset
+        start_x, start_y = t * cos_a, t * sin_a
+
+        t_min = -INF
+        t_max = INF
+
+        if ti.abs(dir_x) > 1e-6:
+            tx1 = (-half_extent - start_x) / dir_x
+            tx2 = (half_extent - start_x) / dir_x
+            t_min = ti.max(t_min, ti.min(tx1, tx2))
+            t_max = ti.min(t_max, ti.max(tx1, tx2))
+        else:
+            if ti.abs(start_x) > half_extent:
+                t_min, t_max = INF, -INF
+
+        if ti.abs(dir_y) > 1e-6:
+            ty1 = (-half_extent - start_y) / dir_y
+            ty2 = (half_extent - start_y) / dir_y
+            t_min = ti.max(t_min, ti.min(ty1, ty2))
+            t_max = ti.min(t_max, ti.max(ty1, ty2))
+        else:
+            if ti.abs(start_y) > half_extent:
+                t_min, t_max = INF, -INF
+
+        pred = joseph_integrate_2d(
+            image, pixel_size, center, start_x, start_y, dir_x, dir_y, t_min, t_max
+        )
+        err = sinogram_measured[angle_idx, det_idx] - pred
+        if ti.abs(err) > 1e-12:
+            joseph_splat_2d(
+                image_correction,
+                err,
+                pixel_size,
+                center,
+                start_x,
+                start_y,
+                dir_x,
+                dir_y,
+                t_min,
+                t_max,
+            )
+
+
+@ti.kernel
 def parallel_backward_pixel_driven_kernel(
     sinogram: ti.types.ndarray(dtype=ti.f32, ndim=2),
     image: ti.types.ndarray(dtype=ti.f32, ndim=2),
@@ -1852,6 +1919,85 @@ def fanbeam_forward_joseph_kernel_grad(
             joseph_splat_2d(
                 image_grad,
                 incoming,
+                pixel_size,
+                center,
+                source_x,
+                source_y,
+                dir_x,
+                dir_y,
+                t_min,
+                t_max,
+            )
+
+
+@ti.kernel
+def fanbeam_ossart_subset_correction_kernel(
+    image: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    sinogram_measured: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    image_correction: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
+    sin_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
+    det_spacing: ti.f32,
+    det_center: ti.f32,
+    det_offset: ti.f32,
+    source_dist: ti.f32,
+    detector_dist: ti.f32,
+    pixel_size: ti.f32,
+):
+    """OS-SART 子集修正项：image_correction += A^T (b - A(image))（子集角度，扇形束）。"""
+    # ti.loop_config(block_dim=256)
+    for angle_idx, det_idx in ti.ndrange(
+        sinogram_measured.shape[0], sinogram_measured.shape[1]
+    ):
+        img_size = image.shape[0]
+        half_extent = (img_size - 1) * pixel_size * 0.5
+        center = (img_size - 1) * 0.5
+        cos_a = cos_angles[angle_idx]
+        sin_a = sin_angles[angle_idx]
+
+        source_x = -source_dist * cos_a
+        source_y = -source_dist * sin_a
+
+        det_u_phys = (det_idx - det_center) * det_spacing + det_offset
+        det_x = detector_dist * cos_a - det_u_phys * sin_a
+        det_y = detector_dist * sin_a + det_u_phys * cos_a
+
+        dir_x = det_x - source_x
+        dir_y = det_y - source_y
+        ray_len = ti.sqrt(dir_x * dir_x + dir_y * dir_y)
+        inv_ray_len = 1.0 / ray_len
+        dir_x *= inv_ray_len
+        dir_y *= inv_ray_len
+
+        t_min = 0.0
+        t_max = ray_len
+
+        if ti.abs(dir_x) > 1e-6:
+            tx1 = (-half_extent - source_x) / dir_x
+            tx2 = (half_extent - source_x) / dir_x
+            t_min = ti.max(t_min, ti.min(tx1, tx2))
+            t_max = ti.min(t_max, ti.max(tx1, tx2))
+        else:
+            if ti.abs(source_x) > half_extent:
+                t_min, t_max = INF, -INF
+
+        if ti.abs(dir_y) > 1e-6:
+            ty1 = (-half_extent - source_y) / dir_y
+            ty2 = (half_extent - source_y) / dir_y
+            t_min = ti.max(t_min, ti.min(ty1, ty2))
+            t_max = ti.min(t_max, ti.max(ty1, ty2))
+        else:
+            if ti.abs(source_y) > half_extent:
+                t_min, t_max = INF, -INF
+
+        pred = joseph_integrate_2d(
+            image, pixel_size, center, source_x, source_y, dir_x, dir_y, t_min, t_max
+        )
+        err = sinogram_measured[angle_idx, det_idx] - pred
+        if ti.abs(err) > 1e-12:
+            joseph_splat_2d(
+                image_correction,
+                err,
                 pixel_size,
                 center,
                 source_x,
@@ -5471,26 +5617,37 @@ class IterativeReconstruction(ReconstructionAlgorithm):
 
 
 class SARTReconstructor(IterativeReconstruction):
-    """SART重建器（可微分）"""
+    """OS-SART 重建器（Ordered Subsets SART，2D 平行束/扇形束）。"""
 
     def __init__(
         self,
         projector: ProjectionOperator,
         max_iterations: int = 50,
         relaxation: float = 1.0,
+        n_subsets: int = 10,
+        subset_mode: Literal["interleaved", "contiguous"] = "interleaved",
     ):
         super().__init__(projector, max_iterations)
         self.validate_compatibility(ReconstructionMethod.SART)
         self.relaxation = relaxation
+        self.n_subsets = int(n_subsets)
+        self.subset_mode = subset_mode
 
     def reconstruct(self, sinogram: TensorType) -> TensorType:
-        """SART重建"""
+        """OS-SART 重建。
+
+        Notes:
+            - 为避免 Python 层逐角度循环，本实现将角度划分为若干子集（Ordered Subsets），
+              每个子集调用一次 Taichi kernel 在 GPU 内完成角度循环，计算修正项：
+                  Δx = A^T (b - A(x))  （其中 A 为 Joseph 前向投影离散算子）
+            - 该实现默认用于数值重建（不对迭代过程构建 torch autograd 计算图）。
+        """
         backend = self.projector.backend
 
         # 先用 projector 的严格接口做维度校验与规范化
         sino_t, meta = self.projector._prepare_sinogram_input(sinogram)
         B = sino_t.shape[0]
-        n_angles = self.geometry.n_angles
+        n_angles = int(self.geometry.n_angles)
 
         if isinstance(self.geometry, ConeBeamGeometry):
             recon_shape = (B, 1, *self.geometry.volume_size)
@@ -5498,56 +5655,135 @@ class SARTReconstructor(IterativeReconstruction):
             recon_shape = (B, 1, *self.geometry.img_size_2d)
 
         is_cone = isinstance(self.geometry, ConeBeamGeometry)
-        use_exact_adjoint = (
-            backend == "torch"
-            and self.projector.grad_enabled
-            and not is_cone
-        )
+        if self.n_subsets <= 0:
+            raise ValueError(f"n_subsets must be positive, got {self.n_subsets}.")
+        n_subsets = min(self.n_subsets, n_angles) if n_angles > 0 else 1
 
         if backend == "torch":
-            reconstruction = torch.zeros(recon_shape, device=meta["device"])
+            device = meta["device"]
+            reconstruction = torch.zeros(recon_shape, device=device)
             sinogram_norm = sino_t.detach()  # torch, [B,1,A,U(,V)]
         else:
             reconstruction = np.zeros(recon_shape, dtype=np.float32)
             sinogram_norm = sino_t.detach().cpu().numpy()
 
-        if backend == "torch" and not use_exact_adjoint and not is_cone:
-            warnings.warn(
-                "SART is running without exact adjoint (fallback to pixel-driven backprojection).",
-                UserWarning,
+        # 3D ConeBeam 的 SART/OS-SART 非常依赖具体权重/归一化策略；这里保持为全角度批量更新的保守实现。
+        if is_cone or backend != "torch":
+            for iteration in range(self.max_iterations):
+                forward_proj = self.projector.forward(reconstruction)
+                error = sinogram_norm - forward_proj
+                correction = self.projector.backward_project(error)
+                reconstruction += self.relaxation * correction / max(float(n_angles), 1.0)
+
+                fidelity = self._compute_data_fidelity(reconstruction, sinogram_norm)
+                self.convergence_history.append(fidelity)
+                if (
+                    iteration > 0
+                    and abs(self.convergence_history[-2] - fidelity) < self.tolerance
+                ):
+                    print(f"SART converged at iteration {iteration}")
+                    break
+
+            recon_t = (
+                reconstruction if backend == "torch" else torch.from_numpy(reconstruction)
             )
+            return self.projector._restore_output(recon_t, meta)
+
+        # ==================== 2D OS-SART (torch backend) ====================
+
+        # 子集索引（放在 GPU 上，避免频繁 H2D）
+        if self.subset_mode == "interleaved":
+            subset_indices = [
+                torch.arange(i, n_angles, n_subsets, device=device, dtype=torch.long)
+                for i in range(n_subsets)
+            ]
+        elif self.subset_mode == "contiguous":
+            chunk = (n_angles + n_subsets - 1) // n_subsets
+            subset_indices = []
+            for i in range(n_subsets):
+                start = i * chunk
+                end = min((i + 1) * chunk, n_angles)
+                if start >= end:
+                    continue
+                subset_indices.append(
+                    torch.arange(start, end, device=device, dtype=torch.long)
+                )
+        else:
+            raise ValueError(f"Unknown subset_mode: {self.subset_mode!r}")
+
+        cos_full = self.projector.angles_cos
+        sin_full = self.projector.angles_sin
+        if cos_full.device != device:
+            cos_full = cos_full.to(device)
+        if sin_full.device != device:
+            sin_full = sin_full.to(device)
+
+        # 预取子集角度（避免每次迭代重复 gather）
+        subset_angles = [
+            (
+                cos_full.index_select(0, idx).contiguous(),
+                sin_full.index_select(0, idx).contiguous(),
+            )
+            for idx in subset_indices
+            if idx.numel() > 0
+        ]
+        subset_indices = [idx for idx in subset_indices if idx.numel() > 0]
+        sino_bau = sino_t[:, 0]  # [B, A, U]
+        subset_measured = [
+            sino_bau.index_select(1, idx).contiguous() for idx in subset_indices
+        ]  # List[[B, S, U]]
+
+        alpha = float(self.relaxation) / max(float(n_angles), 1.0)
+
+        is_parallel = isinstance(self.geometry, ParallelBeamGeometry)
+        is_fan = isinstance(self.geometry, FanBeamGeometry)
+        if not (is_parallel or is_fan):
+            raise ValueError(f"Unsupported geometry for OS-SART: {type(self.geometry)}")
+
+        corr_buffers = [torch.empty_like(reconstruction[b, 0]) for b in range(B)]
 
         for iteration in range(self.max_iterations):
-            for angle_idx in range(n_angles):
-                if use_exact_adjoint:
-                    recon_var = reconstruction.detach().requires_grad_(True)
-                    forward_proj = self.projector.forward(recon_var)
+            for s, (idx, (cos_sub, sin_sub)) in enumerate(
+                zip(subset_indices, subset_angles)
+            ):
+                meas_bsu = subset_measured[s]
 
-                    error_signal = torch.zeros_like(forward_proj)
-                    error_signal[:, :, angle_idx : angle_idx + 1, :] = (
-                        forward_proj[:, :, angle_idx : angle_idx + 1, :]  # type: ignore[index]
-                        - sino_t[:, :, angle_idx : angle_idx + 1, :]
-                    )
+                for b in range(B):
+                    img = reconstruction[b, 0]
+                    meas_sub = meas_bsu[b]
+                    corr = corr_buffers[b]
+                    corr.zero_()
 
-                    forward_proj.backward(error_signal)
-                    correction = recon_var.grad
-                    if correction is None:
-                        raise RuntimeError("SART correction gradient is None.")
+                    if is_parallel:
+                        TaichiMainThreadExecutor.execute(
+                            parallel_ossart_subset_correction_kernel,
+                            img,
+                            meas_sub,
+                            corr,
+                            cos_sub,
+                            sin_sub,
+                            float(self.geometry.detector_spacing),
+                            float(self.geometry.detector_center),
+                            float(self.geometry.detector_offset),
+                            float(self.geometry.pixel_size),
+                        )
+                    else:  # is_fan
+                        TaichiMainThreadExecutor.execute(
+                            fanbeam_ossart_subset_correction_kernel,
+                            img,
+                            meas_sub,
+                            corr,
+                            cos_sub,
+                            sin_sub,
+                            float(self.geometry.detector_spacing),
+                            float(self.geometry.detector_center),
+                            float(self.geometry.detector_offset),
+                            float(self.geometry.source_distance),
+                            float(self.geometry.detector_distance),
+                            float(self.geometry.pixel_size),
+                        )
 
-                    reconstruction = recon_var.detach() - self.relaxation * correction / n_angles
-                else:
-                    if is_cone:
-                        sino_slice = sinogram_norm[:, :, angle_idx : angle_idx + 1, :, :]
-                        forward_proj = self.projector.forward(reconstruction)
-                        forward_slice = forward_proj[:, :, angle_idx : angle_idx + 1, :, :]
-                    else:
-                        sino_slice = sinogram_norm[:, :, angle_idx : angle_idx + 1, :]
-                        forward_proj = self.projector.forward(reconstruction)
-                        forward_slice = forward_proj[:, :, angle_idx : angle_idx + 1, :]
-
-                    error = sino_slice - forward_slice
-                    correction = self.projector.backward_project(error)
-                    reconstruction += self.relaxation * correction / n_angles
+                    reconstruction[b, 0].add_(corr, alpha=alpha)
 
             fidelity = self._compute_data_fidelity(reconstruction, sinogram_norm)
             self.convergence_history.append(fidelity)
