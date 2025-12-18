@@ -1139,40 +1139,64 @@ except Exception:
 
 @ti.func
 def bilinear_interpolate(image: ti.template(), x: ti.f32, y: ti.f32) -> ti.f32:
-    """双线性插值（完全兼容 AD 版：移除 isnan，使用比较运算清洗数据）"""
+    """
+    双线性插值（绝对安全版）：
+    不依赖坐标钳制，而是对 4 个采样点分别进行严格的边界检查。
+    遇到越界直接返回 0，反向传播时自动丢弃对应梯度，彻底防止 illegal memory access。
+    """
     height, width = image.shape[0], image.shape[1]
-    # 1. 下界清洗 & NaN 处理
-    # 逻辑：如果 x 是 NaN，(x >= 0) 为 False，结果变 0.0。
-    # 如果 x 是负数，(x >= 0) 为 False，结果变 0.0。
-    x = ti.select(x >= 0.0, x, 0.0)
-    y = ti.select(y >= 0.0, y, 0.0)
 
-    # 2. 上界清洗
-    # 此时 x, y 必定非 NaN 且 >= 0。只需防止越界。
-    limit_x = ti.f32(width - 1.001)
-    limit_y = ti.f32(height - 1.001)
-    x = ti.select(x <= limit_x, x, limit_x)
-    y = ti.select(y <= limit_y, y, limit_y)
+    # === 1. NaN/Inf 清洗 ===
+    # 防止传入 NaN 导致后续逻辑崩溃。如果不是有限数值，强制归零。
+    # (x >= -1e9) 对 NaN 会返回 False，从而触发重置。
+    if not (x > -1e10 and x < 1e10): x = 0.0
+    if not (y > -1e10 and y < 1e10): y = 0.0
 
-    # 3. 计算索引（现在绝对安全）
-    x0 = int(ti.floor(x))
-    y0 = int(ti.floor(y))
+    # === 2. 计算基础整数索引 ===
+    # 不做 clamp，保持原始值，由后续的 if 判断来决定是否读取
+    x0_f = ti.floor(x)
+    y0_f = ti.floor(y)
+    x0 = int(x0_f)
+    y0 = int(y0_f)
 
-    fx = x - x0
-    fy = y - y0
+    # === 3. 计算权重 ===
+    fx = x - x0_f
+    fy = y - y0_f
+    
+    # Smoothstep 平滑 (可选，保持你原有的逻辑)
+    fx_s = fx * fx * (3.0 - 2.0 * fx)
+    fy_s = fy * fy * (3.0 - 2.0 * fy)
+    
+    w00 = (1.0 - fx_s) * (1.0 - fy_s)
+    w10 = fx_s * (1.0 - fy_s)
+    w01 = (1.0 - fx_s) * fy_s
+    w11 = fx_s * fy_s
 
-    v00 = image[y0, x0]
-    v10 = image[y0, x0 + 1]
-    v01 = image[y0 + 1, x0]
-    v11 = image[y0 + 1, x0 + 1]
+    # === 4. 安全采样 (Safe Sample) ===
+    # 对 4 个邻域像素分别检查边界。只有在界内才读取。
+    # Taichi 自动微分会正确处理这种 if 分支：
+    # 前向：越界读 0
+    # 反向：越界不写梯度 (避免 Illegal Address)
+    
+    val = 0.0
 
-    fx_smooth = fx * fx * (3.0 - 2.0 * fx)
-    fy_smooth = fy * fy * (3.0 - 2.0 * fy)
+    # Top-Left (x0, y0)
+    if x0 >= 0 and x0 < width and y0 >= 0 and y0 < height:
+        val += image[y0, x0] * w00
+        
+    # Top-Right (x0+1, y0)
+    if (x0 + 1) >= 0 and (x0 + 1) < width and y0 >= 0 and y0 < height:
+        val += image[y0, x0 + 1] * w10
+        
+    # Bottom-Left (x0, y0+1)
+    if x0 >= 0 and x0 < width and (y0 + 1) >= 0 and (y0 + 1) < height:
+        val += image[y0 + 1, x0] * w01
+        
+    # Bottom-Right (x0+1, y0+1)
+    if (x0 + 1) >= 0 and (x0 + 1) < width and (y0 + 1) >= 0 and (y0 + 1) < height:
+        val += image[y0 + 1, x0 + 1] * w11
 
-    v0 = v00 * (1.0 - fx_smooth) + v10 * fx_smooth
-    v1 = v01 * (1.0 - fx_smooth) + v11 * fx_smooth
-
-    return v0 * (1.0 - fy_smooth) + v1 * fy_smooth
+    return val
 
 @ti.func
 def trilinear_interpolate(
@@ -1228,34 +1252,46 @@ def joseph_integrate_2d(
     t_min: ti.f32,
     t_max: ti.f32,
 ) -> ti.f32:
-    """Joseph 2D 线积分（完全兼容 AD 版：移除 isnan，保留 branchless）"""
+    """
+    Joseph 2D 线积分（AD 安全防爆版）
+    增加：n_segments 硬上限钳制，防止 Local Memory 栈溢出
+    """
     scaled_x = ti.abs(dir_x) / pixel_size
     scaled_y = ti.abs(dir_y) / pixel_size
     dominant = ti.max(scaled_x, scaled_y)
 
     raw_length = t_max - t_min
     
-    # 判定有效性：
-    # 1. dominant >= 1e-6 (防除零)
-    # 2. raw_length > 0.0 (如果 raw_length 是 NaN，此判断为 False，自动过滤)
+    # 1. 基础有效性检查
     valid = (dominant >= 1e-6) & (raw_length > 0.0)
-
-    # 如果无效（含 NaN），强制 length = 0.0，使后续 n_segments = 0，循环不执行
     length = ti.select(valid, raw_length, 0.0)
-    
     safe_dominant = ti.max(dominant, 1e-6)
     segment = 1.0 / safe_dominant
     
-    # length 为 0 时，n_segments 为 0，安全跳过
-    n_segments = int(ti.ceil(length / segment))
+    # 2. 计算步数 (浮点)
+    n_seg_f = length / segment
+
+    # === 【关键修复】 ===
+    # 3. 强制钳制最大步数
+    # 原因：如果射线近乎平行或几何参数异常，n_segments 可能变成数万甚至无穷大。
+    # Taichi AD 需要在 Local Memory 存状态，步数过大直接导致 Invalid __local__ write。
+    # 假设图像最大 512x512，对角线穿过最多也就是 ~724 步。
+    # 我们设置一个 2048 的硬上限，对于 CT 重建绝对够用了。
+    n_seg_clamped = ti.min(n_seg_f, 2048.0) 
+    n_seg_clamped = ti.max(n_seg_clamped, 0.0) # 防止负数
+
+    n_segments = int(ti.ceil(n_seg_clamped))
 
     sum_val = 0.0
+    
+    # 4. 循环
+    # 即使 length=0，range(0) 也会自动跳过，安全。
     for seg in range(n_segments):
         t_start = t_min + ti.f32(seg) * segment
+        
+        # 二次检查，防止浮点误差导致最后一步轻微越界
         if t_start < t_max:
             t_end = ti.min(t_start + segment, t_max)
-            # t_mid = 0.5 * (t_start + t_end) # 原始逻辑
-            # 优化：减少一次乘法，稍微提升数值稳定性
             t_mid = t_start + 0.5 * (t_end - t_start)
 
             x_mid = start_x + t_mid * dir_x
@@ -1263,10 +1299,10 @@ def joseph_integrate_2d(
             x_idx = x_mid / pixel_size + center_offset
             y_idx = y_mid / pixel_size + center_offset
 
-            # 这里不需要 if/select，因为 bilinear_interpolate 已经绝对安全
-            sum_val += (
-                bilinear_interpolate(image, x_idx, y_idx) * (t_end - t_start)
-            )
+            # 调用那个“绝对安全”的 bilinear_interpolate
+            # 权重乘以步长
+            val = bilinear_interpolate(image, x_idx, y_idx)
+            sum_val += val * (t_end - t_start)
 
     return sum_val
 
@@ -1332,69 +1368,59 @@ def joseph_integrate_3d(
 def lanczos2_interpolate_1d(
     data: ti.template(), angle_idx: ti.i32, pos: ti.f32, n: ti.i32
 ) -> ti.f32:
-    """Lanczos-2 插值（修复边界检查）"""
-    # ✅ 修复：限制输入范围
-    pos = ti.max(0.0, ti.min(ti.f32(n - 1.001), pos))
+    """Lanczos-2 插值（优化版：移除恒为0的w0，保持边界安全）"""
+    # 1. 范围限制 (保留你的写法，非常安全)
+    pos_safe = ti.max(0.0, ti.min(ti.f32(n - 1.001), pos))
 
-    idx = int(ti.floor(pos))
-    x = pos - idx
+    idx = int(ti.floor(pos_safe))
+    x = pos_safe - idx  # x range [0, 1)
 
-    i0 = ti.max(0, idx - 2)
+    # 2. 只需要计算 idx-1, idx, idx+1, idx+2 这四个点
+    # 使用 Clamp-to-Edge 策略防止越界
     i1 = ti.max(0, idx - 1)
     i2 = idx
     i3 = ti.min(n - 1, idx + 1)
     i4 = ti.min(n - 1, idx + 2)
 
-    p0 = data[angle_idx, i0]
     p1 = data[angle_idx, i1]
     p2 = data[angle_idx, i2]
     p3 = data[angle_idx, i3]
     p4 = data[angle_idx, i4]
 
-    # Lanczos-2 权重计算（不变）
-    w0 = 0.0
-    w1 = 0.0
-    w2 = 0.0
-    w3 = 0.0
-    w4 = 0.0
+    pi = 3.141592653589793
 
-    pi = PI
+    # --- 计算权重 (移除 w0) ---
 
-    t0 = x + 2.0
-    if ti.abs(t0) < 1e-6:
-        w0 = 1.0
-    elif ti.abs(t0) < 2.0:
-        pi_t0 = pi * t0
-        w0 = (ti.sin(pi_t0) / pi_t0) * (ti.sin(pi_t0 / 2.0) / (pi_t0 / 2.0))
-
+    # Point 1 (idx-1): dist = x + 1.0
+    # range: [1.0, 2.0), always valid
     t1 = x + 1.0
-    if ti.abs(t1) < 1e-6:
-        w1 = 1.0
-    elif ti.abs(t1) < 2.0:
-        pi_t1 = pi * t1
-        w1 = (ti.sin(pi_t1) / pi_t1) * (ti.sin(pi_t1 / 2.0) / (pi_t1 / 2.0))
+    pi_t1 = pi * t1
+    val1 = ti.sin(pi_t1) * ti.sin(pi_t1 * 0.5) / (pi_t1 * pi_t1 * 0.5)
+    w1 = ti.select(
+        t1 < 1e-6, 1.0, val1
+    )  # 只有当x=-1时才触发近似，实际x>=0这里其实不需要select
 
-    if ti.abs(x) < 1e-6:
-        w2 = 1.0
-    elif ti.abs(x) < 2.0:
-        pi_x = pi * x
-        w2 = (ti.sin(pi_x) / pi_x) * (ti.sin(pi_x / 2.0) / (pi_x / 2.0))
+    # Point 2 (idx): dist = x
+    # range: [0.0, 1.0)
+    pi_x = pi * x
+    val2 = ti.sin(pi_x) * ti.sin(pi_x * 0.5) / (pi_x * pi_x * 0.5)
+    w2 = ti.select(x < 1e-6, 1.0, val2)
 
+    # Point 3 (idx+1): dist = x - 1.0
+    # range: [-1.0, 0.0)
     t3 = x - 1.0
-    if ti.abs(t3) < 1e-6:
-        w3 = 1.0
-    elif ti.abs(t3) < 2.0:
-        pi_t3 = pi * t3
-        w3 = (ti.sin(pi_t3) / pi_t3) * (ti.sin(pi_t3 / 2.0) / (pi_t3 / 2.0))
+    pi_t3 = pi * t3
+    val3 = ti.sin(pi_t3) * ti.sin(pi_t3 * 0.5) / (pi_t3 * pi_t3 * 0.5)
+    w3 = ti.select(ti.abs(t3) < 1e-6, 1.0, val3)
 
+    # Point 4 (idx+2): dist = x - 2.0
+    # range: [-2.0, -1.0)
     t4 = x - 2.0
-    if ti.abs(t4) < 1e-6:
-        w4 = 1.0
-    elif ti.abs(t4) < 2.0:
-        pi_t4 = pi * t4
-        w4 = (ti.sin(pi_t4) / pi_t4) * (ti.sin(pi_t4 / 2.0) / (pi_t4 / 2.0))
+    pi_t4 = pi * t4
+    val4 = ti.sin(pi_t4) * ti.sin(pi_t4 * 0.5) / (pi_t4 * pi_t4 * 0.5)
+    w4 = ti.select(ti.abs(t4) < 1e-6, 1.0, val4)
 
-    return p0 * w0 + p1 * w1 + p2 * w2 + p3 * w3 + p4 * w4
+    return p1 * w1 + p2 * w2 + p3 * w3 + p4 * w4
 
 
 INF = 1e9
@@ -1561,60 +1587,6 @@ def fanbeam_forward_joseph_kernel(
         )
 
         sinogram[angle_idx, det_idx] = sum_val
-
-
-# @ti.kernel
-# def fanbeam_backward_kernel(
-#     sinogram: ti.types.ndarray(dtype=ti.f32, ndim=2),
-#     image: ti.types.ndarray(dtype=ti.f32, ndim=2),
-#     cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
-#     sin_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
-#     det_spacing: ti.f32,
-#     det_center: ti.f32,
-#     det_offset: ti.f32,
-#     source_dist: ti.f32,
-#     detector_dist: ti.f32,
-#     pixel_size: ti.f32,
-#     angle_increment: ti.f32,
-# ):
-#     """扇形束后向投影（闭式映射 + Lanczos-2），torch CUDA 张量直连 Taichi ndarray。"""
-#     n_angles = cos_angles.shape[0]
-#     n_det = sinogram.shape[1]
-#     img_size = image.shape[0]
-#     center_offset = (img_size - 1) * 0.5
-
-#     SID = source_dist + detector_dist
-
-#     ti.loop_config(block_dim=256)
-#     for x, y in ti.ndrange(img_size, img_size):
-#         pixel_x = (x - center_offset) * pixel_size
-#         pixel_y = (y - center_offset) * pixel_size
-
-#         sum_val = 0.0
-#         for angle_idx in range(n_angles):
-#             cos_a = cos_angles[angle_idx]
-#             sin_a = sin_angles[angle_idx]
-
-#             Xr = pixel_x * cos_a + pixel_y * sin_a
-#             Yr = -pixel_x * sin_a + pixel_y * cos_a
-
-#             U = source_dist + Xr
-#             if U > 1e-6:
-#                 s = SID / U
-#                 u_phys = Yr * s
-#                 det_pos = (u_phys - det_offset) / det_spacing + det_center
-
-#                 if 0 <= det_pos < n_det:
-#                     v = lanczos2_interpolate_1d(
-#                         sinogram,
-#                         angle_idx,
-#                         det_pos,
-#                         n_det,
-#                     )
-#                     sum_val += v * (s * s)
-
-
-#         image[y, x] = sum_val * angle_increment
 
 
 @ti.func
