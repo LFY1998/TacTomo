@@ -5,11 +5,6 @@ import taichi as ti
 import time
 from Simulator import *
 
-# 初始化 Taichi (使用 GPU)
-try:
-    ti.init(arch=ti.cuda)
-except:
-    ti.init(arch=ti.cpu)
 
 
 def create_phantom(size=256, type="dot"):
