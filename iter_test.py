@@ -19,7 +19,6 @@ class IterativeReconstructionAnalyzer:
     def __init__(self,
                  geometry,
                  config,
-                 step_size: float = 0.3,
                  device: str = 'cuda'):
         self.geometry = geometry
         self.device = torch.device(device if torch.cuda.is_available() else 'cpu')
@@ -28,11 +27,9 @@ class IterativeReconstructionAnalyzer:
         self.simulator = CTSimulator(
             geometry=geometry,
             config=config,
-            step_size=step_size,
             backend='torch',
             device=self.device,
             grad_enabled=False,
-            ray_mode='joseph'
         )
 
         self.results = {
@@ -289,7 +286,6 @@ def main():
     analyzer = IterativeReconstructionAnalyzer(
         geometry=geometry,
         config=FBPConfig(filter_type=FilterType.RAMP),
-        step_size=0.3,
         device='cuda'
     )
 

@@ -29,7 +29,6 @@ class MaskedProjectionNoiseAnalyzer:
         self,
         geometry,
         config: ReconstructionConfig,
-        step_size: float = 0.3,
         device: str = "cuda",
     ):
         """
@@ -38,7 +37,6 @@ class MaskedProjectionNoiseAnalyzer:
         Args:
             geometry: CT geometry configuration
             config: Reconstruction config (e.g. FBPConfig/FDKConfig/OSSARTConfig)
-            step_size: Ray tracing step size
             device: Computing device
         """
         self.geometry = geometry
@@ -48,7 +46,6 @@ class MaskedProjectionNoiseAnalyzer:
         self.simulator = CTSimulator(
             geometry=geometry,
             config=config,
-            step_size=step_size,
             backend='torch',
             device=self.device,
             grad_enabled=False
@@ -575,7 +572,6 @@ def main():
     analyzer = MaskedProjectionNoiseAnalyzer(
         geometry=geometry,
         config=FBPConfig(filter_type=FilterType.RAMP),
-        step_size=0.3,
         device='cuda'
     )
 

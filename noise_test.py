@@ -28,7 +28,6 @@ class GaussianNoiseReconstructionAnalyzer:
         self,
         geometry,
         config: ReconstructionConfig,
-        step_size: float = 0.3,
         device: str = "cuda",
     ):
         """
@@ -37,7 +36,6 @@ class GaussianNoiseReconstructionAnalyzer:
         Args:
             geometry: CT geometry configuration
             config: Reconstruction config (e.g. FBPConfig/FDKConfig/OSSARTConfig)
-            step_size: Ray tracing step size
             device: Computation device
         """
         self.geometry = geometry
@@ -47,11 +45,9 @@ class GaussianNoiseReconstructionAnalyzer:
         self.simulator = CTSimulator(
             geometry=geometry,
             config=config,
-            step_size=step_size,
             backend='torch',
             device=self.device,
             grad_enabled=False,
-            ray_mode='joseph'
         )
 
     def generate_gaussian_noise(self, shape=(512, 512), mean=0.0, std=1.0):
@@ -406,7 +402,6 @@ def main():
     analyzer = GaussianNoiseReconstructionAnalyzer(
         geometry=geometry,
         config=FBPConfig(filter_type=FilterType.RAMP),
-        step_size=0.3,
         device='cuda'
     )
 

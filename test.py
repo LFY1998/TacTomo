@@ -103,8 +103,6 @@ def test_parallel_beam_no_grad():
         backend="torch",
         device=torch.device("cuda" if torch.cuda.is_available() else "cpu"),
         grad_enabled=False,  # ✓ 无梯度模式
-        step_size=0.5,
-        ray_mode="joseph",
     )
 
     # phantom = create_shepp_logan(512)
@@ -157,20 +155,20 @@ def test_fanbeam_no_grad():
         unit="mm",
         detector_offset=0,
     )
-    cfg = OSSARTConfig()
-    cfg.adaptive_subset_size = True
-    cfg.max_iterations = 70
-    cfg.shuffle_subsets = True
-    cfg.relaxation = 2 
-    cfg.relaxation_decay = 0.999
-    cfg.relaxation_min = 0.5
-    cfg.n_subsets = 15
+    cfg = OSSARTConfig(
+        adaptive_subset_size=True,
+        max_iterations=70,
+        shuffle_subsets=True,
+        relaxation=2.0,
+        relaxation_decay=0.999,
+        relaxation_min=0.5,
+        n_subsets=15,
+    )
     simulator = CTSimulator(
         geometry=geometry,
         config=cfg,
         backend='torch',
         grad_enabled=False,
-        ray_mode='joseph'
     )
 
     # phantom = create_shepp_logan(512)
@@ -228,7 +226,6 @@ def test_conebeam_fdk_no_grad():
         config=FDKConfig(),
         backend='torch',
         grad_enabled=False,
-        ray_mode='joseph'
     )
     import scipy
     # phantom_2d = create_shepp_logan(128)

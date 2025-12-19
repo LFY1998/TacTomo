@@ -9,7 +9,7 @@
     - 探测器偏移：(-4.70471546, 16.1262367) mm
     - SOD = 779.22034 mm, SDD = 1158.7292 mm
     - 扫描角度：0 -> 239.279569 度，472 个角度
-    - ray_mode = "joseph"
+    - 前向投影与 FDK 重建均使用 Joseph（固定）
 
 运行：
     python test_conebeam_patient.py
@@ -43,7 +43,6 @@ SDD = 1158.7292
 TOTAL_ANGLE_DEG = 239.279569
 N_ANGLES = 472
 
-RAY_MODE = "joseph"
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # ============================================
 
@@ -105,7 +104,6 @@ def main():
     projector = ConeBeamProjector(
         geometry=geom,
         backend="torch",
-        ray_mode=RAY_MODE,
         device=DEVICE,
         grad_enabled=False,
     )

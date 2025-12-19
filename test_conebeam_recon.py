@@ -9,7 +9,7 @@
     volume_size      = (576, 576, 690)
     voxel_size       = (0.24, 0.24, 0.24) mm
     n_angles         = 472, angle_range = (0°, 239.279569°)
-    ray_mode         = "joseph"（前向）/ FDK 重建
+    前向投影与 FDK 重建均使用 Joseph（固定）
 
 运行：
     python test_conebeam_recon.py
@@ -55,7 +55,6 @@ TOTAL_ANGLE_DEG = 239.279569
 # TOTAL_ANGLE_DEG = 360
 N_ANGLES = 472
 
-RAY_MODE = "joseph"  # 前向投影使用
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # ====================================
 
@@ -176,7 +175,6 @@ def main():
     projector = ConeBeamProjector(
         geometry=geom,
         backend="torch",
-        ray_mode=RAY_MODE,
         device=DEVICE,
         grad_enabled=False,
     )

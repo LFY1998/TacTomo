@@ -2306,120 +2306,6 @@ def fanbeam_backward_pixel_driven_kernel_grad(
 
 
 @ti.kernel
-def conebeam_forward_step_kernel(
-    volume: ti.types.ndarray(dtype=ti.f32, ndim=3),
-    projection: ti.types.ndarray(dtype=ti.f32, ndim=3),
-    cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
-    sin_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
-    det_spacing_u: ti.f32,
-    det_spacing_v: ti.f32,
-    det_center_u: ti.f32,
-    det_center_v: ti.f32,
-    det_offset_u: ti.f32,
-    det_offset_v: ti.f32,
-    source_dist: ti.f32,
-    detector_dist: ti.f32,
-    step_size: ti.f32,
-    voxel_size_x: ti.f32,
-    voxel_size_y: ti.f32,
-    voxel_size_z: ti.f32,
-):
-    """锥束前向投影（step），torch CUDA 张量直连 Taichi ndarray。"""
-    n_angles = cos_angles.shape[0]
-    nu, nv = projection.shape[1], projection.shape[2]
-    nx, ny, nz = volume.shape[0], volume.shape[1], volume.shape[2]
-    half_x = (nx - 1) * voxel_size_x * 0.5
-    half_y = (ny - 1) * voxel_size_y * 0.5
-    half_z = (nz - 1) * voxel_size_z * 0.5
-    center_x = (nx - 1) * 0.5
-    center_y = (ny - 1) * 0.5
-    center_z = (nz - 1) * 0.5
-    inv_voxel_size_x = 1.0 / voxel_size_x
-    inv_voxel_size_y = 1.0 / voxel_size_y
-    inv_voxel_size_z = 1.0 / voxel_size_z
-    inv_step_size = 1.0 / step_size
-
-    ti.loop_config(block_dim=256)
-    for angle_idx, u_idx, v_idx in ti.ndrange(n_angles, nu, nv):
-        cos_a = cos_angles[angle_idx]
-        sin_a = sin_angles[angle_idx]
-
-        source_x = -source_dist * cos_a
-        source_y = -source_dist * sin_a
-        source_z = 0.0
-
-        u_offset = (u_idx - det_center_u) * det_spacing_u + det_offset_u
-        v_offset = (v_idx - det_center_v) * det_spacing_v + det_offset_v
-
-        det_x = detector_dist * cos_a - u_offset * sin_a
-        det_y = detector_dist * sin_a + u_offset * cos_a
-        det_z = v_offset
-
-        ray_dir_x = det_x - source_x
-        ray_dir_y = det_y - source_y
-        ray_dir_z = det_z - source_z
-        ray_length = ti.sqrt(ray_dir_x * ray_dir_x + ray_dir_y * ray_dir_y + ray_dir_z * ray_dir_z)
-        inv_ray_length = 1.0 / ray_length
-        ray_dir_x *= inv_ray_length
-        ray_dir_y *= inv_ray_length
-        ray_dir_z *= inv_ray_length
-
-        t_min, t_max = 0.0, ray_length
-
-        if ti.abs(ray_dir_x) > 1e-6:
-            t1 = (-half_x - source_x) / ray_dir_x
-            t2 = (half_x - source_x) / ray_dir_x
-            t_min = ti.max(t_min, ti.min(t1, t2))
-            t_max = ti.min(t_max, ti.max(t1, t2))
-
-        if ti.abs(ray_dir_y) > 1e-6:
-            t1 = (-half_y - source_y) / ray_dir_y
-            t2 = (half_y - source_y) / ray_dir_y
-            t_min = ti.max(t_min, ti.min(t1, t2))
-            t_max = ti.min(t_max, ti.max(t1, t2))
-
-        if ti.abs(ray_dir_z) > 1e-6:
-            t1 = (-half_z - source_z) / ray_dir_z
-            t2 = (half_z - source_z) / ray_dir_z
-            t_min = ti.max(t_min, ti.min(t1, t2))
-            t_max = ti.min(t_max, ti.max(t1, t2))
-
-        sum_val = 0.0
-        if t_min < t_max:
-            n_steps = int(ti.ceil((t_max - t_min) * inv_step_size))
-            for step in range(n_steps):
-                s = t_min + (step + 0.5) * step_size
-                if s >= t_max:
-                    break
-
-                x_phys = source_x + s * ray_dir_x
-                y_phys = source_y + s * ray_dir_y
-                z_phys = source_z + s * ray_dir_z
-
-                x = x_phys * inv_voxel_size_x + center_x
-                y = y_phys * inv_voxel_size_y + center_y
-                z = z_phys * inv_voxel_size_z + center_z
-
-                if 0 <= x < nx - 1 and 0 <= y < ny - 1 and 0 <= z < nz - 1:
-                    x0, y0, z0 = int(ti.floor(x)), int(ti.floor(y)), int(ti.floor(z))
-                    fx, fy, fz = x - x0, y - y0, z - z0
-
-                    v = (
-                        volume[x0, y0, z0] * (1 - fx) * (1 - fy) * (1 - fz)
-                        + volume[x0 + 1, y0, z0] * fx * (1 - fy) * (1 - fz)
-                        + volume[x0, y0 + 1, z0] * (1 - fx) * fy * (1 - fz)
-                        + volume[x0, y0, z0 + 1] * (1 - fx) * (1 - fy) * fz
-                        + volume[x0 + 1, y0 + 1, z0] * fx * fy * (1 - fz)
-                        + volume[x0 + 1, y0, z0 + 1] * fx * (1 - fy) * fz
-                        + volume[x0, y0 + 1, z0 + 1] * (1 - fx) * fy * fz
-                        + volume[x0 + 1, y0 + 1, z0 + 1] * fx * fy * fz
-                    )
-                    sum_val += v
-
-        projection[angle_idx, u_idx, v_idx] = sum_val * step_size
-
-
-@ti.kernel
 def conebeam_forward_joseph_kernel(
     volume: ti.types.ndarray(dtype=ti.f32, ndim=3),
     projection: ti.types.ndarray(dtype=ti.f32, ndim=3),
@@ -3452,307 +3338,21 @@ class FanBeamBackwardFunction(Function):
         return grad_sino_t, None, None
 
 
-class ConeBeamForwardFunction(Function):
-    """锥束前向投影（可微分，torch+Taichi ndarray 直连）。"""
-
-    @staticmethod
-    def forward(ctx, volume, angles, geometry, step_size):
-        ctx.geometry = geometry
-        ctx.step_size = float(step_size)
-        ctx.original_shape = tuple(volume.shape)
-
-        # 规范化到 [B,1,nx,ny,nz]
-        vol_t = volume.detach()
-        if vol_t.ndim == 3:
-            vol_t = vol_t.unsqueeze(0).unsqueeze(0)
-        elif vol_t.ndim == 4:
-            vol_t = vol_t.unsqueeze(1)
-        elif vol_t.ndim != 5:
-            raise ValueError(
-                f"ConeBeamForwardFunction expects 3D/4D/5D volume, got shape {tuple(vol_t.shape)}"
-            )
-
-        if vol_t.dtype != torch.float32:
-            vol_t = vol_t.float()
-        if not vol_t.is_contiguous():
-            vol_t = vol_t.contiguous()
-
-        angles_t = angles.detach()
-        if angles_t.device != vol_t.device:
-            angles_t = angles_t.to(vol_t.device)
-        cos_angles = torch.cos(angles_t).float().contiguous()
-        sin_angles = torch.sin(angles_t).float().contiguous()
-        ctx.save_for_backward(cos_angles, sin_angles)
-
-        # 预计算 divergent Δθ（与 conebeam_backward_add_kernel 一致）
-        angles_np = geometry.angles
-        if len(angles_np) >= 2:
-            delta_theta = float(abs(angles_np[-1] - angles_np[0]) / (len(angles_np) - 1))
-        else:
-            delta_theta = 0.0
-        SID = float(geometry.source_distance + geometry.detector_distance)
-        magnification = SID / float(geometry.source_distance)
-        ctx.norm_factor = delta_theta / magnification
-
-        B = int(vol_t.shape[0])
-        n_angles = int(cos_angles.shape[0])
-        nu, nv = geometry.detector_size
-        nu, nv = int(nu), int(nv)
-
-        proj_list: List[torch.Tensor] = []
-        for b in range(B):
-            proj_auv = torch.empty(
-                (n_angles, nu, nv), device=vol_t.device, dtype=torch.float32
-            )
-            TaichiMainThreadExecutor.execute(
-                conebeam_forward_step_kernel,
-                vol_t[b, 0],
-                proj_auv,
-                cos_angles,
-                sin_angles,
-                float(geometry.detector_spacing[0]),
-                float(geometry.detector_spacing[1]),
-                float(geometry.detector_center[0]),
-                float(geometry.detector_center[1]),
-                float(geometry.detector_offset[0]),
-                float(geometry.detector_offset[1]),
-                float(geometry.source_distance),
-                float(geometry.detector_distance),
-                float(ctx.step_size),
-                float(geometry.voxel_size[0]),
-                float(geometry.voxel_size[1]),
-                float(geometry.voxel_size[2]),
-            )
-            proj_list.append(proj_auv)
-
-        proj_bauv = torch.stack(proj_list, dim=0)  # [B,A,U,V]
-        if len(ctx.original_shape) == 3:
-            return proj_bauv[0]
-        if len(ctx.original_shape) == 4:
-            return proj_bauv
-        return proj_bauv.unsqueeze(1)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        cos_angles, sin_angles = ctx.saved_tensors
-        geometry = ctx.geometry
-
-        grad_t = grad_output.detach()
-        if grad_t.ndim == 3:
-            grad_t = grad_t.unsqueeze(0).unsqueeze(0)
-        elif grad_t.ndim == 4:
-            grad_t = grad_t.unsqueeze(1)
-        elif grad_t.ndim != 5:
-            raise ValueError(
-                f"ConeBeamForwardFunction backward expects 3D/4D/5D projection grad, got shape {tuple(grad_t.shape)}"
-            )
-
-        if grad_t.dtype != torch.float32:
-            grad_t = grad_t.float()
-        if not grad_t.is_contiguous():
-            grad_t = grad_t.contiguous()
-
-        B = int(grad_t.shape[0])
-        nx, ny, nz = geometry.volume_size
-        nx, ny, nz = int(nx), int(ny), int(nz)
-        norm = float(getattr(ctx, "norm_factor", 0.0))
-
-        grad_vol_list: List[torch.Tensor] = []
-        for b in range(B):
-            vol_xyz = torch.empty((nx, ny, nz), device=grad_t.device, dtype=torch.float32)
-            TaichiMainThreadExecutor.execute(
-                conebeam_backward_set_kernel,
-                grad_t[b, 0],
-                vol_xyz,
-                cos_angles,
-                sin_angles,
-                float(geometry.detector_spacing[0]),
-                float(geometry.detector_spacing[1]),
-                float(geometry.detector_center[0]),
-                float(geometry.detector_center[1]),
-                float(geometry.detector_offset[0]),
-                float(geometry.detector_offset[1]),
-                float(geometry.source_distance),
-                float(geometry.detector_distance),
-                float(geometry.voxel_size[0]),
-                float(geometry.voxel_size[1]),
-                float(geometry.voxel_size[2]),
-                float(norm),
-            )
-            grad_vol_list.append(vol_xyz)
-
-        grad_bxyz = torch.stack(grad_vol_list, dim=0)  # [B,nx,ny,nz]
-        grad_bxyz = grad_bxyz * float(ctx.step_size)
-
-        if len(ctx.original_shape) == 3:
-            grad_volume_t = grad_bxyz[0]
-        elif len(ctx.original_shape) == 4:
-            grad_volume_t = grad_bxyz
-        elif len(ctx.original_shape) == 5:
-            grad_volume_t = grad_bxyz.unsqueeze(1)
-        else:
-            raise ValueError(f"Unexpected original shape: {ctx.original_shape}")
-
-        return grad_volume_t, None, None, None
-
-
-class ConeBeamBackwardFunction(Function):
-    """锥束后向投影（可微分，torch+Taichi ndarray 直连）。"""
-
-    @staticmethod
-    def forward(ctx, projection, angles, geometry, step_size):
-        ctx.geometry = geometry
-        ctx.step_size = float(step_size)
-        ctx.original_shape = tuple(projection.shape)
-
-        # 规范化到 [B,1,A,U,V]
-        proj_t = projection.detach()
-        if proj_t.ndim == 3:
-            proj_t = proj_t.unsqueeze(0).unsqueeze(0)
-        elif proj_t.ndim == 4:
-            proj_t = proj_t.unsqueeze(1)
-        elif proj_t.ndim != 5:
-            raise ValueError(
-                f"ConeBeamBackwardFunction expects 3D/4D/5D projection, got shape {tuple(proj_t.shape)}"
-            )
-
-        if proj_t.dtype != torch.float32:
-            proj_t = proj_t.float()
-        if not proj_t.is_contiguous():
-            proj_t = proj_t.contiguous()
-
-        angles_t = angles.detach()
-        if angles_t.device != proj_t.device:
-            angles_t = angles_t.to(proj_t.device)
-        cos_angles = torch.cos(angles_t).float().contiguous()
-        sin_angles = torch.sin(angles_t).float().contiguous()
-        ctx.save_for_backward(cos_angles, sin_angles)
-
-        # 归一化系数（与 conebeam_backward_add_kernel 一致）
-        angles_np = geometry.angles
-        if len(angles_np) >= 2:
-            delta_theta = float(abs(angles_np[-1] - angles_np[0]) / (len(angles_np) - 1))
-        else:
-            delta_theta = 0.0
-        SID = float(geometry.source_distance + geometry.detector_distance)
-        magnification = SID / float(geometry.source_distance)
-        ctx.norm_factor = delta_theta / magnification
-
-        B = int(proj_t.shape[0])
-        nx, ny, nz = geometry.volume_size
-        nx, ny, nz = int(nx), int(ny), int(nz)
-        norm = float(getattr(ctx, "norm_factor", 0.0))
-
-        vol_list: List[torch.Tensor] = []
-        for b in range(B):
-            vol_xyz = torch.empty((nx, ny, nz), device=proj_t.device, dtype=torch.float32)
-            TaichiMainThreadExecutor.execute(
-                conebeam_backward_set_kernel,
-                proj_t[b, 0],
-                vol_xyz,
-                cos_angles,
-                sin_angles,
-                float(geometry.detector_spacing[0]),
-                float(geometry.detector_spacing[1]),
-                float(geometry.detector_center[0]),
-                float(geometry.detector_center[1]),
-                float(geometry.detector_offset[0]),
-                float(geometry.detector_offset[1]),
-                float(geometry.source_distance),
-                float(geometry.detector_distance),
-                float(geometry.voxel_size[0]),
-                float(geometry.voxel_size[1]),
-                float(geometry.voxel_size[2]),
-                float(norm),
-            )
-            vol_list.append(vol_xyz)
-
-        vol_bxyz = torch.stack(vol_list, dim=0)  # [B,nx,ny,nz]
-        if len(ctx.original_shape) == 3:
-            return vol_bxyz[0]
-        if len(ctx.original_shape) == 4:
-            return vol_bxyz
-        return vol_bxyz.unsqueeze(1)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        cos_angles, sin_angles = ctx.saved_tensors
-        geometry = ctx.geometry
-        step_size = float(ctx.step_size)
-
-        grad_t = grad_output.detach()
-        if grad_t.ndim == 3:
-            grad_t = grad_t.unsqueeze(0).unsqueeze(0)
-        elif grad_t.ndim == 4:
-            grad_t = grad_t.unsqueeze(1)
-        elif grad_t.ndim != 5:
-            raise ValueError(
-                f"ConeBeamBackwardFunction backward expects 3D/4D/5D volume grad, got shape {tuple(grad_t.shape)}"
-            )
-
-        if grad_t.dtype != torch.float32:
-            grad_t = grad_t.float()
-        if not grad_t.is_contiguous():
-            grad_t = grad_t.contiguous()
-
-        B = int(grad_t.shape[0])
-        n_angles = int(cos_angles.shape[0])
-        nu, nv = geometry.detector_size
-        nu, nv = int(nu), int(nv)
-
-        grad_proj_list: List[torch.Tensor] = []
-        for b in range(B):
-            grad_proj_auv = torch.empty(
-                (n_angles, nu, nv), device=grad_t.device, dtype=torch.float32
-            )
-            TaichiMainThreadExecutor.execute(
-                conebeam_forward_step_kernel,
-                grad_t[b, 0],
-                grad_proj_auv,
-                cos_angles,
-                sin_angles,
-                float(geometry.detector_spacing[0]),
-                float(geometry.detector_spacing[1]),
-                float(geometry.detector_center[0]),
-                float(geometry.detector_center[1]),
-                float(geometry.detector_offset[0]),
-                float(geometry.detector_offset[1]),
-                float(geometry.source_distance),
-                float(geometry.detector_distance),
-                float(step_size),
-                float(geometry.voxel_size[0]),
-                float(geometry.voxel_size[1]),
-                float(geometry.voxel_size[2]),
-            )
-            grad_proj_list.append(grad_proj_auv)
-
-        grad_bauv = torch.stack(grad_proj_list, dim=0)  # [B,A,U,V]
-        if len(ctx.original_shape) == 3:
-            return grad_bauv[0], None, None, None
-        if len(ctx.original_shape) == 4:
-            return grad_bauv, None, None, None
-        return grad_bauv.unsqueeze(1), None, None, None
-
-
 class ProjectionOperator(ABC, nn.Module):
     """投影算子基类"""
 
     def __init__(
         self,
         geometry: CTGeometry,
-        step_size: float = 0.3,
         backend: Backend = "torch",
         grad_enabled: bool = False,
         device: Optional[torch.device] = None,
-        ray_mode: Literal["step", "joseph"] = "step",
         inplace: bool = True,
     ):  # ✅ 新增参数
         super().__init__()
         self.geometry = geometry
-        self.step_size = step_size
         self.backend = backend
         self.grad_enabled = grad_enabled
-        self.ray_mode = ray_mode
         self.inplace = inplace
 
         # ✅ 设置 device（优先使用传入的，否则使用 CUDA/CPU）
@@ -3784,22 +3384,7 @@ class ProjectionOperator(ABC, nn.Module):
             magnification = SID / float(geometry.source_distance)
             self._angle_increment_divergent = self._angle_increment / magnification
 
-        if isinstance(geometry, (ParallelBeamGeometry, FanBeamGeometry)):
-            if grad_enabled and self.ray_mode != "joseph":
-                warnings.warn(
-                    "Gradient mode for parallel/fan beam uses Joseph tracing; falling back to ray_mode='joseph'.",
-                    UserWarning,
-                )
-                self.ray_mode = "joseph"
-            elif self.ray_mode != "joseph":
-                warnings.warn(
-                    "ray_mode for parallel/fan beam supports joseph only; falling back to ray_mode='joseph'.",
-                    UserWarning,
-                )
-                self.ray_mode = "joseph"
-        elif isinstance(geometry, ConeBeamGeometry):
-            if grad_enabled and self.ray_mode != "step":
-                raise ValueError("Cone-beam gradient mode currently only supports ray_mode='step'.")
+        # 注意：step ray-marching 路径已移除，仅保留 Joseph 路径。
 
     @abstractmethod
     def forward(self, image: TensorType) -> TensorType:
@@ -3984,26 +3569,22 @@ class ParallelBeamProjector(ProjectionOperator):
         backend: Backend = 'torch',
         grad_enabled: bool = False,
         device: Optional[torch.device] = None,
-        ray_mode: Literal['step', 'joseph'] = 'joseph',
         inplace: bool = True,
         **kwargs,
     ):
-        if 'step_size' in kwargs:
-            warnings.warn(
-                'step_size is ignored for parallel-beam Joseph projector.',
-                UserWarning,
+        if 'ray_mode' in kwargs or 'step_size' in kwargs:
+            raise TypeError(
+                "ParallelBeamProjector only supports Joseph tracing now; "
+                "please remove `ray_mode`/`step_size` arguments."
             )
-            kwargs.pop('step_size')
         if kwargs:
             raise TypeError(f"Unexpected kwargs for ParallelBeamProjector: {list(kwargs.keys())}")
 
         super().__init__(
             geometry=geometry,
-            step_size=0.0,
             backend=backend,
             grad_enabled=grad_enabled,
             device=device,
-            ray_mode=ray_mode,
             inplace=inplace,
         )
 
@@ -4121,26 +3702,22 @@ class FanBeamProjector(ProjectionOperator):
         backend: Backend = 'torch',
         grad_enabled: bool = False,
         device: Optional[torch.device] = None,
-        ray_mode: Literal['step', 'joseph'] = 'joseph',
         inplace: bool = True,
         **kwargs,
     ):
-        if 'step_size' in kwargs:
-            warnings.warn(
-                'step_size is ignored for fan-beam Joseph projector.',
-                UserWarning,
+        if 'ray_mode' in kwargs or 'step_size' in kwargs:
+            raise TypeError(
+                "FanBeamProjector only supports Joseph tracing now; "
+                "please remove `ray_mode`/`step_size` arguments."
             )
-            kwargs.pop('step_size')
         if kwargs:
             raise TypeError(f"Unexpected kwargs for FanBeamProjector: {list(kwargs.keys())}")
 
         super().__init__(
             geometry=geometry,
-            step_size=0.0,
             backend=backend,
             grad_enabled=grad_enabled,
             device=device,
-            ray_mode=ray_mode,
             inplace=inplace,
         )
 
@@ -4268,12 +3845,13 @@ class ConeBeamProjector(ProjectionOperator):
         B = volume_t.shape[0]
 
         if self.grad_enabled and volume_t.requires_grad:
-            projection_t = ConeBeamForwardFunction.apply(
-                volume_t, self.angles, self.geometry, self.step_size
-            )  # [B,1,A,U,V]
-        else:
-            proj_list = [self._forward_no_grad(volume_t[b, 0]) for b in range(B)]
-            projection_t = torch.stack(proj_list, dim=0).unsqueeze(1)  # [B,1,A,U,V]
+            raise NotImplementedError(
+                "Cone-beam differentiable forward is not supported (step ray-marching removed). "
+                "Please run cone-beam projection in no-grad mode."
+            )
+
+        proj_list = [self._forward_no_grad(volume_t[b, 0]) for b in range(B)]
+        projection_t = torch.stack(proj_list, dim=0).unsqueeze(1)  # [B,1,A,U,V]
 
         return self._restore_output(projection_t, meta)
 
@@ -4288,12 +3866,13 @@ class ConeBeamProjector(ProjectionOperator):
         B = projection_t.shape[0]
 
         if self.grad_enabled and projection_t.requires_grad:
-            volume_t = ConeBeamBackwardFunction.apply(
-                projection_t, self.angles, self.geometry, self.step_size
-            )  # [B,1,H,W,L]
-        else:
-            vol_list = [self._backward_no_grad(projection_t[b, 0]) for b in range(B)]
-            volume_t = torch.stack(vol_list, dim=0).unsqueeze(1)  # [B,1,nx,ny,nz]
+            raise NotImplementedError(
+                "Cone-beam differentiable backprojection is not supported (step ray-marching removed). "
+                "Please run FDK/backprojection in no-grad mode."
+            )
+
+        vol_list = [self._backward_no_grad(projection_t[b, 0]) for b in range(B)]
+        volume_t = torch.stack(vol_list, dim=0).unsqueeze(1)  # [B,1,nx,ny,nz]
 
         if self.device.type == "cuda" and isinstance(volume_t, torch.Tensor):
             if volume_t.device.type == "cpu" and meta.get("device", None) is not None:
@@ -4339,43 +3918,23 @@ class ConeBeamProjector(ProjectionOperator):
         if sin_angles.device != vol.device:
             sin_angles = sin_angles.to(vol.device)
 
-        if self.ray_mode == "joseph":
-            conebeam_forward_joseph_kernel(
-                vol,
-                proj_auv,
-                cos_angles,
-                sin_angles,
-                float(self.geometry.detector_spacing[0]),
-                float(self.geometry.detector_spacing[1]),
-                float(self.geometry.detector_center[0]),
-                float(self.geometry.detector_center[1]),
-                float(self.geometry.detector_offset[0]),
-                float(self.geometry.detector_offset[1]),
-                float(self.geometry.source_distance),
-                float(self.geometry.detector_distance),
-                float(self.geometry.voxel_size[0]),
-                float(self.geometry.voxel_size[1]),
-                float(self.geometry.voxel_size[2]),
-            )
-        else:
-            conebeam_forward_step_kernel(
-                vol,
-                proj_auv,
-                cos_angles,
-                sin_angles,
-                float(self.geometry.detector_spacing[0]),
-                float(self.geometry.detector_spacing[1]),
-                float(self.geometry.detector_center[0]),
-                float(self.geometry.detector_center[1]),
-                float(self.geometry.detector_offset[0]),
-                float(self.geometry.detector_offset[1]),
-                float(self.geometry.source_distance),
-                float(self.geometry.detector_distance),
-                float(self.step_size),
-                float(self.geometry.voxel_size[0]),
-                float(self.geometry.voxel_size[1]),
-                float(self.geometry.voxel_size[2]),
-            )
+        conebeam_forward_joseph_kernel(
+            vol,
+            proj_auv,
+            cos_angles,
+            sin_angles,
+            float(self.geometry.detector_spacing[0]),
+            float(self.geometry.detector_spacing[1]),
+            float(self.geometry.detector_center[0]),
+            float(self.geometry.detector_center[1]),
+            float(self.geometry.detector_offset[0]),
+            float(self.geometry.detector_offset[1]),
+            float(self.geometry.source_distance),
+            float(self.geometry.detector_distance),
+            float(self.geometry.voxel_size[0]),
+            float(self.geometry.voxel_size[1]),
+            float(self.geometry.voxel_size[2]),
+        )
 
         ti.sync()
         return proj_auv
@@ -5678,15 +5237,14 @@ class FDKReconstructor(AnalyticalReconstruction):
         filtered_t = self.filter(proj_t, self.geometry, return_torch=True)  # [B,1,A,U,V]
 
         if self.projector.grad_enabled and filtered_t.requires_grad:
-            recon_t = ConeBeamBackwardFunction.apply(
-                filtered_t, self.projector.angles, self.geometry, self.projector.step_size
-            )  # [B,1,nx,ny,nz]
-        else:
-            B = int(filtered_t.shape[0])
-            vol_list = [
-                self.projector._backward_no_grad(filtered_t[b, 0]) for b in range(B)
-            ]
-            recon_t = torch.stack(vol_list, dim=0).unsqueeze(1)  # [B,1,nx,ny,nz]
+            raise NotImplementedError(
+                "Cone-beam FDK is not differentiable in this build (step ray-marching removed). "
+                "Please run FDK in no-grad mode."
+            )
+
+        B = int(filtered_t.shape[0])
+        vol_list = [self.projector._backward_no_grad(filtered_t[b, 0]) for b in range(B)]
+        recon_t = torch.stack(vol_list, dim=0).unsqueeze(1)  # [B,1,nx,ny,nz]
 
         if self.projector.device.type == "cuda" and isinstance(recon_t, torch.Tensor):
             if recon_t.device.type == "cpu" and meta.get("device", None) is not None:
@@ -6120,21 +5678,15 @@ class CTSimulator:
     def __init__(
         self,
         geometry: CTGeometry,
-        *,
         config: Optional[ReconstructionConfig] = None,
-        step_size: float = 0.3,  # 输入：像素/体素单位
         backend: Backend = "torch",
         device: Optional[torch.device] = None,
         grad_enabled: bool = False,
-        ray_mode: Literal["step", "joseph"] = "step",
         inplace: bool = True,
     ):
         """
         Args:
             config: 重建配置（如 `FBPConfig` / `FDKConfig` / `OSSARTConfig`）。
-            step_size: Ray-marching step length in pixel/voxel units.
-                - Parallel/Fan (Joseph): ignored.
-                - Cone-beam (step): used and internally converted to physical units.
         """
         self.geometry = geometry
         self.backend = backend
@@ -6142,7 +5694,6 @@ class CTSimulator:
             torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
         )
         self.grad_enabled = grad_enabled
-        self.ray_mode = ray_mode
         self.inplace = inplace
 
         if isinstance(config, ReconstructionMethod) or isinstance(config, FilterType):
@@ -6154,37 +5705,18 @@ class CTSimulator:
             config = FDKConfig() if isinstance(self.geometry, ConeBeamGeometry) else FBPConfig()
         self.config = config
 
-        if isinstance(self.geometry, ConeBeamGeometry):
-            self.step_size_physical = self._convert_step_size_to_physical(step_size)
-        else:
-            self.step_size_physical = None
-
-        self.projector = self._create_projector(self.step_size_physical)
-        self.ray_mode = getattr(self.projector, "ray_mode", self.ray_mode)
+        self.projector = self._create_projector()
         self.reconstructor = self._create_reconstructor(self.config)
         self.timing = {}
 
-    def _convert_step_size_to_physical(self, step_size: float) -> float:
-        """将像素单位的 step_size 转换为物理单位"""
-        if isinstance(self.geometry, ParallelBeamGeometry):
-            return step_size * self.geometry.pixel_size
-        elif isinstance(self.geometry, FanBeamGeometry):
-            return step_size * self.geometry.pixel_size
-        elif isinstance(self.geometry, ConeBeamGeometry):
-            # 使用平均 voxel_size
-            return step_size * np.mean(self.geometry.voxel_size)
-        else:
-            raise ValueError(f"Unsupported geometry: {type(self.geometry)}")
-
-    def _create_projector(self, step_size: Optional[float]) -> ProjectionOperator:
-        """创建投影算子（传递 device）"""
+    def _create_projector(self) -> ProjectionOperator:
+        """创建投影算子（传递 device）。"""
         if isinstance(self.geometry, ParallelBeamGeometry):
             return ParallelBeamProjector(
                 geometry=self.geometry,
                 backend=self.backend,
                 grad_enabled=self.grad_enabled,
                 device=self.device,
-                ray_mode=self.ray_mode,
                 inplace=self.inplace,
             )
         elif isinstance(self.geometry, FanBeamGeometry):
@@ -6193,20 +5725,20 @@ class CTSimulator:
                 backend=self.backend,
                 grad_enabled=self.grad_enabled,
                 device=self.device,
-                ray_mode=self.ray_mode,
                 inplace=self.inplace,
             )
         elif isinstance(self.geometry, ConeBeamGeometry):
-            if step_size is None:
-                raise ValueError("Cone-beam projector requires a valid step_size.")
+            if self.grad_enabled:
+                raise NotImplementedError(
+                    "Cone-beam differentiable projector is not supported (step ray-marching removed). "
+                    "Please set grad_enabled=False for cone-beam."
+                )
             return ConeBeamProjector(
-                self.geometry,
-                step_size,
-                self.backend,
-                self.grad_enabled,
-                self.device,
-                self.ray_mode,  # ✅ 传递 device + 射线模式
-                self.inplace,
+                geometry=self.geometry,
+                backend=self.backend,
+                grad_enabled=self.grad_enabled,
+                device=self.device,
+                inplace=self.inplace,
             )
         else:
             raise ValueError(f"Unsupported geometry type: {type(self.geometry)}")

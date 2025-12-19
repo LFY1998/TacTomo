@@ -85,8 +85,6 @@ def _prepare_fanbeam_odl_cts():
         geometry=geometry,
         config=cts.FBPConfig(filter_type=cts.FilterType.RAMP),
         backend="torch",
-        step_size=0.4,
-        ray_mode="joseph",
     )
 
     return odl, odl_param, ray_trafo, simulator, reso, detector_spacing
@@ -155,8 +153,6 @@ def main():
         geometry=parallel_geometry,
         config=cts.FBPConfig(filter_type=cts.FilterType.RAMP),
         backend="torch",
-        step_size=0.4,
-        ray_mode="joseph",
         device=simulator.device,
     )
     phantom_torch_parallel = phantom_torch.to(parallel_sim.device)
@@ -206,8 +202,6 @@ def main():
         geometry=conebeam_geometry,
         config=cts.FDKConfig(filter_type=cts.FilterType.RAMP),
         backend="torch",
-        step_size=0.4,
-        ray_mode="joseph",
         device=simulator.device,
     )
 
