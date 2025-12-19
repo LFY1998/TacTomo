@@ -1,5 +1,8 @@
 # ConeBeam FDK 性能优化开发记
 
+> 2025-12-19 重构提示：核心代码已拆分为包 `ct_sim/`；旧单文件实现保存在 `ct_sim/_legacy_simulator.py`。
+> 本文中提到的脚本 `test_conebeam_recon.py` 位于 `unit_test/test_conebeam_recon.py`。
+
 ## 背景
 项目中 ConeBeam FDK 的典型规模约为：`A≈72, U=V≈344, volume≈576×576×576`（数量级与 `test_conebeam_recon.py` 接近）。该规模下，性能瓶颈与显存峰值都非常敏感。本记录涵盖一次面向“不 OOM”前提下尽量提升重建速度的改进。
 

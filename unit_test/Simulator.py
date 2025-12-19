@@ -10,5 +10,17 @@ Backward-compatible shim for the refactored package.
     from ct_sim import CTSimulator, ParallelBeamGeometry, OSSARTConfig, ...
 """
 
-from ct_sim import *  # noqa: F401,F403
+from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+# 允许直接在 `unit_test/` 目录下运行脚本：
+#   cd unit_test
+#   python test.py
+# 此时需要把仓库根目录加入 sys.path，才能 import `ct_sim`。
+_repo_root = str(Path(__file__).resolve().parent.parent)
+if _repo_root not in sys.path:
+    sys.path.insert(0, _repo_root)
+
+from ct_sim import *  # noqa: F401,F403
