@@ -16,6 +16,7 @@ from enum import Enum
 from abc import ABC, abstractmethod
 import threading
 import warnings
+import random
 
 # ==================== Type Definitions ====================
 
@@ -54,6 +55,93 @@ class FilterType(Enum):
     COSINE = "cosine"
     HAMMING = "hamming"
     HANN = "hann"
+
+
+# ==================== Reconstruction Configurations ====================
+
+
+@dataclass
+class ReconstructionConfig:
+    """CTSimulator 重建配置基类（多态 dataclass）。
+
+    设计目标：
+    - 通过 Config 的具体子类来区分重建方法（FBP/FDK/OS-SART 等），避免 CTSimulator 入口出现大量散乱参数；
+    - 解析重建（FBP/FDK）仅暴露少量必要参数；迭代重建（OS-SART）集中管理迭代/子集等参数。
+    """
+
+
+@dataclass
+class FBPConfig(ReconstructionConfig):
+    """FBP 重建配置。
+
+    Attributes:
+        filter_type: 1D 滤波类型（Ramp/Shepp-Logan 等）。
+    """
+
+    filter_type: FilterType = FilterType.RAMP
+
+
+@dataclass
+class FDKConfig(ReconstructionConfig):
+    """FDK 重建配置（锥束）。"""
+
+    filter_type: FilterType = FilterType.RAMP
+
+
+@dataclass
+class OSSARTConfig(ReconstructionConfig):
+    """标准 OS-SART（含 R/C 两个归一化）配置。
+
+    更新形式：
+        x <- x + λ * C * A^T * R * (b - A x)
+
+    - R：行归一化（每条射线除以 A(1)）
+    - C：列归一化/灵敏度图（每个像素除以 A^T(1)）
+
+    Notes:
+        - 目前仅支持 2D 平行束/扇形束（torch backend）。
+        - 自适应子集大小：根据 `target_subset_size` 自动减少子集数量，避免每个子集角度过少导致效率/稳定性问题。
+    """
+
+    max_iterations: int = 75
+    tolerance: float = 1e-7
+    relaxation: float = 2.0
+
+    n_subsets: int = 15
+    subset_mode: Literal["interleaved", "contiguous"] = "interleaved"
+
+    adaptive_subset_size: bool = False
+    target_subset_size: int = 36
+
+    relaxation_decay: float = 0.999
+    relaxation_min: float = 0.5
+
+    shuffle_subsets: bool = True
+    shuffle_seed: Optional[int] = 1
+
+    def __post_init__(self) -> None:
+        if self.max_iterations <= 0:
+            raise ValueError(f"max_iterations must be positive, got {self.max_iterations}.")
+        if self.tolerance < 0.0:
+            raise ValueError(f"tolerance must be non-negative, got {self.tolerance}.")
+        if self.relaxation < 0.0:
+            raise ValueError(f"relaxation must be non-negative, got {self.relaxation}.")
+        if self.n_subsets <= 0:
+            raise ValueError(f"n_subsets must be positive, got {self.n_subsets}.")
+        if self.subset_mode not in ("interleaved", "contiguous"):
+            raise ValueError(f"subset_mode must be 'interleaved' or 'contiguous', got {self.subset_mode!r}.")
+        if self.target_subset_size <= 0:
+            raise ValueError(
+                f"target_subset_size must be positive, got {self.target_subset_size}."
+            )
+        if self.relaxation_decay <= 0.0:
+            raise ValueError(
+                f"relaxation_decay must be positive, got {self.relaxation_decay}."
+            )
+        if self.relaxation_min < 0.0:
+            raise ValueError(
+                f"relaxation_min must be non-negative, got {self.relaxation_min}."
+            )
 
 
 # ==================== Geometry Configurations ====================
@@ -5632,8 +5720,8 @@ class IterativeReconstruction(ReconstructionAlgorithm):
             return np.mean((forward_sino - measured_sino) ** 2)
 
 
-class SARTReconstructor(IterativeReconstruction):
-    """OS-SART 重建器（Ordered Subsets SART，2D 平行束/扇形束）。
+class SARTReconstructor(IterativeReconstruction, ABC):
+    """OS-SART 重建器基类（Ordered Subsets SART）。
 
     本实现遵循标准预条件形式：
         x <- x + λ * C * A^T * R * (b - A x)
@@ -5642,68 +5730,118 @@ class SARTReconstructor(IterativeReconstruction):
     其中 A 为 Joseph 离散前向算子；A^T 由对应的伴随核实现。
     """
 
-    def __init__(
-        self,
-        projector: ProjectionOperator,
-        max_iterations: int = 50,
-        relaxation: float = 1.0,
-        n_subsets: int = 20,
-        subset_mode: Literal["interleaved", "contiguous"] = "interleaved",
-    ):
-        super().__init__(projector, max_iterations)
+    def __init__(self, projector: ProjectionOperator, config: OSSARTConfig):
+        super().__init__(
+            projector, max_iterations=config.max_iterations, tolerance=config.tolerance
+        )
         self.validate_compatibility(ReconstructionMethod.SART)
-        self.relaxation = relaxation
-        self.n_subsets = int(n_subsets)
-        self.subset_mode = subset_mode
+        self.config = config
+
+    def _resolve_n_subsets(self, n_angles: int) -> int:
+        """解析本次重建使用的子集数量（可选自适应子集大小）。"""
+        if n_angles <= 0:
+            return 1
+
+        n_subsets = min(int(self.config.n_subsets), n_angles)
+        if not self.config.adaptive_subset_size:
+            return max(1, n_subsets)
+
+        target_subset_size = int(self.config.target_subset_size)
+        suggested = (n_angles + target_subset_size - 1) // target_subset_size
+        return max(1, min(n_subsets, suggested))
+
+    def _build_subset_indices(
+        self, device: torch.device, n_angles: int, n_subsets: int
+    ) -> List[torch.Tensor]:
+        """构建子集索引（放在 GPU 上，避免频繁 H2D）。"""
+        if self.config.subset_mode == "interleaved":
+            subset_indices = [
+                torch.arange(i, n_angles, n_subsets, device=device, dtype=torch.long)
+                for i in range(n_subsets)
+            ]
+        elif self.config.subset_mode == "contiguous":
+            chunk = (n_angles + n_subsets - 1) // n_subsets
+            subset_indices = []
+            for i in range(n_subsets):
+                start = i * chunk
+                end = min((i + 1) * chunk, n_angles)
+                if start >= end:
+                    continue
+                subset_indices.append(torch.arange(start, end, device=device, dtype=torch.long))
+        else:
+            raise ValueError(f"Unknown subset_mode: {self.config.subset_mode!r}")
+
+        return [idx for idx in subset_indices if idx.numel() > 0]
+
+    def _compute_relaxation(self, iteration: int) -> float:
+        """计算当前迭代的松弛因子（Relaxation Decay）。"""
+        alpha = float(self.config.relaxation) * (float(self.config.relaxation_decay) ** iteration)
+        return max(float(self.config.relaxation_min), alpha)
+
+    def _build_subset_order(self, rng: random.Random, n_subsets: int) -> List[int]:
+        """生成当前迭代的子集处理顺序（可选 Shuffle）。"""
+        order = list(range(n_subsets))
+        if self.config.shuffle_subsets and n_subsets > 1:
+            rng.shuffle(order)
+        return order
+
+    @abstractmethod
+    def _execute_forward_ones(
+        self,
+        ones_img: torch.Tensor,
+        ray_weight_out: torch.Tensor,
+        cos_sub: torch.Tensor,
+        sin_sub: torch.Tensor,
+    ) -> None:
+        """计算行归一化分母：A(1) -> ray_weight_out。"""
+
+    @abstractmethod
+    def _execute_adjoint_ones(
+        self,
+        sensitivity_out: torch.Tensor,
+        ones_sino: torch.Tensor,
+        cos_sub: torch.Tensor,
+        sin_sub: torch.Tensor,
+    ) -> None:
+        """计算列归一化分母：A^T(1) -> sensitivity_out。"""
+
+    @abstractmethod
+    def _execute_subset_correction(
+        self,
+        image: torch.Tensor,
+        measured_subset: torch.Tensor,
+        inv_ray_weight: torch.Tensor,
+        correction_out: torch.Tensor,
+        cos_sub: torch.Tensor,
+        sin_sub: torch.Tensor,
+    ) -> None:
+        """计算子集修正项：correction_out += A^T(R(b - A(image)))。"""
 
     def reconstruct(self, sinogram: TensorType) -> TensorType:
-        """OS-SART 重建。
-
-        Notes:
-            - 为避免 Python 层逐角度循环，本实现将角度划分为若干子集（Ordered Subsets），
-              每个子集调用一次 Taichi kernel 在 GPU 内完成角度循环，计算修正项：
-                  Δx = C * A^T * R * (b - A(x))  （其中 A 为 Joseph 前向投影离散算子）
-            - 该实现默认用于数值重建（不对迭代过程构建 torch autograd 计算图）。
-        """
-        backend = self.projector.backend
-
-        # 先用 projector 的严格接口做维度校验与规范化
-        sino_t, meta = self.projector._prepare_sinogram_input(sinogram)
-        B = sino_t.shape[0]
-        n_angles = int(self.geometry.n_angles)
+        """执行 OS-SART 重建（当前仅支持 2D 平行束/扇形束，torch backend）。"""
+        if self.projector.backend != "torch":
+            raise NotImplementedError("OS-SART currently supports torch backend only.")
 
         if isinstance(self.geometry, ConeBeamGeometry):
-            recon_shape = (B, 1, *self.geometry.volume_size)
-        else:
-            recon_shape = (B, 1, *self.geometry.img_size_2d)
+            raise NotImplementedError("Cone-beam OS-SART is not implemented yet.")
 
-        is_cone = isinstance(self.geometry, ConeBeamGeometry)
-        if self.n_subsets <= 0:
-            raise ValueError(f"n_subsets must be positive, got {self.n_subsets}.")
-        n_subsets = min(self.n_subsets, n_angles) if n_angles > 0 else 1
+        # 先用 projector 的严格接口做维度校验与规范化：torch, [B,1,A,U]
+        sino_t, meta = self.projector._prepare_sinogram_input(sinogram)
+        device = sino_t.device
+        B = int(sino_t.shape[0])
+        n_angles = int(self.geometry.n_angles)
 
-        if backend == "torch":
-            device = sino_t.device  # 计算统一在 projector.device 上
-            reconstruction = torch.zeros(recon_shape, device=device)
-            sinogram_norm = sino_t.detach()  # torch, [B,1,A,U(,V)]
-        else:
-            reconstruction = np.zeros(recon_shape, dtype=np.float32)
-            sinogram_norm = sino_t.detach().cpu().numpy()
+        recon_shape = (B, 1, *self.geometry.img_size_2d)
+        reconstruction = torch.zeros(recon_shape, device=device)
+        sinogram_norm = sino_t.detach()
 
-        if is_cone or backend != "torch":
-            # 3D ConeBeam 的 SART/OS-SART 非常依赖具体权重/归一化策略；注意！！这里尚未实现
-            pass
-        
-        # ==================== 2D OS-SART (torch backend) ====================
-        is_parallel = isinstance(self.geometry, ParallelBeamGeometry)
-        is_fan = isinstance(self.geometry, FanBeamGeometry)
-        if not (is_parallel or is_fan):
-            raise ValueError(f"Unsupported geometry for OS-SART: {type(self.geometry)}")
-
-        # ---- 预条件（R/C）缓存：与几何+设备+子集划分相关 ----
         img_size = int(self.geometry.img_size_2d[0])
         n_det = int(self.geometry.n_detectors)
         eps = 1e-6
+
+        n_subsets = self._resolve_n_subsets(n_angles)
+
+        # ---- 预条件（R/C）缓存：与几何+设备+子集划分相关 ----
         cache_key = (
             type(self.geometry).__name__,
             str(device),
@@ -5711,7 +5849,7 @@ class SARTReconstructor(IterativeReconstruction):
             int(n_det),
             int(img_size),
             int(n_subsets),
-            str(self.subset_mode),
+            str(self.config.subset_mode),
             float(self.geometry.detector_spacing),
             float(self.geometry.detector_center),
             float(self.geometry.detector_offset),
@@ -5727,25 +5865,7 @@ class SARTReconstructor(IterativeReconstruction):
             subset_inv_ray_weight = cache["subset_inv_ray_weight"]
             subset_inv_sensitivity = cache["subset_inv_sensitivity"]
         else:
-            # 子集索引（放在 GPU 上，避免频繁 H2D）
-            if self.subset_mode == "interleaved":
-                subset_indices = [
-                    torch.arange(i, n_angles, n_subsets, device=device, dtype=torch.long)
-                    for i in range(n_subsets)
-                ]
-            elif self.subset_mode == "contiguous":
-                chunk = (n_angles + n_subsets - 1) // n_subsets
-                subset_indices = []
-                for i in range(n_subsets):
-                    start = i * chunk
-                    end = min((i + 1) * chunk, n_angles)
-                    if start >= end:
-                        continue
-                    subset_indices.append(
-                        torch.arange(start, end, device=device, dtype=torch.long)
-                    )
-            else:
-                raise ValueError(f"Unknown subset_mode: {self.subset_mode!r}")
+            subset_indices = self._build_subset_indices(device, n_angles, n_subsets)
 
             cos_full = self.projector.angles_cos
             sin_full = self.projector.angles_sin
@@ -5754,7 +5874,6 @@ class SARTReconstructor(IterativeReconstruction):
             if sin_full.device != device:
                 sin_full = sin_full.to(device)
 
-            subset_indices = [idx for idx in subset_indices if idx.numel() > 0]
             subset_angles = [
                 (
                     cos_full.index_select(0, idx).contiguous(),
@@ -5763,8 +5882,6 @@ class SARTReconstructor(IterativeReconstruction):
                 for idx in subset_indices
             ]
 
-            # === 预计算 R（行归一化）：inv_ray_weight = 1 / A(1) ===
-            # === 预计算 C（列归一化）：inv_sensitivity = 1 / A^T(1) ===
             ones_img = torch.ones((img_size, img_size), device=device, dtype=torch.float32)
 
             subset_inv_ray_weight = []
@@ -5774,64 +5891,14 @@ class SARTReconstructor(IterativeReconstruction):
                 ray_weight = torch.empty(
                     (int(cos_sub.shape[0]), n_det), device=device, dtype=torch.float32
                 )
-                if is_parallel:
-                    TaichiMainThreadExecutor.execute(
-                        parallel_forward_joseph_kernel,
-                        ones_img,
-                        ray_weight,
-                        cos_sub,
-                        sin_sub,
-                        float(self.geometry.detector_spacing),
-                        float(self.geometry.detector_center),
-                        float(self.geometry.detector_offset),
-                        float(self.geometry.pixel_size),
-                    )
-                else:  # is_fan
-                    TaichiMainThreadExecutor.execute(
-                        fanbeam_forward_joseph_kernel,
-                        ones_img,
-                        ray_weight,
-                        cos_sub,
-                        sin_sub,
-                        float(self.geometry.detector_spacing),
-                        float(self.geometry.detector_center),
-                        float(self.geometry.detector_offset),
-                        float(self.geometry.source_distance),
-                        float(self.geometry.detector_distance),
-                        float(self.geometry.pixel_size),
-                    )
+                self._execute_forward_ones(ones_img, ray_weight, cos_sub, sin_sub)
                 inv_ray = torch.where(ray_weight > eps, 1.0 / ray_weight, 0.0).contiguous()
                 subset_inv_ray_weight.append(inv_ray)
 
                 # 列归一化分母：A^T(1) -> [H,W]
                 sens = torch.zeros((img_size, img_size), device=device, dtype=torch.float32)
                 ones_sino = torch.ones_like(ray_weight)
-                if is_parallel:
-                    TaichiMainThreadExecutor.execute(
-                        parallel_forward_joseph_kernel_grad,
-                        sens,
-                        ones_sino,
-                        cos_sub,
-                        sin_sub,
-                        float(self.geometry.detector_spacing),
-                        float(self.geometry.detector_center),
-                        float(self.geometry.detector_offset),
-                        float(self.geometry.pixel_size),
-                    )
-                else:  # is_fan
-                    TaichiMainThreadExecutor.execute(
-                        fanbeam_forward_joseph_kernel_grad,
-                        sens,
-                        ones_sino,
-                        cos_sub,
-                        sin_sub,
-                        float(self.geometry.detector_spacing),
-                        float(self.geometry.detector_center),
-                        float(self.geometry.detector_offset),
-                        float(self.geometry.source_distance),
-                        float(self.geometry.detector_distance),
-                        float(self.geometry.pixel_size),
-                    )
+                self._execute_adjoint_ones(sens, ones_sino, cos_sub, sin_sub)
                 inv_sens = torch.where(sens > eps, 1.0 / sens, 0.0).contiguous()
                 subset_inv_sensitivity.append(inv_sens)
 
@@ -5849,14 +5916,16 @@ class SARTReconstructor(IterativeReconstruction):
             sino_bau.index_select(1, idx).contiguous() for idx in subset_indices
         ]  # List[[B, S, U]]
 
-        alpha = float(self.relaxation)
-
+        rng = random.Random(self.config.shuffle_seed)
         corr_buffers = [torch.empty_like(reconstruction[b, 0]) for b in range(B)]
 
+        n_subsets_cached = len(subset_indices)
         for iteration in range(self.max_iterations):
-            for s, (idx, (cos_sub, sin_sub)) in enumerate(
-                zip(subset_indices, subset_angles)
-            ):
+            alpha = self._compute_relaxation(iteration)
+
+            subset_order = self._build_subset_order(rng, n_subsets_cached)
+            for s in subset_order:
+                cos_sub, sin_sub = subset_angles[s]
                 meas_bsu = subset_measured[s]
                 inv_ray = subset_inv_ray_weight[s]
                 inv_sens = subset_inv_sensitivity[s]
@@ -5867,38 +5936,10 @@ class SARTReconstructor(IterativeReconstruction):
                     corr = corr_buffers[b]
                     corr.zero_()
 
-                    if is_parallel:
-                        TaichiMainThreadExecutor.execute(
-                            parallel_ossart_subset_correction_kernel,
-                            img,
-                            meas_sub,
-                            inv_ray,
-                            corr,
-                            cos_sub,
-                            sin_sub,
-                            float(self.geometry.detector_spacing),
-                            float(self.geometry.detector_center),
-                            float(self.geometry.detector_offset),
-                            float(self.geometry.pixel_size),
-                        )
-                    else:  # is_fan
-                        TaichiMainThreadExecutor.execute(
-                            fanbeam_ossart_subset_correction_kernel,
-                            img,
-                            meas_sub,
-                            inv_ray,
-                            corr,
-                            cos_sub,
-                            sin_sub,
-                            float(self.geometry.detector_spacing),
-                            float(self.geometry.detector_center),
-                            float(self.geometry.detector_offset),
-                            float(self.geometry.source_distance),
-                            float(self.geometry.detector_distance),
-                            float(self.geometry.pixel_size),
-                        )
+                    self._execute_subset_correction(
+                        img, meas_sub, inv_ray, corr, cos_sub, sin_sub
+                    )
 
-                    # 列归一化（灵敏度图）
                     corr.mul_(inv_sens)
                     reconstruction[b, 0].add_(corr, alpha=alpha)
 
@@ -5912,8 +5953,164 @@ class SARTReconstructor(IterativeReconstruction):
                 print(f"SART converged at iteration {iteration}")
                 break
 
-        recon_t = reconstruction if backend == "torch" else torch.from_numpy(reconstruction)
-        return self.projector._restore_output(recon_t, meta)
+        return self.projector._restore_output(reconstruction, meta)
+
+
+class ParallelBeamSARTReconstructor(SARTReconstructor):
+    """2D 平行束 OS-SART（Joseph A / 手写 A^T）。"""
+
+    def __init__(self, projector: ProjectionOperator, config: OSSARTConfig):
+        super().__init__(projector, config)
+        if not isinstance(self.geometry, ParallelBeamGeometry):
+            raise TypeError(
+                f"ParallelBeamSARTReconstructor requires ParallelBeamGeometry, got {type(self.geometry)}"
+            )
+
+    def _execute_forward_ones(
+        self,
+        ones_img: torch.Tensor,
+        ray_weight_out: torch.Tensor,
+        cos_sub: torch.Tensor,
+        sin_sub: torch.Tensor,
+    ) -> None:
+        TaichiMainThreadExecutor.execute(
+            parallel_forward_joseph_kernel,
+            ones_img,
+            ray_weight_out,
+            cos_sub,
+            sin_sub,
+            float(self.geometry.detector_spacing),
+            float(self.geometry.detector_center),
+            float(self.geometry.detector_offset),
+            float(self.geometry.pixel_size),
+        )
+
+    def _execute_adjoint_ones(
+        self,
+        sensitivity_out: torch.Tensor,
+        ones_sino: torch.Tensor,
+        cos_sub: torch.Tensor,
+        sin_sub: torch.Tensor,
+    ) -> None:
+        TaichiMainThreadExecutor.execute(
+            parallel_forward_joseph_kernel_grad,
+            sensitivity_out,
+            ones_sino,
+            cos_sub,
+            sin_sub,
+            float(self.geometry.detector_spacing),
+            float(self.geometry.detector_center),
+            float(self.geometry.detector_offset),
+            float(self.geometry.pixel_size),
+        )
+
+    def _execute_subset_correction(
+        self,
+        image: torch.Tensor,
+        measured_subset: torch.Tensor,
+        inv_ray_weight: torch.Tensor,
+        correction_out: torch.Tensor,
+        cos_sub: torch.Tensor,
+        sin_sub: torch.Tensor,
+    ) -> None:
+        TaichiMainThreadExecutor.execute(
+            parallel_ossart_subset_correction_kernel,
+            image,
+            measured_subset,
+            inv_ray_weight,
+            correction_out,
+            cos_sub,
+            sin_sub,
+            float(self.geometry.detector_spacing),
+            float(self.geometry.detector_center),
+            float(self.geometry.detector_offset),
+            float(self.geometry.pixel_size),
+        )
+
+
+class FanBeamSARTReconstructor(SARTReconstructor):
+    """2D 扇形束 OS-SART（Joseph A / 手写 A^T）。"""
+
+    def __init__(self, projector: ProjectionOperator, config: OSSARTConfig):
+        super().__init__(projector, config)
+        if not isinstance(self.geometry, FanBeamGeometry):
+            raise TypeError(
+                f"FanBeamSARTReconstructor requires FanBeamGeometry, got {type(self.geometry)}"
+            )
+
+    def _execute_forward_ones(
+        self,
+        ones_img: torch.Tensor,
+        ray_weight_out: torch.Tensor,
+        cos_sub: torch.Tensor,
+        sin_sub: torch.Tensor,
+    ) -> None:
+        TaichiMainThreadExecutor.execute(
+            fanbeam_forward_joseph_kernel,
+            ones_img,
+            ray_weight_out,
+            cos_sub,
+            sin_sub,
+            float(self.geometry.detector_spacing),
+            float(self.geometry.detector_center),
+            float(self.geometry.detector_offset),
+            float(self.geometry.source_distance),
+            float(self.geometry.detector_distance),
+            float(self.geometry.pixel_size),
+        )
+
+    def _execute_adjoint_ones(
+        self,
+        sensitivity_out: torch.Tensor,
+        ones_sino: torch.Tensor,
+        cos_sub: torch.Tensor,
+        sin_sub: torch.Tensor,
+    ) -> None:
+        TaichiMainThreadExecutor.execute(
+            fanbeam_forward_joseph_kernel_grad,
+            sensitivity_out,
+            ones_sino,
+            cos_sub,
+            sin_sub,
+            float(self.geometry.detector_spacing),
+            float(self.geometry.detector_center),
+            float(self.geometry.detector_offset),
+            float(self.geometry.source_distance),
+            float(self.geometry.detector_distance),
+            float(self.geometry.pixel_size),
+        )
+
+    def _execute_subset_correction(
+        self,
+        image: torch.Tensor,
+        measured_subset: torch.Tensor,
+        inv_ray_weight: torch.Tensor,
+        correction_out: torch.Tensor,
+        cos_sub: torch.Tensor,
+        sin_sub: torch.Tensor,
+    ) -> None:
+        TaichiMainThreadExecutor.execute(
+            fanbeam_ossart_subset_correction_kernel,
+            image,
+            measured_subset,
+            inv_ray_weight,
+            correction_out,
+            cos_sub,
+            sin_sub,
+            float(self.geometry.detector_spacing),
+            float(self.geometry.detector_center),
+            float(self.geometry.detector_offset),
+            float(self.geometry.source_distance),
+            float(self.geometry.detector_distance),
+            float(self.geometry.pixel_size),
+        )
+
+
+class ConeBeamSARTReconstructor(SARTReconstructor):
+    """锥束 SART/OS-SART 占位类（暂不实现）。"""
+
+    def reconstruct(self, sinogram: TensorType) -> TensorType:
+        raise NotImplementedError("Cone-beam OS-SART is not implemented yet.")
 
 
 # ==================== Main CT Simulator ====================
@@ -5923,8 +6120,8 @@ class CTSimulator:
     def __init__(
         self,
         geometry: CTGeometry,
-        reconstruction_method: ReconstructionMethod = ReconstructionMethod.FBP,
-        filter_type: FilterType = FilterType.RAMP,
+        *,
+        config: Optional[ReconstructionConfig] = None,
         step_size: float = 0.3,  # 输入：像素/体素单位
         backend: Backend = "torch",
         device: Optional[torch.device] = None,
@@ -5934,12 +6131,12 @@ class CTSimulator:
     ):
         """
         Args:
+            config: 重建配置（如 `FBPConfig` / `FDKConfig` / `OSSARTConfig`）。
             step_size: Ray-marching step length in pixel/voxel units.
                 - Parallel/Fan (Joseph): ignored.
                 - Cone-beam (step): used and internally converted to physical units.
         """
         self.geometry = geometry
-        self.reconstruction_method = reconstruction_method
         self.backend = backend
         self.device = device or (
             torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
@@ -5948,6 +6145,15 @@ class CTSimulator:
         self.ray_mode = ray_mode
         self.inplace = inplace
 
+        if isinstance(config, ReconstructionMethod) or isinstance(config, FilterType):
+            raise TypeError(
+                "CTSimulator no longer accepts `reconstruction_method` / `filter_type` in the constructor. "
+                "Please pass a dataclass config via `config=...`, e.g. `FBPConfig()` / `FDKConfig()` / `OSSARTConfig()`."
+            )
+        if config is None:
+            config = FDKConfig() if isinstance(self.geometry, ConeBeamGeometry) else FBPConfig()
+        self.config = config
+
         if isinstance(self.geometry, ConeBeamGeometry):
             self.step_size_physical = self._convert_step_size_to_physical(step_size)
         else:
@@ -5955,7 +6161,7 @@ class CTSimulator:
 
         self.projector = self._create_projector(self.step_size_physical)
         self.ray_mode = getattr(self.projector, "ray_mode", self.ray_mode)
-        self.reconstructor = self._create_reconstructor(filter_type)
+        self.reconstructor = self._create_reconstructor(self.config)
         self.timing = {}
 
     def _convert_step_size_to_physical(self, step_size: float) -> float:
@@ -6005,30 +6211,30 @@ class CTSimulator:
         else:
             raise ValueError(f"Unsupported geometry type: {type(self.geometry)}")
 
-    def _create_reconstructor(self, filter_type: FilterType) -> ReconstructionAlgorithm:
-        """创建重建器"""
-        if self.reconstruction_method == ReconstructionMethod.FBP:
+    def _create_reconstructor(self, config: ReconstructionConfig) -> ReconstructionAlgorithm:
+        """创建重建器。"""
+        if isinstance(config, FBPConfig):
             if isinstance(self.geometry, ConeBeamGeometry):
                 raise ValueError(
-                    "FBP is not compatible with cone-beam geometry. Use FDK instead."
+                    "FBP is not compatible with cone-beam geometry. Use `FDKConfig()` instead."
                 )
-            return FBPReconstructor(self.projector, filter_type)
+            return FBPReconstructor(self.projector, config.filter_type)
 
-        elif self.reconstruction_method == ReconstructionMethod.FDK:
+        if isinstance(config, FDKConfig):
             if not isinstance(self.geometry, ConeBeamGeometry):
                 raise ValueError("FDK is only compatible with cone-beam geometry")
-            return FDKReconstructor(self.projector, filter_type)
+            return FDKReconstructor(self.projector, config.filter_type)
 
-        elif self.reconstruction_method == ReconstructionMethod.SART:
-            return SARTReconstructor(self.projector, max_iterations=100)
+        if isinstance(config, OSSARTConfig):
+            if isinstance(self.geometry, ConeBeamGeometry):
+                raise NotImplementedError("Cone-beam OS-SART is not implemented yet.")
+            if isinstance(self.geometry, ParallelBeamGeometry):
+                return ParallelBeamSARTReconstructor(self.projector, config)
+            if isinstance(self.geometry, FanBeamGeometry):
+                return FanBeamSARTReconstructor(self.projector, config)
+            raise ValueError(f"Unsupported geometry for OS-SART: {type(self.geometry)}")
 
-        elif self.reconstruction_method == ReconstructionMethod.OSEM:
-            raise NotImplementedError("OSEM not yet implemented")
-
-        else:
-            raise ValueError(
-                f"Unknown reconstruction method: {self.reconstruction_method}"
-            )
+        raise ValueError(f"Unknown reconstruction config type: {type(config)}")
 
     def forward_project(self, image: TensorType) -> TensorType:
         """前向投影（可选梯度）"""
@@ -6097,6 +6303,10 @@ __all__ = [
     "GeometryType",
     "ReconstructionMethod",
     "FilterType",
+    "ReconstructionConfig",
+    "FBPConfig",
+    "FDKConfig",
+    "OSSARTConfig",
     "ParallelBeamGeometry",
     "FanBeamGeometry",
     "ConeBeamGeometry",
@@ -6106,6 +6316,9 @@ __all__ = [
     "FBPReconstructor",
     "FDKReconstructor",
     "SARTReconstructor",
+    "ParallelBeamSARTReconstructor",
+    "FanBeamSARTReconstructor",
+    "ConeBeamSARTReconstructor",
     "CTSimulator",
     "ParallelBeamFilter",
     "TensorUtils",

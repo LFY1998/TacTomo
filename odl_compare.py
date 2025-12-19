@@ -173,8 +173,7 @@ def test_odl_vs_ctsim_complete():
 
     simulator = cts.CTSimulator(
         geometry=geometry,
-        reconstruction_method=cts.ReconstructionMethod.FBP,
-        filter_type=cts.FilterType.RAMP,
+        config=cts.FBPConfig(filter_type=cts.FilterType.RAMP),
         backend='torch',
         step_size=0.4,
         ray_mode='joseph'

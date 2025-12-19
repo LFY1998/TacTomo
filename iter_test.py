@@ -1,6 +1,7 @@
 import matplotlib
 import numpy as np
 import torch
+import matplotlib
 import matplotlib.pyplot as plt
 import matplotlib.font_manager as fm
 from pathlib import Path
@@ -17,18 +18,16 @@ class IterativeReconstructionAnalyzer:
 
     def __init__(self,
                  geometry,
-                 reconstruction_method,
-                 filter_type,
+                 config,
                  step_size: float = 0.3,
                  device: str = 'cuda'):
         self.geometry = geometry
         self.device = torch.device(device if torch.cuda.is_available() else 'cpu')
 
-        from Simulator_copy import CTSimulator  # 替换为你的实际模块
+        from Simulator import CTSimulator  # 替换为你的实际模块
         self.simulator = CTSimulator(
             geometry=geometry,
-            reconstruction_method=reconstruction_method,
-            filter_type=filter_type,
+            config=config,
             step_size=step_size,
             backend='torch',
             device=self.device,
@@ -270,7 +269,7 @@ class IterativeReconstructionAnalyzer:
 
 def main():
     """主函数 (改进版)"""
-    from Simulator_copy import FanBeamGeometry, ReconstructionMethod, FilterType  # 替换实际路径
+    from Simulator import FanBeamGeometry, FilterType, FBPConfig  # 替换实际路径
 
     # 1. 加载数据
     phantom_path = r'J:/MAR Data/Train/Image/Target/body3/target_2500.npy'
@@ -289,8 +288,7 @@ def main():
     # 3. 创建分析器
     analyzer = IterativeReconstructionAnalyzer(
         geometry=geometry,
-        reconstruction_method=ReconstructionMethod.FBP,
-        filter_type=FilterType.RAMP,
+        config=FBPConfig(filter_type=FilterType.RAMP),
         step_size=0.3,
         device='cuda'
     )

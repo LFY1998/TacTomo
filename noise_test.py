@@ -14,22 +14,29 @@ plt.rcParams['axes.unicode_minus'] = False
 from Simulator import (
     CTSimulator,
     FanBeamGeometry,
-    ReconstructionMethod,
-    FilterType, ParallelBeamGeometry
+    FilterType,
+    ParallelBeamGeometry,
+    ReconstructionConfig,
+    FBPConfig,
 )
 
 
 class GaussianNoiseReconstructionAnalyzer:
     """Gaussian Noise Reconstruction Analyzer"""
 
-    def __init__(self, geometry, reconstruction_method, filter_type, step_size=0.3, device='cuda'):
+    def __init__(
+        self,
+        geometry,
+        config: ReconstructionConfig,
+        step_size: float = 0.3,
+        device: str = "cuda",
+    ):
         """
         Initialize analyzer
 
         Args:
             geometry: CT geometry configuration
-            reconstruction_method: Reconstruction method
-            filter_type: Filter type
+            config: Reconstruction config (e.g. FBPConfig/FDKConfig/OSSARTConfig)
             step_size: Ray tracing step size
             device: Computation device
         """
@@ -39,8 +46,7 @@ class GaussianNoiseReconstructionAnalyzer:
         # Create CT simulator
         self.simulator = CTSimulator(
             geometry=geometry,
-            reconstruction_method=reconstruction_method,
-            filter_type=filter_type,
+            config=config,
             step_size=step_size,
             backend='torch',
             device=self.device,
@@ -399,8 +405,7 @@ def main():
     # 2. Create analyzer
     analyzer = GaussianNoiseReconstructionAnalyzer(
         geometry=geometry,
-        reconstruction_method=ReconstructionMethod.FBP,
-        filter_type=FilterType.RAMP,
+        config=FBPConfig(filter_type=FilterType.RAMP),
         step_size=0.3,
         device='cuda'
     )

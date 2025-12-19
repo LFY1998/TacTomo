@@ -17,7 +17,8 @@ from torch.autograd import set_multithreading_enabled
 
 from Simulator import (
     ParallelBeamGeometry, FanBeamGeometry, ConeBeamGeometry,
-    CTSimulator, ReconstructionMethod, FilterType, TaichiFieldManager
+    CTSimulator, TaichiFieldManager,
+    FBPConfig, FDKConfig, OSSARTConfig,
 )
 
 
@@ -98,9 +99,7 @@ def test_parallel_beam_no_grad():
 
     simulator = CTSimulator(
         geometry=geometry,
-        # reconstruction_method=ReconstructionMethod.FBP,
-        reconstruction_method=ReconstructionMethod.SART,
-        filter_type=FilterType.RAMP,
+        config=OSSARTConfig(),
         backend="torch",
         device=torch.device("cuda" if torch.cuda.is_available() else "cpu"),
         grad_enabled=False,  # ✓ 无梯度模式
@@ -154,16 +153,21 @@ def test_fanbeam_no_grad():
         pixel_size=0.08203125,
         source_distance=200,
         detector_distance=200,
-        angle_range=(0, 2*np.pi),
+        angle_range=(0, 3*np.pi/2),
         unit="mm",
         detector_offset=0,
     )
-
+    cfg = OSSARTConfig()
+    cfg.adaptive_subset_size = True
+    cfg.max_iterations = 70
+    cfg.shuffle_subsets = True
+    cfg.relaxation = 2 
+    cfg.relaxation_decay = 0.999
+    cfg.relaxation_min = 0.5
+    cfg.n_subsets = 15
     simulator = CTSimulator(
         geometry=geometry,
-        # reconstruction_method=ReconstructionMethod.FBP,
-        reconstruction_method= ReconstructionMethod.SART,
-        filter_type=FilterType.RAMP,
+        config=cfg,
         backend='torch',
         grad_enabled=False,
         ray_mode='joseph'
@@ -221,7 +225,7 @@ def test_conebeam_fdk_no_grad():
 
     simulator = CTSimulator(
         geometry=geometry,
-        reconstruction_method=ReconstructionMethod.FDK,
+        config=FDKConfig(),
         backend='torch',
         grad_enabled=False,
         ray_mode='joseph'
@@ -297,7 +301,7 @@ def test_autograd_parallel():
 
     simulator = CTSimulator(
         geometry=geometry,
-        reconstruction_method=ReconstructionMethod.FBP,
+        config=FBPConfig(),
         backend='torch',
         grad_enabled=True  # ✓ 启用梯度
     )
@@ -398,7 +402,7 @@ def test_learned_reconstruction():
 
     simulator = CTSimulator(
         geometry=geometry,
-        reconstruction_method=ReconstructionMethod.FBP,
+        config=FBPConfig(),
         backend='torch',
         grad_enabled=True  # ✓ 启用梯度
     )
@@ -488,7 +492,7 @@ def test_performance_comparison():
     print("\n[1] No-Gradient Mode:")
     simulator_no_grad = CTSimulator(
         geometry=geometry,
-        reconstruction_method=ReconstructionMethod.FBP,
+        config=FBPConfig(),
         backend='torch',
         grad_enabled=False
     )
@@ -507,7 +511,7 @@ def test_performance_comparison():
     print("\n[2] Gradient Mode:")
     simulator_grad = CTSimulator(
         geometry=geometry,
-        reconstruction_method=ReconstructionMethod.FBP,
+        config=FBPConfig(),
         backend='torch',
         grad_enabled=True
     )
@@ -614,6 +618,6 @@ if __name__ == "__main__":
     #         print(f"Available tests: {', '.join(tests.keys())}")
     # else:
     #     run_all_tests()
-    test_parallel_beam_no_grad()
+    # test_parallel_beam_no_grad()
     test_fanbeam_no_grad()
     # test_conebeam_fdk_no_grad()

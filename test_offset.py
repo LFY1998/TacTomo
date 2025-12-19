@@ -101,7 +101,7 @@ def test_fanbeam_offset_artifact():
     phantom = create_phantom(img_size, type="dot")
 
     # 3. 创建仿真器
-    sim_true = CTSimulator(geo_true, ReconstructionMethod.FBP, backend="torch")
+    sim_true = CTSimulator(geo_true, config=FBPConfig(), backend="torch")
 
     # 4. 前向投影 (生成带偏移的 Sinogram)
     print("-> 正在生成投影数据 (Geometry with Offset)...")
@@ -175,7 +175,7 @@ def test_conebeam_fdk_offset():
     volume[0, 0][mask] = 1.0
 
     # 仿真器
-    sim = CTSimulator(geo, ReconstructionMethod.FDK, backend="torch")
+    sim = CTSimulator(geo, config=FDKConfig(), backend="torch")
 
     # 运行
     print("-> 运行 3D FDK 前向投影...")
