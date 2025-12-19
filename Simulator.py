@@ -1654,6 +1654,7 @@ def parallel_forward_joseph_kernel_grad(
 def parallel_ossart_subset_correction_kernel(
     image: ti.types.ndarray(dtype=ti.f32, ndim=2),
     sinogram_measured: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    inv_ray_weight: ti.types.ndarray(dtype=ti.f32, ndim=2),
     image_correction: ti.types.ndarray(dtype=ti.f32, ndim=2),
     cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
     sin_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
@@ -1662,7 +1663,12 @@ def parallel_ossart_subset_correction_kernel(
     det_offset: ti.f32,
     pixel_size: ti.f32,
 ):
-    """OS-SART 子集修正项：image_correction += A^T (b - A(image))（子集角度）。"""
+    """OS-SART 子集修正项（含行归一化 R）：
+
+    image_correction += A^T ( R (b - A(image)) )
+
+    其中 R_i = 1 / A(1)_i，A 为 Joseph 离散前向算子。
+    """
     # ti.loop_config(block_dim=256)
     for angle_idx, det_idx in ti.ndrange(
         sinogram_measured.shape[0], sinogram_measured.shape[1]
@@ -1701,7 +1707,9 @@ def parallel_ossart_subset_correction_kernel(
         pred = joseph_integrate_2d(
             image, pixel_size, center, start_x, start_y, dir_x, dir_y, t_min, t_max
         )
-        err = sinogram_measured[angle_idx, det_idx] - pred
+        err = (sinogram_measured[angle_idx, det_idx] - pred) * inv_ray_weight[
+            angle_idx, det_idx
+        ]
         if ti.abs(err) > 1e-12:
             joseph_splat_2d(
                 image_correction,
@@ -1934,6 +1942,7 @@ def fanbeam_forward_joseph_kernel_grad(
 def fanbeam_ossart_subset_correction_kernel(
     image: ti.types.ndarray(dtype=ti.f32, ndim=2),
     sinogram_measured: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    inv_ray_weight: ti.types.ndarray(dtype=ti.f32, ndim=2),
     image_correction: ti.types.ndarray(dtype=ti.f32, ndim=2),
     cos_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
     sin_angles: ti.types.ndarray(dtype=ti.f32, ndim=1),
@@ -1944,7 +1953,12 @@ def fanbeam_ossart_subset_correction_kernel(
     detector_dist: ti.f32,
     pixel_size: ti.f32,
 ):
-    """OS-SART 子集修正项：image_correction += A^T (b - A(image))（子集角度，扇形束）。"""
+    """OS-SART 子集修正项（含行归一化 R，扇形束）：
+
+    image_correction += A^T ( R (b - A(image)) )
+
+    其中 R_i = 1 / A(1)_i，A 为 Joseph 离散前向算子。
+    """
     # ti.loop_config(block_dim=256)
     for angle_idx, det_idx in ti.ndrange(
         sinogram_measured.shape[0], sinogram_measured.shape[1]
@@ -1993,7 +2007,9 @@ def fanbeam_ossart_subset_correction_kernel(
         pred = joseph_integrate_2d(
             image, pixel_size, center, source_x, source_y, dir_x, dir_y, t_min, t_max
         )
-        err = sinogram_measured[angle_idx, det_idx] - pred
+        err = (sinogram_measured[angle_idx, det_idx] - pred) * inv_ray_weight[
+            angle_idx, det_idx
+        ]
         if ti.abs(err) > 1e-12:
             joseph_splat_2d(
                 image_correction,
@@ -5617,7 +5633,14 @@ class IterativeReconstruction(ReconstructionAlgorithm):
 
 
 class SARTReconstructor(IterativeReconstruction):
-    """OS-SART 重建器（Ordered Subsets SART，2D 平行束/扇形束）。"""
+    """OS-SART 重建器（Ordered Subsets SART，2D 平行束/扇形束）。
+
+    本实现遵循标准预条件形式：
+        x <- x + λ * C * A^T * R * (b - A x)
+    - R：行归一化（每条射线除以 A(1)）
+    - C：列归一化/灵敏度图（每个像素除以 A^T(1)）
+    其中 A 为 Joseph 离散前向算子；A^T 由对应的伴随核实现。
+    """
 
     def __init__(
         self,
@@ -5639,7 +5662,7 @@ class SARTReconstructor(IterativeReconstruction):
         Notes:
             - 为避免 Python 层逐角度循环，本实现将角度划分为若干子集（Ordered Subsets），
               每个子集调用一次 Taichi kernel 在 GPU 内完成角度循环，计算修正项：
-                  Δx = A^T (b - A(x))  （其中 A 为 Joseph 前向投影离散算子）
+                  Δx = C * A^T * R * (b - A(x))  （其中 A 为 Joseph 前向投影离散算子）
             - 该实现默认用于数值重建（不对迭代过程构建 torch autograd 计算图）。
         """
         backend = self.projector.backend
@@ -5660,7 +5683,7 @@ class SARTReconstructor(IterativeReconstruction):
         n_subsets = min(self.n_subsets, n_angles) if n_angles > 0 else 1
 
         if backend == "torch":
-            device = meta["device"]
+            device = sino_t.device  # 计算统一在 projector.device 上
             reconstruction = torch.zeros(recon_shape, device=device)
             sinogram_norm = sino_t.detach()  # torch, [B,1,A,U(,V)]
         else:
@@ -5691,54 +5714,161 @@ class SARTReconstructor(IterativeReconstruction):
 
         # ==================== 2D OS-SART (torch backend) ====================
 
-        # 子集索引（放在 GPU 上，避免频繁 H2D）
-        if self.subset_mode == "interleaved":
-            subset_indices = [
-                torch.arange(i, n_angles, n_subsets, device=device, dtype=torch.long)
-                for i in range(n_subsets)
-            ]
-        elif self.subset_mode == "contiguous":
-            chunk = (n_angles + n_subsets - 1) // n_subsets
-            subset_indices = []
-            for i in range(n_subsets):
-                start = i * chunk
-                end = min((i + 1) * chunk, n_angles)
-                if start >= end:
-                    continue
-                subset_indices.append(
-                    torch.arange(start, end, device=device, dtype=torch.long)
-                )
+        is_parallel = isinstance(self.geometry, ParallelBeamGeometry)
+        is_fan = isinstance(self.geometry, FanBeamGeometry)
+        if not (is_parallel or is_fan):
+            raise ValueError(f"Unsupported geometry for OS-SART: {type(self.geometry)}")
+
+        # ---- 预条件（R/C）缓存：与几何+设备+子集划分相关 ----
+        img_size = int(self.geometry.img_size_2d[0])
+        n_det = int(self.geometry.n_detectors)
+        eps = 1e-6
+        cache_key = (
+            type(self.geometry).__name__,
+            str(device),
+            int(n_angles),
+            int(n_det),
+            int(img_size),
+            int(n_subsets),
+            str(self.subset_mode),
+            float(self.geometry.detector_spacing),
+            float(self.geometry.detector_center),
+            float(self.geometry.detector_offset),
+            float(self.geometry.pixel_size),
+            float(getattr(self.geometry, "source_distance", 0.0)),
+            float(getattr(self.geometry, "detector_distance", 0.0)),
+        )
+
+        cache = getattr(self, "_ossart_cache", None)
+        if cache is not None and cache.get("key") == cache_key:
+            subset_indices = cache["subset_indices"]
+            subset_angles = cache["subset_angles"]
+            subset_inv_ray_weight = cache["subset_inv_ray_weight"]
+            subset_inv_sensitivity = cache["subset_inv_sensitivity"]
         else:
-            raise ValueError(f"Unknown subset_mode: {self.subset_mode!r}")
+            # 子集索引（放在 GPU 上，避免频繁 H2D）
+            if self.subset_mode == "interleaved":
+                subset_indices = [
+                    torch.arange(i, n_angles, n_subsets, device=device, dtype=torch.long)
+                    for i in range(n_subsets)
+                ]
+            elif self.subset_mode == "contiguous":
+                chunk = (n_angles + n_subsets - 1) // n_subsets
+                subset_indices = []
+                for i in range(n_subsets):
+                    start = i * chunk
+                    end = min((i + 1) * chunk, n_angles)
+                    if start >= end:
+                        continue
+                    subset_indices.append(
+                        torch.arange(start, end, device=device, dtype=torch.long)
+                    )
+            else:
+                raise ValueError(f"Unknown subset_mode: {self.subset_mode!r}")
 
-        cos_full = self.projector.angles_cos
-        sin_full = self.projector.angles_sin
-        if cos_full.device != device:
-            cos_full = cos_full.to(device)
-        if sin_full.device != device:
-            sin_full = sin_full.to(device)
+            cos_full = self.projector.angles_cos
+            sin_full = self.projector.angles_sin
+            if cos_full.device != device:
+                cos_full = cos_full.to(device)
+            if sin_full.device != device:
+                sin_full = sin_full.to(device)
 
-        # 预取子集角度（避免每次迭代重复 gather）
-        subset_angles = [
-            (
-                cos_full.index_select(0, idx).contiguous(),
-                sin_full.index_select(0, idx).contiguous(),
-            )
-            for idx in subset_indices
-            if idx.numel() > 0
-        ]
-        subset_indices = [idx for idx in subset_indices if idx.numel() > 0]
+            subset_indices = [idx for idx in subset_indices if idx.numel() > 0]
+            subset_angles = [
+                (
+                    cos_full.index_select(0, idx).contiguous(),
+                    sin_full.index_select(0, idx).contiguous(),
+                )
+                for idx in subset_indices
+            ]
+
+            # === 预计算 R（行归一化）：inv_ray_weight = 1 / A(1) ===
+            # === 预计算 C（列归一化）：inv_sensitivity = 1 / A^T(1) ===
+            ones_img = torch.ones((img_size, img_size), device=device, dtype=torch.float32)
+
+            subset_inv_ray_weight = []
+            subset_inv_sensitivity = []
+            for cos_sub, sin_sub in subset_angles:
+                # 行归一化分母：A(1) -> [S,U]
+                ray_weight = torch.empty(
+                    (int(cos_sub.shape[0]), n_det), device=device, dtype=torch.float32
+                )
+                if is_parallel:
+                    TaichiMainThreadExecutor.execute(
+                        parallel_forward_joseph_kernel,
+                        ones_img,
+                        ray_weight,
+                        cos_sub,
+                        sin_sub,
+                        float(self.geometry.detector_spacing),
+                        float(self.geometry.detector_center),
+                        float(self.geometry.detector_offset),
+                        float(self.geometry.pixel_size),
+                    )
+                else:  # is_fan
+                    TaichiMainThreadExecutor.execute(
+                        fanbeam_forward_joseph_kernel,
+                        ones_img,
+                        ray_weight,
+                        cos_sub,
+                        sin_sub,
+                        float(self.geometry.detector_spacing),
+                        float(self.geometry.detector_center),
+                        float(self.geometry.detector_offset),
+                        float(self.geometry.source_distance),
+                        float(self.geometry.detector_distance),
+                        float(self.geometry.pixel_size),
+                    )
+                inv_ray = torch.where(ray_weight > eps, 1.0 / ray_weight, 0.0).contiguous()
+                subset_inv_ray_weight.append(inv_ray)
+
+                # 列归一化分母：A^T(1) -> [H,W]
+                sens = torch.zeros((img_size, img_size), device=device, dtype=torch.float32)
+                ones_sino = torch.ones_like(ray_weight)
+                if is_parallel:
+                    TaichiMainThreadExecutor.execute(
+                        parallel_forward_joseph_kernel_grad,
+                        sens,
+                        ones_sino,
+                        cos_sub,
+                        sin_sub,
+                        float(self.geometry.detector_spacing),
+                        float(self.geometry.detector_center),
+                        float(self.geometry.detector_offset),
+                        float(self.geometry.pixel_size),
+                    )
+                else:  # is_fan
+                    TaichiMainThreadExecutor.execute(
+                        fanbeam_forward_joseph_kernel_grad,
+                        sens,
+                        ones_sino,
+                        cos_sub,
+                        sin_sub,
+                        float(self.geometry.detector_spacing),
+                        float(self.geometry.detector_center),
+                        float(self.geometry.detector_offset),
+                        float(self.geometry.source_distance),
+                        float(self.geometry.detector_distance),
+                        float(self.geometry.pixel_size),
+                    )
+                inv_sens = torch.where(sens > eps, 1.0 / sens, 0.0).contiguous()
+                subset_inv_sensitivity.append(inv_sens)
+
+            self._ossart_cache = {
+                "key": cache_key,
+                "subset_indices": subset_indices,
+                "subset_angles": subset_angles,
+                "subset_inv_ray_weight": subset_inv_ray_weight,
+                "subset_inv_sensitivity": subset_inv_sensitivity,
+            }
+
+        # 当前输入 sinogram 的子集视图（每次 reconstruct 都不同，不能缓存）
         sino_bau = sino_t[:, 0]  # [B, A, U]
         subset_measured = [
             sino_bau.index_select(1, idx).contiguous() for idx in subset_indices
         ]  # List[[B, S, U]]
 
-        alpha = float(self.relaxation) / max(float(n_angles), 1.0)
-
-        is_parallel = isinstance(self.geometry, ParallelBeamGeometry)
-        is_fan = isinstance(self.geometry, FanBeamGeometry)
-        if not (is_parallel or is_fan):
-            raise ValueError(f"Unsupported geometry for OS-SART: {type(self.geometry)}")
+        alpha = float(self.relaxation)
 
         corr_buffers = [torch.empty_like(reconstruction[b, 0]) for b in range(B)]
 
@@ -5747,6 +5877,8 @@ class SARTReconstructor(IterativeReconstruction):
                 zip(subset_indices, subset_angles)
             ):
                 meas_bsu = subset_measured[s]
+                inv_ray = subset_inv_ray_weight[s]
+                inv_sens = subset_inv_sensitivity[s]
 
                 for b in range(B):
                     img = reconstruction[b, 0]
@@ -5759,6 +5891,7 @@ class SARTReconstructor(IterativeReconstruction):
                             parallel_ossart_subset_correction_kernel,
                             img,
                             meas_sub,
+                            inv_ray,
                             corr,
                             cos_sub,
                             sin_sub,
@@ -5772,6 +5905,7 @@ class SARTReconstructor(IterativeReconstruction):
                             fanbeam_ossart_subset_correction_kernel,
                             img,
                             meas_sub,
+                            inv_ray,
                             corr,
                             cos_sub,
                             sin_sub,
@@ -5783,6 +5917,8 @@ class SARTReconstructor(IterativeReconstruction):
                             float(self.geometry.pixel_size),
                         )
 
+                    # 列归一化（灵敏度图）
+                    corr.mul_(inv_sens)
                     reconstruction[b, 0].add_(corr, alpha=alpha)
 
             fidelity = self._compute_data_fidelity(reconstruction, sinogram_norm)
@@ -5903,7 +6039,7 @@ class CTSimulator:
             return FDKReconstructor(self.projector, filter_type)
 
         elif self.reconstruction_method == ReconstructionMethod.SART:
-            return SARTReconstructor(self.projector)
+            return SARTReconstructor(self.projector, max_iterations=100)
 
         elif self.reconstruction_method == ReconstructionMethod.OSEM:
             raise NotImplementedError("OSEM not yet implemented")
