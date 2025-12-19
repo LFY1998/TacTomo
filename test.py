@@ -98,13 +98,14 @@ def test_parallel_beam_no_grad():
 
     simulator = CTSimulator(
         geometry=geometry,
-        reconstruction_method=ReconstructionMethod.FBP,
+        # reconstruction_method=ReconstructionMethod.FBP,
+        reconstruction_method=ReconstructionMethod.SART,
         filter_type=FilterType.RAMP,
-        backend='torch',
-        device=torch.device('cuda' if torch.cuda.is_available() else 'cpu'),
+        backend="torch",
+        device=torch.device("cuda" if torch.cuda.is_available() else "cpu"),
         grad_enabled=False,  # ✓ 无梯度模式
         step_size=0.5,
-        ray_mode='joseph'
+        ray_mode="joseph",
     )
 
     # phantom = create_shepp_logan(512)
@@ -613,6 +614,6 @@ if __name__ == "__main__":
     #         print(f"Available tests: {', '.join(tests.keys())}")
     # else:
     #     run_all_tests()
-    # test_parallel_beam_no_grad()
+    test_parallel_beam_no_grad()
     test_fanbeam_no_grad()
     # test_conebeam_fdk_no_grad()

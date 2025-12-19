@@ -5613,7 +5613,7 @@ class IterativeReconstruction(ReconstructionAlgorithm):
         self,
         projector: ProjectionOperator,
         max_iterations: int = 50,
-        tolerance: float = 1e-6,
+        tolerance: float = 1e-7,
     ):
         super().__init__(projector)
         self.max_iterations = max_iterations
@@ -5647,7 +5647,7 @@ class SARTReconstructor(IterativeReconstruction):
         projector: ProjectionOperator,
         max_iterations: int = 50,
         relaxation: float = 1.0,
-        n_subsets: int = 10,
+        n_subsets: int = 20,
         subset_mode: Literal["interleaved", "contiguous"] = "interleaved",
     ):
         super().__init__(projector, max_iterations)
@@ -5690,30 +5690,11 @@ class SARTReconstructor(IterativeReconstruction):
             reconstruction = np.zeros(recon_shape, dtype=np.float32)
             sinogram_norm = sino_t.detach().cpu().numpy()
 
-        # 3D ConeBeam 的 SART/OS-SART 非常依赖具体权重/归一化策略；这里保持为全角度批量更新的保守实现。
         if is_cone or backend != "torch":
-            for iteration in range(self.max_iterations):
-                forward_proj = self.projector.forward(reconstruction)
-                error = sinogram_norm - forward_proj
-                correction = self.projector.backward_project(error)
-                reconstruction += self.relaxation * correction / max(float(n_angles), 1.0)
-
-                fidelity = self._compute_data_fidelity(reconstruction, sinogram_norm)
-                self.convergence_history.append(fidelity)
-                if (
-                    iteration > 0
-                    and abs(self.convergence_history[-2] - fidelity) < self.tolerance
-                ):
-                    print(f"SART converged at iteration {iteration}")
-                    break
-
-            recon_t = (
-                reconstruction if backend == "torch" else torch.from_numpy(reconstruction)
-            )
-            return self.projector._restore_output(recon_t, meta)
-
+            # 3D ConeBeam 的 SART/OS-SART 非常依赖具体权重/归一化策略；注意！！这里尚未实现
+            pass
+        
         # ==================== 2D OS-SART (torch backend) ====================
-
         is_parallel = isinstance(self.geometry, ParallelBeamGeometry)
         is_fan = isinstance(self.geometry, FanBeamGeometry)
         if not (is_parallel or is_fan):
