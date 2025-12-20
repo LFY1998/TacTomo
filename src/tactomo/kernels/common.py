@@ -11,94 +11,75 @@ ensure_taichi_initialized()
 
 @ti.func
 def bilinear_interpolate_linear(image: ti.template(), x: ti.f32, y: ti.f32) -> ti.f32:
-    """
-    标准双线性插值 (Linear Interpolation)：
-    直接使用坐标小数部分作为权重，物理意义更明确，符合 Radon 变换特性。
-    """
+    """标准双线性插值（去除了 Smoothstep 平滑）"""
     height, width = image.shape[0], image.shape[1]
 
-    # === 1. NaN/Inf 清洗 ===
-    if not (x > -1e10 and x < 1e10): x = 0.0
-    if not (y > -1e10 and y < 1e10): y = 0.0
+    # 1. 限制输入范围，防止索引越界
+    # 减去 1.001 是为了确保 x0 + 1 最大为 width - 1
+    x = ti.max(0.0, ti.min(ti.f32(width - 1.001), x))
+    y = ti.max(0.0, ti.min(ti.f32(height - 1.001), y))
 
-    # === 2. 计算基础整数索引 ===
-    x0_f = ti.floor(x)
-    y0_f = ti.floor(y)
-    x0 = int(x0_f)
-    y0 = int(y0_f)
+    # 2. 确定左上角像素坐标
+    x0 = int(ti.floor(x))
+    y0 = int(ti.floor(y))
 
-    # === 3. 计算权重 (标准线性) ===
-    # fx, fy 范围在 [0, 1)
-    fx = x - x0_f
-    fy = y - y0_f
-    
-    # 【关键修改】这里不再使用 fx*fx*(3-2fx)，而是直接用线性距离
-    w00 = (1.0 - fx) * (1.0 - fy)
-    w10 = fx * (1.0 - fy)
-    w01 = (1.0 - fx) * fy
-    w11 = fx * fy
+    # 3. 计算线性插值权重（小数部分）
+    fx = x - x0
+    fy = y - y0
 
-    # === 4. 安全采样 (Safe Gather) ===
-    val = 0.0
+    # 4. 获取相邻的四个像素值
+    v00 = image[y0, x0]
+    v10 = image[y0, x0 + 1]
+    v01 = image[y0 + 1, x0]
+    v11 = image[y0 + 1, x0 + 1]
 
-    if x0 >= 0 and x0 < width and y0 >= 0 and y0 < height:
-        val += image[y0, x0] * w00
-        
-    if (x0 + 1) >= 0 and (x0 + 1) < width and y0 >= 0 and y0 < height:
-        val += image[y0, x0 + 1] * w10
-        
-    if x0 >= 0 and x0 < width and (y0 + 1) >= 0 and (y0 + 1) < height:
-        val += image[y0 + 1, x0] * w01
-        
-    if (x0 + 1) >= 0 and (x0 + 1) < width and (y0 + 1) >= 0 and (y0 + 1) < height:
-        val += image[y0 + 1, x0 + 1] * w11
+    # 5. 执行两次水平线性插值，然后再执行一次垂直线性插值
+    # 或者直接展开为标准双线性公式
+    v0 = v00 * (1.0 - fx) + v10 * fx
+    v1 = v01 * (1.0 - fx) + v11 * fx
 
-    return val
+    return v0 * (1.0 - fy) + v1 * fy
 
 
 @ti.func
-def bilinear_splat_linear(
-    image_grad: ti.template(), x: ti.f32, y: ti.f32, val: ti.f32
-) -> None:
+def bilinear_splat_linear(grad_grid: ti.template(), x: ti.f32, y: ti.f32, v: ti.f32):
     """
-    bilinear_interpolate_linear 的伴随算子 (Splat)：
-    将梯度按完全相同的线性权重散射回 image_grad。
+    双线性插值的伴随算子 (Splat)
+    :param grad_grid: 要累加梯度的网格 (通常是 image.grad)
+    :param x: 采样坐标 x
+    :param y: 采样坐标 y
+    :param v: 要传入的梯度值或属性值 (incoming gradient)
     """
-    height, width = image_grad.shape[0], image_grad.shape[1]
+    height, width = grad_grid.shape[0], grad_grid.shape[1]
 
-    # === 1. NaN/Inf 清洗 ===
-    if not (x > -1e10 and x < 1e10): x = 0.0
-    if not (y > -1e10 and y < 1e10): y = 0.0
+    # 1. 范围限制（必须与 Forward 过程完全一致，保证 fx/fy 计算相同）
+    x = ti.max(0.0, ti.min(ti.f32(width - 1.001), x))
+    y = ti.max(0.0, ti.min(ti.f32(height - 1.001), y))
 
-    # === 2. 计算基础整数索引 ===
-    x0_f = ti.floor(x)
-    y0_f = ti.floor(y)
-    x0 = int(x0_f)
-    y0 = int(y0_f)
+    # 2. 确定左上角索引
+    x0 = int(ti.floor(x))
+    y0 = int(ti.floor(y))
 
-    # === 3. 计算权重 (标准线性) ===
-    # 必须与前向完全一致，保证共轭性
-    fx = x - x0_f
-    fy = y - y0_f
-    
-    w00 = (1.0 - fx) * (1.0 - fy)
-    w10 = fx * (1.0 - fy)
-    w01 = (1.0 - fx) * fy
-    w11 = fx * fy
+    # 3. 计算线性权重 (无 smoothstep)
+    fx = x - x0
+    fy = y - y0
 
-    # === 4. 安全散射 (Safe Scatter / Atomic Add) ===
-    
-    if x0 >= 0 and x0 < width and y0 >= 0 and y0 < height:
-        ti.atomic_add(image_grad[y0, x0], w00 * val)
-        
-    if (x0 + 1) >= 0 and (x0 + 1) < width and y0 >= 0 and y0 < height:
-        ti.atomic_add(image_grad[y0, x0 + 1], w10 * val)
-        
-    if x0 >= 0 and x0 < width and (y0 + 1) >= 0 and (y0 + 1) < height:
-        ti.atomic_add(image_grad[y0 + 1, x0], w01 * val)
-        
-    if (x0 + 1) >= 0 and (x0 + 1) < width and (y0 + 1) >= 0 and (y0 + 1) < height:
-        ti.atomic_add(image_grad[y0 + 1, x0 + 1], w11 * val)
+    # 4. 计算分配给四个邻居的权重
+    # w00 = (1-fx)(1-fy), w10 = fx(1-fy), ...
+    # 我们可以通过复用项来减少乘法次数
+    w_x0 = 1.0 - fx
+    w_x1 = fx
+
+    w_y0 = 1.0 - fy
+    w_y1 = fy
+
+    # 5. 原子累加 (Splat) 到网格
+    # 注意：Taichi 中对 Global Field 使用 += 会自动处理原子性
+    grad_grid[y0, x0] += v * (w_y0 * w_x0)
+    grad_grid[y0, x0 + 1] += v * (w_y0 * w_x1)
+    grad_grid[y0 + 1, x0] += v * (w_y1 * w_x0)
+    grad_grid[y0 + 1, x0 + 1] += v * (w_y1 * w_x1)
+
 
 @ti.func
 def trilinear_interpolate(
@@ -142,6 +123,7 @@ def trilinear_interpolate(
 
     return c0 * (1.0 - fz) + c1 * fz
 
+
 @ti.func
 def joseph_integrate_2d(
     image: ti.template(),
@@ -154,58 +136,39 @@ def joseph_integrate_2d(
     t_min: ti.f32,
     t_max: ti.f32,
 ) -> ti.f32:
-    """
-    Joseph 2D 线积分（主轴自适应步长 + 双线性采样）。
-    """
+    """Joseph 2D 线积分（主轴自适应步长）"""
+    height, width = image.shape[0], image.shape[1]
     scaled_x = ti.abs(dir_x) / pixel_size
     scaled_y = ti.abs(dir_y) / pixel_size
     dominant = ti.max(scaled_x, scaled_y)
 
-    raw_length = t_max - t_min
-    
-    # 1. 基础有效性检查
-    valid = (dominant >= 1e-6) & (raw_length > 0.0)
-    length = ti.select(valid, raw_length, 0.0)
-    safe_dominant = ti.max(dominant, 1e-6)
-    segment = 1.0 / safe_dominant
-    
-    # 2. 计算步数 (浮点)
-    n_seg_f = length / segment
-
-    n_seg_clamped = n_seg_f
-    n_seg_clamped = ti.max(n_seg_clamped, 0.0) # 防止负数
-
-    n_segments = int(ti.ceil(n_seg_clamped))
-
     sum_val = 0.0
-    
-    # 4. 循环
-    # 即使 length=0，range(0) 也会自动跳过，安全。
-    for seg in range(n_segments):
-        t_start = t_min + ti.f32(seg) * segment
-        
-        # 二次检查，防止浮点误差导致最后一步轻微越界
-        if t_start < t_max:
+    if dominant >= 1e-6:
+        segment = 1.0 / dominant
+        n_segments = int(ti.ceil((t_max - t_min) / segment))
+
+        for seg in range(n_segments):
+            t_start = t_min + ti.f32(seg) * segment
+            if t_start >= t_max:
+                break
             t_end = ti.min(t_start + segment, t_max)
-            t_mid = t_start + 0.5 * (t_end - t_start)
+            t_mid = 0.5 * (t_start + t_end)
 
             x_mid = start_x + t_mid * dir_x
             y_mid = start_y + t_mid * dir_y
             x_idx = x_mid / pixel_size + center_offset
             y_idx = y_mid / pixel_size + center_offset
 
-            # 调用那个“绝对安全”的 bilinear_interpolate
-            # 权重乘以步长
-            val = bilinear_interpolate_linear(image, x_idx, y_idx)
-            sum_val += val * (t_end - t_start)
+            if 0 <= x_idx < width - 1 and 0 <= y_idx < height - 1:
+                sum_val += bilinear_interpolate_linear(image, x_idx, y_idx) * (t_end - t_start)
 
     return sum_val
 
 
 @ti.func
 def joseph_splat_2d(
-    image_grad: ti.template(),
-    incoming: ti.f32,
+    grad_grid: ti.template(),  # 梯度网格 (image.grad)
+    grad_v: ti.f32,  # 传入的梯度 (dL / d_sum_val)
     pixel_size: ti.f32,
     center_offset: ti.f32,
     start_x: ti.f32,
@@ -214,37 +177,48 @@ def joseph_splat_2d(
     dir_y: ti.f32,
     t_min: ti.f32,
     t_max: ti.f32,
-) -> None:
-    """`joseph_integrate_2d` 的伴随：将单条射线的 incoming 梯度散射回 image_grad。"""
+):
+    """Joseph 2D 线积分的伴随算子 (Backprojection / Splat)"""
+    height, width = grad_grid.shape[0], grad_grid.shape[1]
+
+    # --- 1. 几何计算与前向传播完全一致 ---
     scaled_x = ti.abs(dir_x) / pixel_size
     scaled_y = ti.abs(dir_y) / pixel_size
     dominant = ti.max(scaled_x, scaled_y)
 
-    raw_length = t_max - t_min
-    valid = (dominant >= 1e-6) & (raw_length > 0.0)
-    length = ti.select(valid, raw_length, 0.0)
-    safe_dominant = ti.max(dominant, 1e-6)
-    segment = 1.0 / safe_dominant
+    if dominant >= 1e-6:
+        segment = 1.0 / dominant
+        n_segments = int(ti.ceil((t_max - t_min) / segment))
 
-    n_seg_f = length / segment
-    n_seg_clamped = n_seg_f
-    n_seg_clamped = ti.max(n_seg_clamped, 0.0)
-    n_segments = int(ti.ceil(n_seg_clamped))
-
-    for seg in range(n_segments):
-        t_start = t_min + ti.f32(seg) * segment
-        if t_start < t_max:
+        for seg in range(n_segments):
+            # 重建射线采样点
+            t_start = t_min + ti.f32(seg) * segment
+            if t_start >= t_max:
+                break
             t_end = ti.min(t_start + segment, t_max)
-            t_mid = t_start + 0.5 * (t_end - t_start)
+            t_mid = 0.5 * (t_start + t_end)
 
             x_mid = start_x + t_mid * dir_x
             y_mid = start_y + t_mid * dir_y
+
+            # 计算像素索引坐标
             x_idx = x_mid / pixel_size + center_offset
             y_idx = y_mid / pixel_size + center_offset
 
-            bilinear_splat_linear(
-                image_grad, x_idx, y_idx, incoming * (t_end - t_start)
-            )
+            # --- 2. 梯度反向传播 ---
+
+            # 必须保留与前向传播完全相同的边界检查！
+            # 如果前向传播因为越界没有采样，反向传播也不能回写梯度。
+            if 0 <= x_idx < width - 1 and 0 <= y_idx < height - 1:
+                # 前向: sum += val * dt
+                # 反向: d(val) = d(sum) * dt
+                dt = t_end - t_start
+                weighted_grad = grad_v * dt
+
+                # 将加权的梯度 Splat 回四个邻域像素
+                # 这里调用上一条回复中定义的 bilinear_splat
+                bilinear_splat_linear(grad_grid, x_idx, y_idx, weighted_grad)
+
 
 @ti.func
 def joseph_integrate_3d(
@@ -404,8 +378,6 @@ def lanczos2_splat_1d(
     ti.atomic_add(grad[angle_idx, i4], w4 * val)
 
 
-
-
 @ti.func
 def cubic_weight(x: ti.f32) -> ti.math.vec4:
     """计算 Catmull-Rom 样条权重 (纯多项式，超快)"""
@@ -504,5 +476,3 @@ def bicubic_interp_2d(
     )
 
     return r0 * wv[0] + r1 * wv[1] + r2 * wv[2] + r3 * wv[3]
-
-
