@@ -25,7 +25,7 @@ import torch.nn.functional as F
 
 import pydicom
 
-from Simulator import ConeBeamGeometry, ConeBeamProjector
+from tactomo import ConeBeamGeometry, ConeBeamProjector
 
 # ============ 用户可调整的基本参数 ============
 DCM_PATH = Path(r"E:\Liaofeiyang\c-arm cbct cases\INNVOLUTION_CBCT\Patient1\patient1.dcm")

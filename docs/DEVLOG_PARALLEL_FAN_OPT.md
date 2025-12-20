@@ -1,7 +1,7 @@
 # Parallel/FanBeam 投影算子性能优化开发记录
 
-> 2025-12-19 重构提示：核心代码已拆分为包 `ct_sim/`；旧单文件实现保存在 `ct_sim/_legacy_simulator.py`。
-> 本文中的 `Simulator.py`/类名/函数名可在 `ct_sim/kernels/*`、`ct_sim/components/projectors.py`、`ct_sim/ops/*` 中找到对应实现（部分 step kernel 路径已移除，仅保留 Joseph 路径）。
+> 2025-12-19 重构提示：核心代码已拆分为包 `tactomo`（src 布局：`src/tactomo/`）；旧单文件实现保存在 `legacy/Simulator_legacy_single_file.py`（仅供参考）。
+> 本文中的“旧文件名/旧函数名”可在 `src/tactomo/kernels/*`、`src/tactomo/components/projectors.py`、`src/tactomo/ops/*` 中找到对应实现（部分 step kernel 路径已移除，仅保留 Joseph 路径）。
 
 ## 背景
 在迭代重建（例如 SART/OSEM/ADMM）中，平行束/扇形束的 `forward + backward` 会被高频调用。旧路径虽然能跑通，但在 **torch+CUDA** 的典型工作流下，主要耗时往往不是 kernel 本身，而是数据搬运与 Taichi field 的管理开销。

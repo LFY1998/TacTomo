@@ -13,7 +13,7 @@ plt.rcParams['font.family'] = 'DejaVu Sans'
 plt.rcParams['axes.unicode_minus'] = False
 
 # Import your modules
-from Simulator import (
+from tactomo import (
     CTSimulator,
     FanBeamGeometry,
     FilterType,

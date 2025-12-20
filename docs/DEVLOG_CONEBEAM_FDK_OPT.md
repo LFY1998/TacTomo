@@ -1,6 +1,6 @@
 # ConeBeam FDK 性能优化开发记
 
-> 2025-12-19 重构提示：核心代码已拆分为包 `ct_sim/`；旧单文件实现保存在 `ct_sim/_legacy_simulator.py`。
+> 2025-12-19 重构提示：核心代码已拆分为包 `tactomo`（src 布局：`src/tactomo/`）；旧单文件实现保存在 `legacy/Simulator_legacy_single_file.py`（仅供参考）。
 > 本文中提到的脚本 `test_conebeam_recon.py` 位于 `unit_test/test_conebeam_recon.py`。
 
 ## 背景

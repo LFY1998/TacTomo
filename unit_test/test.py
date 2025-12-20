@@ -15,7 +15,7 @@ import os
 
 from torch.autograd import set_multithreading_enabled
 
-from Simulator import (
+from tactomo import (
     ParallelBeamGeometry, FanBeamGeometry, ConeBeamGeometry,
     CTSimulator, TaichiFieldManager,
     FBPConfig, FDKConfig, OSSARTConfig,

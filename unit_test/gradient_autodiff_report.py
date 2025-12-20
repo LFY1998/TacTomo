@@ -4,7 +4,7 @@ from typing import Dict, Optional
 
 import torch
 
-from Simulator import (
+from tactomo import (
     ParallelBeamGeometry,
     FanBeamGeometry,
     ParallelBeamProjector,

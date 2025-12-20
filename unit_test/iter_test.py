@@ -23,7 +23,7 @@ class IterativeReconstructionAnalyzer:
         self.geometry = geometry
         self.device = torch.device(device if torch.cuda.is_available() else 'cpu')
 
-        from Simulator import CTSimulator  # 替换为你的实际模块
+        from tactomo import CTSimulator
         self.simulator = CTSimulator(
             geometry=geometry,
             config=config,
@@ -266,7 +266,7 @@ class IterativeReconstructionAnalyzer:
 
 def main():
     """主函数 (改进版)"""
-    from Simulator import FanBeamGeometry, FilterType, FBPConfig  # 替换实际路径
+    from tactomo import FanBeamGeometry, FilterType, FBPConfig
 
     # 1. 加载数据
     phantom_path = r'J:/MAR Data/Train/Image/Target/body3/target_2500.npy'

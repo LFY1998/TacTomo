@@ -5,7 +5,7 @@ import matplotlib
 import odl
 from PIL import Image
 
-import Simulator as cts
+import tactomo as cts
 import torch
 import numpy as np
 import matplotlib.pyplot as plt

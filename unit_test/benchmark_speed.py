@@ -17,7 +17,7 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 import torch
 
-import Simulator as cts
+import tactomo as cts
 
 
 def _cuda_sync(device: Optional[torch.device]) -> None:

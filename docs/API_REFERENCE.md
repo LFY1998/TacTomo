@@ -5,7 +5,7 @@
 ## 1. 推荐导入方式
 
 ```python
-from ct_sim import (
+from tactomo import (
     CTSimulator,
     ParallelBeamGeometry, FanBeamGeometry, ConeBeamGeometry,
     FBPConfig, FDKConfig, OSSARTConfig,
@@ -13,15 +13,9 @@ from ct_sim import (
 )
 ```
 
-兼容导入（历史脚本）：
-
-```python
-from Simulator import CTSimulator, ParallelBeamGeometry, FBPConfig
-```
-
 ## 2. CTSimulator（外观/Facade）
 
-位置：`ct_sim/simulator.py`
+位置：`src/tactomo/simulator.py`
 
 ### 2.1 构造
 
@@ -54,7 +48,7 @@ CTSimulator(
 
 ## 3. 几何（Geometry）
 
-位置：`ct_sim/geometry/*`
+位置：`src/tactomo/geometry/*`
 
 几何层只负责“参数 + 派生量 + 一致性验证”，不包含投影/重建实现。
 
@@ -89,7 +83,7 @@ CTSimulator(
 
 ## 4. 重建配置（Config）
 
-位置：`ct_sim/config/reconstruction.py`
+位置：`src/tactomo/config/reconstruction.py`
 
 - `FBPConfig(filter_type=FilterType.RAMP)`
 - `FDKConfig(filter_type=FilterType.RAMP)`
@@ -101,11 +95,10 @@ CTSimulator(
 
 如果你希望绕过 `CTSimulator`，直接组装投影/重建流水线：
 
-- Projector：`ct_sim/components/projectors.py`
+- Projector：`src/tactomo/components/projectors.py`
   - `ParallelBeamProjector` / `FanBeamProjector` / `ConeBeamProjector`
   - API：`.forward(image)`、`.backward_project(sino)`
-- Reconstructor：`ct_sim/reconstruction/*`
+- Reconstructor：`src/tactomo/reconstruction/*`
   - `FBPReconstructor` / `FDKReconstructor` / `ParallelBeamSARTReconstructor` / `FanBeamSARTReconstructor`
-- Filter：`ct_sim/components/filters.py`
+- Filter：`src/tactomo/components/filters.py`
   - `ParallelBeamFilter` / `FanBeamFilter` / `FDKFilter`（以及 `RedundancyWeighter`）
-

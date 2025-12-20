@@ -1,7 +1,7 @@
 # Taichi 开发手册（CTSimulator 实战版）
 
-> 2025-12-19 重构提示：核心代码已拆分为包 `ct_sim/`；旧单文件实现保存在 `ct_sim/_legacy_simulator.py`。
-> 本文中出现的 `Simulator.py`/“旧实现”多指重构前的单文件版本，其结论仍适用于当前的 `ct_sim/kernels/*` + `ct_sim/ops/*` + `ct_sim/components/*` 分层架构。
+> 2025-12-19 重构提示：核心代码已拆分为包 `tactomo`（src 布局：`src/tactomo/`）；旧单文件实现保存在 `legacy/Simulator_legacy_single_file.py`（仅供参考）。
+> 本文中出现的 `Simulator.py`/“旧实现”多指重构前的单文件版本，其结论仍适用于当前的 `src/tactomo/kernels/*` + `src/tactomo/ops/*` + `src/tactomo/components/*` 分层架构。
 
 > 目标：为后续新算子/新计算框架提供一套“选型清晰、性能可控、显存可控、可调试”的 Taichi 开发规范。  
 > 关键词：`ti.field` / `ti.ndarray` / `ti.types.ndarray`（ndarray kernel）/ torch 直连 / 分块 / 缓存生命周期。

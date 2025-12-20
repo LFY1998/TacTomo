@@ -3,7 +3,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 import taichi as ti
 import time
-from Simulator import *
+from tactomo import *
 
 
 

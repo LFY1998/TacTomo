@@ -27,7 +27,7 @@ import torch.nn.functional as F
 import pydicom
 import matplotlib.pyplot as plt
 
-from Simulator import (
+from tactomo import (
     ConeBeamGeometry,
     ConeBeamProjector,
     FDKReconstructor,

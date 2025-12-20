@@ -1,4 +1,4 @@
-# 快速上手（ct_sim）
+# 快速上手（tactomo）
 
 ## 1. 环境准备
 
@@ -10,7 +10,7 @@
 - Taichi 1.7.x（本仓库验证过 1.7.4）
 - numpy
 
-> 说明：`ct_sim` 运行时依赖 Taichi；如果你在 conda 环境中使用，请确保该环境内安装了 `taichi` 和带 CUDA 的 `torch`。
+> 说明：`tactomo` 运行时依赖 Taichi；由于不同平台/CUDA 的 PyTorch 安装方式不同，本项目不会在依赖中固定 `torch`，请在你的环境中自行安装匹配版本的 PyTorch（CUDA/CPU）。
 
 ### 1.2 最小自检
 
@@ -26,7 +26,7 @@ conda run -n <你的环境名> python -c "import torch, taichi as ti; print('tor
 import numpy as np
 import torch
 
-from ct_sim import CTSimulator, ParallelBeamGeometry, FBPConfig
+from tactomo import CTSimulator, ParallelBeamGeometry, FBPConfig
 
 geo = ParallelBeamGeometry(
     image_size=256,
@@ -62,7 +62,7 @@ print(sino.shape, recon.shape)
 import numpy as np
 import torch
 
-from ct_sim import CTSimulator, FanBeamGeometry, FBPConfig
+from tactomo import CTSimulator, FanBeamGeometry, FBPConfig
 
 geo = FanBeamGeometry(
     image_size=256,
@@ -92,7 +92,7 @@ print(recon.shape)
 import numpy as np
 import torch
 
-from ct_sim import CTSimulator, ConeBeamGeometry, FDKConfig
+from tactomo import CTSimulator, ConeBeamGeometry, FDKConfig
 
 vol = 128
 geo = ConeBeamGeometry(
@@ -133,7 +133,7 @@ print(recon.shape)
 
 ```python
 import torch
-from ct_sim import CTSimulator, ParallelBeamGeometry, FBPConfig
+from tactomo import CTSimulator, ParallelBeamGeometry, FBPConfig
 
 geo = ParallelBeamGeometry(image_size=64, n_angles=90, n_detectors=96, detector_spacing=1.0, pixel_size=1.0)
 sim = CTSimulator(geo, config=FBPConfig(), backend="torch", grad_enabled=True)
@@ -148,11 +148,15 @@ print(x.grad is not None)
 ## 7. 运行现有脚本
 
 - 脚本集中在：`unit_test/`
-- 推荐从仓库根目录执行（避免导入路径问题）：
+- 推荐从仓库根目录执行，并先安装为 editable（src 布局下更稳）：
 
 ```powershell
+conda run -n <你的环境名> python -m pip install -e .
 conda run -n <你的环境名> python unit_test\test_offset.py
 ```
+如果你不想安装，也可以显式设置 `PYTHONPATH` 指向 `src/`（Windows PowerShell 示例）：
 
-> 提示：`unit_test/Simulator.py` 已做 sys.path 兼容处理，允许 `cd unit_test; python test.py` 直接运行。
-
+```powershell
+$env:PYTHONPATH = (Resolve-Path .\\src)
+conda run -n <你的环境名> python unit_test\test_offset.py
+```
