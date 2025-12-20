@@ -30,3 +30,4 @@ ENV/
 
 # Logs
 *.log
+/legacy/Simulator_legacy_single_file.py
