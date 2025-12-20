@@ -17,7 +17,7 @@ pip install tactomo
 | 功能 | Parallel-beam | Fan-beam | Cone-beam |
 |---|---:|---:|---:|
 | 前向投影 | ✅ | ✅ | ✅ |
-| 解析重建 | ✅ FBP | ✅ FBP（含短扫冗余加权） | ✅ FDK（含冗余加权 + 自适应分块/显存回退） |
+| 解析重建 | ✅ FBP | ✅ FBP | ✅ FDK |
 | 迭代重建 | ✅ OS-SART | ✅ OS-SART | ❌（暂不支持） |
 | 自动微分（`grad_enabled=True`） | ✅ | ✅ | ❌（暂不支持） |
 | 短扫自适应冗余加权（Parker/Adaptive） | — | ✅ | ✅ |
@@ -116,22 +116,45 @@ recon = sim.reconstruct(proj)
 
 ## Benchmark（速度 & PSNR）
 
-基准脚本：`unit_test/benchmark_speed.py`（使用 `unit_test/test_phantom.npy`，并对齐 `unit_test/test.py` 的几何参数）。
+基准脚本：`unit_test/benchmark.py`（使用 `unit_test/test_phantom.npy`，结果输出到 `benchmark_results/`）。
 
-对比项：TacTomo vs ASTRA CUDA vs ODL+ASTRA CUDA vs ASTRA CPU（其中 Cone-beam 的 ODL+ASTRA CUDA/ASTRA CPU 为 N/A）。
+对比项（按脚本实际输出）：
+- `Tactomo`（本项目）
+- `ASTRA_CUDA`
+- `ODL+ASTRA`
+- `ASTRA_CPU`（通过 ODL 的 `astra_cpu` 后端作为 CPU 参考；仅 2D）
 
-运行（示例）：
+运行（示例，生成 `benchmark_results/benchmark_report.md` 与三张图）：
 
 ```powershell
 conda run -n <你的环境名> python -m pip install -e .
-conda run -n <你的环境名> python unit_test\\benchmark_speed.py
+conda run -n <你的环境名> python unit_test\\benchmark.py
 ```
 
 说明：
-- Benchmark 依赖 `torch`，且 ASTRA/ODL 对比需要额外安装 `astra-toolbox` 与 `odl`（它们不属于 TacTomo 核心依赖）。
+- Benchmark 依赖 `torch`，且对比需要额外安装 `astra-toolbox`、`odl`、`pandas`、`scikit-image`、`matplotlib`（它们不属于 TacTomo 核心依赖）。
 
-生成的柱状图（SVG）：`docs/assets/benchmark.svg`
+结果摘要（来自 `benchmark_results/benchmark_report.md`）：
 
-![TacTomo Benchmark](docs/assets/benchmark.svg)
+| Geometry | Library | Proj Time (ms) | Recon Time (ms) | Total Time (ms) | PSNR (dB) | Note |
+|:--|:--|--:|--:|--:|--:|:--|
+| Parallel | Tactomo | 2.00 | 1.20 | 3.20 | 43.87 |  |
+| Parallel | ASTRA_CUDA | 5.20 | 15.44 | 20.64 | 43.96 |  |
+| Parallel | ODL+ASTRA | 2.40 | 93.07 | 95.47 | 43.42 |  |
+| Parallel | ASTRA_CPU | 809.27 | 804.82 | 1614.09 | 42.36 | Reference |
+| FanBeam | Tactomo | 2.20 | 1.51 | 3.71 | 43.93 |  |
+| FanBeam | ASTRA_CUDA | 6.23 | 21.94 | 28.17 | 43.27 |  |
+| FanBeam | ODL+ASTRA | 3.00 | 175.91 | 178.91 | 43.23 |  |
+| FanBeam | ASTRA_CPU | 1326.32 | 1453.23 | 2779.55 | 42.26 | Reference |
+| ConeBeam | Tactomo | 1890.23 | 1544.58 | 3434.81 | 42.56 |  |
+| ConeBeam | ASTRA_CUDA | 4572.15 | 8897.32 | 13469.47 | 43.56 |  |
+
+图表（来自 `benchmark_results/`）：
+
+![Parallel Beam Benchmark](benchmark_results/benchmark_parallel_beam.png)
+
+![Fan Beam Benchmark](benchmark_results/benchmark_fan_beam.png)
+
+![Cone Beam Benchmark](benchmark_results/benchmark_cone_beam.png)
 
 更多文档请见：`docs/README.md`（仓库内）。
