@@ -27,7 +27,7 @@ def fanbeam_forward_joseph_kernel(
     pixel_size: ti.f32,
 ):
     """扇形束前向投影（Joseph），torch CUDA 张量直连 Taichi ndarray。"""
-    # ti.loop_config(block_dim=256)
+    ti.loop_config(block_dim=256)
     for angle_idx, det_idx in ti.ndrange(sinogram.shape[0], sinogram.shape[1]):
         img_size = image.shape[0]
         half_extent = (img_size - 1) * pixel_size * 0.5
@@ -244,8 +244,6 @@ def fanbeam_ossart_subset_correction_kernel(
             )
 
 
-
-
 @ti.kernel
 def fanbeam_backward_pixel_driven_kernel(
     sinogram: ti.types.ndarray(dtype=ti.f32, ndim=2),
@@ -331,4 +329,3 @@ def fanbeam_backward_pixel_driven_kernel_grad(
                     if 0 <= det_pos < n_det:
                         incoming = incoming_base * (scale * scale)
                         lanczos2_splat_1d(sinogram_grad, angle_idx, det_pos, n_det, incoming)
-

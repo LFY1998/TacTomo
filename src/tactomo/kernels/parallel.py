@@ -13,6 +13,7 @@ from .common import (
 
 ensure_taichi_initialized()
 
+
 @ti.kernel
 def parallel_forward_joseph_kernel(
     image: ti.types.ndarray(dtype=ti.f32, ndim=2),
@@ -24,8 +25,8 @@ def parallel_forward_joseph_kernel(
     det_offset: ti.f32,
     pixel_size: ti.f32,
 ):
-    """平行束前向投影（Joseph），torch CUDA 张量直连 Taichi ndarray。"""
-    # ti.loop_config(block_dim=256)
+    # 开启 block_dim 提升 occupancy
+    ti.loop_config(block_dim=256)
     for angle_idx, det_idx in ti.ndrange(sinogram.shape[0], sinogram.shape[1]):
         img_size = image.shape[0]
         half_extent = (img_size - 1) * pixel_size * 0.5
@@ -37,9 +38,9 @@ def parallel_forward_joseph_kernel(
         t = (det_idx - det_center) * det_spacing + det_offset
         start_x, start_y = t * cos_a, t * sin_a
 
-        t_min = -INF
-        t_max = INF
+        t_min, t_max = -INF, INF
 
+        # 射线求交逻辑保持不变
         if ti.abs(dir_x) > 1e-6:
             tx1 = (-half_extent - start_x) / dir_x
             tx2 = (half_extent - start_x) / dir_x
@@ -76,10 +77,12 @@ def parallel_forward_joseph_kernel_grad(
     det_offset: ti.f32,
     pixel_size: ti.f32,
 ):
-    """Parallel-beam forward (Joseph) 的梯度核：image_grad += A^T(sinogram_grad)。"""
-    for angle_idx, det_idx in ti.ndrange(sinogram_grad.shape[0], sinogram_grad.shape[1]):
+    ti.loop_config(block_dim=256)
+    for angle_idx, det_idx in ti.ndrange(
+        sinogram_grad.shape[0], sinogram_grad.shape[1]
+    ):
         incoming = sinogram_grad[angle_idx, det_idx]
-        if ti.abs(incoming) > 1e-12:
+        if ti.abs(incoming) > 1e-12:  # 稀疏梯度优化
             img_size = image_grad.shape[0]
             half_extent = (img_size - 1) * pixel_size * 0.5
             center = (img_size - 1) * 0.5
@@ -90,8 +93,7 @@ def parallel_forward_joseph_kernel_grad(
             t = (det_idx - det_center) * det_spacing + det_offset
             start_x, start_y = t * cos_a, t * sin_a
 
-            t_min = -INF
-            t_max = INF
+            t_min, t_max = -INF, INF
 
             if ti.abs(dir_x) > 1e-6:
                 tx1 = (-half_extent - start_x) / dir_x
@@ -144,7 +146,7 @@ def parallel_ossart_subset_correction_kernel(
 
     其中 R_i = 1 / A(1)_i，A 为 Joseph 离散前向算子。
     """
-    # ti.loop_config(block_dim=256)
+    ti.loop_config(block_dim=256)
     for angle_idx, det_idx in ti.ndrange(
         sinogram_measured.shape[0], sinogram_measured.shape[1]
     ):
@@ -212,23 +214,25 @@ def parallel_backward_pixel_driven_kernel(
     pixel_size: ti.f32,
     angle_increment: ti.f32,
 ):
-    """Parallel-beam backprojection (pixel-driven, cubic interpolation)."""
     ti.loop_config(block_dim=256)
     for x, y in ti.ndrange(image.shape[0], image.shape[1]):
         center_offset = (image.shape[0] - 1) * 0.5
-        inv_det_spacing = 1.0 / det_spacing
+        inv_det_spacing = 1.0 / det_spacing  # 显式预计算
+
         pixel_x = (x - center_offset) * pixel_size
         pixel_y = (y - center_offset) * pixel_size
         sum_val = 0.0
 
         n_angles = cos_angles.shape[0]
         n_det = sinogram.shape[1]
+
         for angle_idx in range(n_angles):
             cos_a = cos_angles[angle_idx]
             sin_a = sin_angles[angle_idx]
             t = pixel_x * cos_a + pixel_y * sin_a
             det_pos = (t - det_offset) * inv_det_spacing + det_center
 
+            # 只有在探测器范围内才调用插值，减少开销
             if 0 <= det_pos < n_det:
                 sum_val += lanczos2_interpolate_1d(sinogram, angle_idx, det_pos, n_det)
 
@@ -266,5 +270,3 @@ def parallel_backward_pixel_driven_kernel_grad(
                 det_pos = (t - det_offset) * inv_det_spacing + det_center
                 if 0 <= det_pos < n_det:
                     lanczos2_splat_1d(sinogram_grad, angle_idx, det_pos, n_det, incoming)
-
-

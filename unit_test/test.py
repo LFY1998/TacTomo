@@ -99,7 +99,7 @@ def test_parallel_beam_no_grad():
 
     simulator = CTSimulator(
         geometry=geometry,
-        config=OSSARTConfig(),
+        config=FBPConfig(),
         backend="torch",
         device=torch.device("cuda" if torch.cuda.is_available() else "cpu"),
         grad_enabled=False,  # ✓ 无梯度模式
@@ -210,13 +210,13 @@ def test_conebeam_fdk_no_grad():
     print("=" * 80)
 
     geometry = ConeBeamGeometry(
-        volume_size=(1024, 1024, 2048),
+        volume_size=(512, 512, 512),
         n_angles=965,  # ✅ 1.2× Nyquist
         detector_size=(1152, 1152),  # ✅ 1.5× 体素（考虑放大）
         detector_spacing=(0.11, 0.11),  # ✅ 匹配投影体素
         source_distance=600.0,  # ✅ 增大距离
         detector_distance=400.0,  # ✅ 降低锥角
-        voxel_size=(42 / 1024, 42 / 1024, 42 / 2048),
+        voxel_size=(42 / 512, 42 / 512, 42 / 512),
         unit="mm",
         angle_range=(0, np.pi * 3 / 2),
         detector_offset=(5, 5),
@@ -230,10 +230,8 @@ def test_conebeam_fdk_no_grad():
     )
     import scipy
     # phantom_2d = create_shepp_logan(128)
-    phantom_2d = scipy.ndimage.zoom(
-        np.load(r"J:\MAR Data\Train\Image\Target\body3\target_2560.npy"),(2,2)
-    )
-    phantom_3d = np.stack([phantom_2d] * 2048, axis=2).astype(np.float32)
+    phantom_2d = np.load(r"J:\MAR Data\Train\Image\Target\body3\target_2560.npy")
+    phantom_3d = np.stack([phantom_2d] * 512, axis=2).astype(np.float32)
     phantom_torch = torch.from_numpy(phantom_3d).cuda()
 
     print(f"\nGeometry: {geometry.get_type().value}")
@@ -616,6 +614,6 @@ if __name__ == "__main__":
     #         print(f"Available tests: {', '.join(tests.keys())}")
     # else:
     #     run_all_tests()
-    # test_parallel_beam_no_grad()
+    test_parallel_beam_no_grad()
     test_fanbeam_no_grad()
-    # test_conebeam_fdk_no_grad()
+    test_conebeam_fdk_no_grad()

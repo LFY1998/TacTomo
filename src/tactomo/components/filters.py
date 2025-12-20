@@ -10,7 +10,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from ..geometry import FanBeamGeometry
+from ..geometry import FanBeamGeometry, ConeBeamGeometry
 from ..types import Backend, FilterType, TensorType
 
 class ParallelBeamFilter(nn.Module):
@@ -836,5 +836,3 @@ class FDKFilter(nn.Module):
 
 
 # ==================== Reconstruction Algorithms ====================
-
-
