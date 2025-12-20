@@ -116,25 +116,12 @@ recon = sim.reconstruct(proj)
 
 ## Benchmark（速度 & PSNR）
 
-基准脚本：`unit_test/benchmark.py`（使用 `unit_test/test_phantom.npy`，结果输出到 `benchmark_results/`）。
-
-对比项（按脚本实际输出）：
+对比项：
 - `Tactomo`（本项目）
 - `ASTRA_CUDA`
 - `ODL+ASTRA`
 - `ASTRA_CPU`（通过 ODL 的 `astra_cpu` 后端作为 CPU 参考；仅 2D）
 
-运行（示例，生成 `benchmark_results/benchmark_report.md` 与三张图）：
-
-```powershell
-conda run -n <你的环境名> python -m pip install -e .
-conda run -n <你的环境名> python unit_test\\benchmark.py
-```
-
-说明：
-- Benchmark 依赖 `torch`，且对比需要额外安装 `astra-toolbox`、`odl`、`pandas`、`scikit-image`、`matplotlib`（它们不属于 TacTomo 核心依赖）。
-
-结果摘要（来自 `benchmark_results/benchmark_report.md`）：
 
 | Geometry | Library | Proj Time (ms) | Recon Time (ms) | Total Time (ms) | PSNR (dB) | Note |
 |:--|:--|--:|--:|--:|--:|:--|
@@ -148,8 +135,6 @@ conda run -n <你的环境名> python unit_test\\benchmark.py
 | FanBeam | ASTRA_CPU | 1326.32 | 1453.23 | 2779.55 | 42.26 | Reference |
 | ConeBeam | Tactomo | 1890.23 | 1544.58 | 3434.81 | 42.56 |  |
 | ConeBeam | ASTRA_CUDA | 4572.15 | 8897.32 | 13469.47 | 43.56 |  |
-
-图表（来自 `benchmark_results/`）：
 
 ![Parallel Beam Benchmark](benchmark_results/benchmark_parallel_beam.png)
 
