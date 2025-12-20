@@ -11,12 +11,12 @@
 
 ## 1. 版本号维护
 
-当前版本号在两个位置：
+本项目使用 `setuptools_scm` 从 Git tag 自动生成版本号：
 
-- `pyproject.toml`：发布到 PyPI 的版本号
-- `src/tactomo/__init__.py`：运行时 `tactomo.__version__`
+- `pyproject.toml` 不再手动写死 `version`，而是 `dynamic = ["version"]`
+- 运行时 `tactomo.__version__` 读取已安装包的元数据版本（与构建产物一致）
 
-发布前请保持两处一致。
+发布建议：在要发布的 commit 上打 tag（例如 `v0.1.0`），再构建并上传；从 Git 安装时版本会带上 `post`/commit 信息以便追踪。
 
 ## 2. 本地构建（sdist + wheel）
 
