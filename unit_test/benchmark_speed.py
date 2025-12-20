@@ -1,1063 +1,875 @@
-﻿"""
-Benchmark: TacTomo vs ASTRA/ODL（解析重建）
-=====================================
-
-对比三种几何（参数与 `unit_test/test.py` 对齐）的：
-- 投影时间（Forward）
-- 解析重建时间（FBP/FDK）
-- 投影→重建 PSNR
-
-对比对象：
-1) TacTomo（本项目）
-2) 纯 ASTRA CUDA
-3) ODL + ASTRA CUDA
-4) ASTRA CPU
-
-注意：
-- GPU/taichi/torch 均存在异步执行，本脚本在计时前后做同步。
-- 为保证“算子/算法”计时可比性：TacTomo 与 ASTRA 的计时默认不包含把结果拷回 CPU（PSNR 评估时会单独取一次数据）；ODL 路径由于接口返回 ndarray，会包含输出拷贝与框架开销。
-- ConeBeam 的 `odl+astra_cuda` 在当前 ODL 版本缺失 FDK 算子，因此标记为 N/A。
-- ASTRA CPU 不支持 3D（ConeBeam），因此标记为 N/A。
-- ASTRA 官方 CPU FBP 不支持 fan-beam，因此 fan-beam 的 `ASTRA CPU` 通过 ODL 的 `astra_cpu` 后端实现。
-
-输出：
-- 控制台打印汇总表
-- 生成美观的 benchmark 柱状图（SVG），默认保存到 `docs/assets/benchmark.svg`
-
-运行示例：
-    conda run -n FlashAttn python unit_test\benchmark_speed.py
-    conda run -n FlashAttn python unit_test\benchmark_speed.py --runs2d 20 --runs3d 1
-"""
-
-from __future__ import annotations
-
-import argparse
-import gc
-import math
-import time
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
-
+﻿import time
+import os
+import sys
 import numpy as np
-
 import matplotlib
+import gc
 
+# 强制使用非交互式后端
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-
 import torch
+import astra
+import odl
+import pandas as pd
+from skimage.metrics import peak_signal_noise_ratio as compute_psnr
+from skimage.data import shepp_logan_phantom
+from skimage.transform import resize
 
-import tactomo as ttm
+# 引入你的库
+from tactomo import (
+    ParallelBeamGeometry,
+    FanBeamGeometry,
+    ConeBeamGeometry,
+    CTSimulator,
+    FBPConfig,
+    FDKConfig,
+)
 
-try:
-    import astra  # type: ignore
+# ==================== 配置与工具函数 ====================
 
-    ASTRA_AVAILABLE = True
-except Exception:
-    ASTRA_AVAILABLE = False
-
-try:
-    import odl  # type: ignore
-    from odl.tomo.operators.ray_trafo import RayTransform  # type: ignore
-
-    ODL_AVAILABLE = True
-except Exception:
-    ODL_AVAILABLE = False
-
-try:
-    import taichi as ti  # type: ignore
-except Exception:  # pragma: no cover
-    ti = None  # type: ignore
-
-
-# ----------------------------- Utils -----------------------------
+RESULTS_DIR = "benchmark_results"
+os.makedirs(RESULTS_DIR, exist_ok=True)
 
 
-def _sync(device: Optional[torch.device]) -> None:
-    if device is not None and device.type == "cuda":
+def generate_phantom(shape):
+    """生成标准化 Phantom"""
+    phantom_path = r"unit_test\test_phantom.npy"
+    if os.path.exists(phantom_path):
         try:
-            torch.cuda.synchronize(device)
-        except TypeError:
-            torch.cuda.synchronize()
-    if ti is not None:
+            p_raw = np.load(phantom_path)
+        except:
+            p_raw = shepp_logan_phantom()
+    else:
+        p_raw = shepp_logan_phantom()
+
+    if len(shape) == 2:
+        p = resize(p_raw, shape, order=1, anti_aliasing=True)
+    else:
+        # 3D: 生成 (H, W, D) 堆叠
+        p2d = resize(p_raw, (shape[0], shape[1]), order=1, anti_aliasing=True)
+        p = np.stack([p2d] * shape[2], axis=2)
+    return p.astype(np.float32)
+
+
+def timer(func, *args, n_iter=5, name="", warmup=True):
+    """
+    计时装饰器
+    返回: (avg_time_seconds, result)
+    """
+    # 预热
+    if warmup:
         try:
-            ti.sync()
-        except Exception:
-            pass
-
-
-def _cleanup_cuda(device: Optional[torch.device]) -> None:
-    if device is None or device.type != "cuda":
-        return
-    gc.collect()
-    torch.cuda.empty_cache()
-
-
-def _psnr_db(ref: np.ndarray, pred: np.ndarray, data_range: Optional[float] = None) -> float:
-    ref_f = ref.astype(np.float32, copy=False)
-    pred_f = pred.astype(np.float32, copy=False)
-    mse = float(np.mean((ref_f - pred_f) ** 2))
-    if mse <= 0.0:
-        return float("inf")
-    if data_range is None:
-        data_range = float(ref_f.max() - ref_f.min())
-        if data_range <= 0.0:
-            data_range = 1.0
-    return 20.0 * math.log10(data_range) - 10.0 * math.log10(mse)
-
-
-def _time_runs(
-    fn: Callable[[], None],
-    runs: int,
-    warmup: int,
-    sync_device: Optional[torch.device],
-) -> Tuple[float, float]:
-    """Return (avg_ms, std_ms)."""
-    times_s: List[float] = []
-    for i in range(warmup + runs):
-        _sync(sync_device)
-        t0 = time.perf_counter()
-        fn()
-        _sync(sync_device)
-        dt = time.perf_counter() - t0
-        if i >= warmup:
-            times_s.append(dt)
-    avg_ms = float(np.mean(times_s)) * 1000.0
-    std_ms = float(np.std(times_s)) * 1000.0
-    return avg_ms, std_ms
-
-
-def _time_once(fn: Callable[[], object], sync_device: Optional[torch.device]) -> Tuple[float, object]:
-    """Return (ms, output). Suitable for very heavy 3D workloads."""
-    _sync(sync_device)
-    t0 = time.perf_counter()
-    out = fn()
-    _sync(sync_device)
-    dt_ms = (time.perf_counter() - t0) * 1000.0
-    return float(dt_ms), out
-
-
-def _ensure_dir(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-
-
-# ----------------------------- Data -----------------------------
-
-
-def _load_test_phantom_2d() -> np.ndarray:
-    phantom_path = Path(__file__).resolve().parent / "test_phantom.npy"
-    phantom = np.load(phantom_path).astype(np.float32, copy=False)
-    if phantom.ndim != 2 or phantom.shape[0] != phantom.shape[1]:
-        raise ValueError(f"Expected square 2D phantom, got {phantom.shape}")
-    return phantom
-
-
-def _stack_to_volume(phantom_2d: np.ndarray, nz: int) -> np.ndarray:
-    return np.repeat(phantom_2d[:, :, None], nz, axis=2).astype(np.float32, copy=False)
-
-
-# ----------------------------- Geometry (TacTomo) -----------------------------
-
-
-def _make_tactomo_parallel() -> ttm.ParallelBeamGeometry:
-    return ttm.ParallelBeamGeometry(
-        image_size=512,
-        n_angles=768,
-        n_detectors=912,
-        detector_spacing=42 * np.sqrt(2.0) / 912,
-        pixel_size=42 / 512,
-        detector_offset=5,
-    )
-
-
-def _make_tactomo_fan() -> ttm.FanBeamGeometry:
-    return ttm.FanBeamGeometry(
-        image_size=512,
-        n_angles=805,
-        n_detectors=1525,
-        detector_spacing=0.13,
-        pixel_size=0.08203125,
-        source_distance=200,
-        detector_distance=200,
-        angle_range=(0.0, 3 * np.pi / 2),
-        unit="mm",
-        detector_offset=0,
-    )
-
-
-def _make_tactomo_cone() -> ttm.ConeBeamGeometry:
-    # 用户确认：volume_size 改为 (512,512,512)，其余参数保持 `unit_test/test.py` 不变
-    return ttm.ConeBeamGeometry(
-        volume_size=(512, 512, 512),
-        n_angles=965,
-        detector_size=(1152, 1152),
-        detector_spacing=(0.11, 0.11),
-        source_distance=600.0,
-        detector_distance=400.0,
-        voxel_size=(42 / 1024, 42 / 1024, 42 / 2048),
-        unit="mm",
-        angle_range=(0.0, np.pi * 3 / 2),
-        detector_offset=(5, 5),
-    )
-
-
-# ----------------------------- ASTRA helpers -----------------------------
-
-
-def _warmup_tactomo_cone_kernels(geo: ttm.ConeBeamGeometry, device: torch.device) -> None:
-    """用极小张量触发 Taichi kernel 编译，避免 3D 额外 warmup 成本。"""
-    try:
-        from tactomo.kernels.cone import (  # type: ignore
-            conebeam_backward_set_kernel,
-            conebeam_forward_joseph_kernel,
-        )
-    except Exception:
-        return
-
-    vol = torch.zeros((8, 8, 8), device=device, dtype=torch.float32)
-    proj = torch.zeros((1, 8, 8), device=device, dtype=torch.float32)
-    cos = torch.ones((1,), device=device, dtype=torch.float32)
-    sin = torch.zeros((1,), device=device, dtype=torch.float32)
-
-    conebeam_forward_joseph_kernel(
-        vol,
-        proj,
-        cos,
-        sin,
-        float(geo.detector_spacing[0]),
-        float(geo.detector_spacing[1]),
-        float(geo.detector_center[0]),
-        float(geo.detector_center[1]),
-        float(geo.detector_offset[0]),
-        float(geo.detector_offset[1]),
-        float(geo.source_distance),
-        float(geo.detector_distance),
-        float(geo.voxel_size[0]),
-        float(geo.voxel_size[1]),
-        float(geo.voxel_size[2]),
-    )
-
-    out = torch.empty_like(vol)
-    conebeam_backward_set_kernel(
-        proj,
-        out,
-        cos,
-        sin,
-        float(geo.detector_spacing[0]),
-        float(geo.detector_spacing[1]),
-        float(geo.detector_center[0]),
-        float(geo.detector_center[1]),
-        float(geo.detector_offset[0]),
-        float(geo.detector_offset[1]),
-        float(geo.source_distance),
-        float(geo.detector_distance),
-        float(geo.voxel_size[0]),
-        float(geo.voxel_size[1]),
-        float(geo.voxel_size[2]),
-        1.0,
-    )
-    _sync(device)
-
-
-def _astra_vol_geom_2d(
-    image_size: int,
-    pixel_size: float,
-    shift_x: float = 0.0,
-    shift_y: float = 0.0,
-) -> Dict:
-    half = (image_size - 1) * pixel_size * 0.5
-    # ASTRA: create_vol_geom(Y, X, minx, maxx, miny, maxy)
-    return astra.create_vol_geom(
-        image_size,
-        image_size,
-        -half + float(shift_x),
-        half + float(shift_x),
-        -half + float(shift_y),
-        half + float(shift_y),
-    )
-
-
-def _astra_proj_geom_parallel(geo: ttm.ParallelBeamGeometry) -> Dict:
-    proj_geom = astra.create_proj_geom(
-        "parallel",
-        float(geo.detector_spacing),
-        int(geo.n_detectors),
-        geo.angles.astype(np.float32, copy=False),
-    )
-    return proj_geom
-
-
-def _astra_proj_geom_fan(geo: ttm.FanBeamGeometry) -> Dict:
-    proj_geom = astra.create_proj_geom(
-        "fanflat",
-        float(geo.detector_spacing),
-        int(geo.n_detectors),
-        geo.angles.astype(np.float32, copy=False),
-        float(geo.source_distance),
-        float(geo.detector_distance),
-    )
-    if float(geo.detector_offset) != 0.0:
-        shift_px = float(geo.detector_offset) / float(geo.detector_spacing)
-        proj_geom = astra.geom_postalignment(proj_geom, shift_px)
-    return proj_geom
-
-
-def _astra_cone_geoms(geo: ttm.ConeBeamGeometry) -> Tuple[Dict, Dict]:
-    nx, ny, nz = geo.volume_size
-    half_x = (nx - 1) * float(geo.voxel_size[0]) * 0.5
-    half_y = (ny - 1) * float(geo.voxel_size[1]) * 0.5
-    half_z = (nz - 1) * float(geo.voxel_size[2]) * 0.5
-
-    # ASTRA 3D: create_vol_geom(Y, X, Z, minx, maxx, miny, maxy, minz, maxz)
-    vol_geom = astra.create_vol_geom(
-        int(ny),
-        int(nx),
-        int(nz),
-        -half_x,
-        half_x,
-        -half_y,
-        half_y,
-        -half_z,
-        half_z,
-    )
-
-    det_u, det_v = geo.detector_size
-    # ASTRA cone: (spacing_x, spacing_y, det_row_count, det_col_count, angles, source_origin, origin_det)
-    proj_geom = astra.create_proj_geom(
-        "cone",
-        float(geo.detector_spacing[0]),
-        float(geo.detector_spacing[1]),
-        int(det_v),
-        int(det_u),
-        geo.angles.astype(np.float32, copy=False),
-        float(geo.source_distance),
-        float(geo.detector_distance),
-    )
-
-    off_u, off_v = float(geo.detector_offset[0]), float(geo.detector_offset[1])
-    if off_u != 0.0 or off_v != 0.0:
-        shift_u_px = off_u / float(geo.detector_spacing[0])
-        shift_v_px = off_v / float(geo.detector_spacing[1])
-        proj_geom = astra.geom_postalignment(proj_geom, (shift_u_px, shift_v_px))
-
-    return proj_geom, vol_geom
-
-
-@dataclass
-class MethodResult:
-    method: str
-    proj_ms: Optional[float]
-    recon_ms: Optional[float]
-    psnr_db: Optional[float]
-    proj_std_ms: Optional[float] = None
-    recon_std_ms: Optional[float] = None
-    note: str = ""
-
-
-# ----------------------------- Bench (TacTomo) -----------------------------
-
-
-def _bench_tactomo_2d(
-    name: str,
-    geometry: ttm.CTGeometry,
-    phantom_2d: np.ndarray,
-    config,
-    runs: int,
-    warmup: int,
-    device: torch.device,
-) -> MethodResult:
-    sim = ttm.CTSimulator(
-        geometry=geometry,
-        config=config,
-        backend="torch",
-        device=device,
-        grad_enabled=False,
-    )
-    phantom_t = torch.from_numpy(phantom_2d).to(sim.device)
-
-    # warmup (compile kernels / allocate caches)
-    _ = sim.forward_project(phantom_t)
-    _ = sim.reconstruct(sim.forward_project(phantom_t))
-    _sync(sim.device)
-
-    def _forward_only() -> None:
-        _ = sim.forward_project(phantom_t)
-
-    proj_ms, proj_std = _time_runs(_forward_only, runs=runs, warmup=warmup, sync_device=sim.device)
-
-    sino = sim.forward_project(phantom_t)
-    _sync(sim.device)
-
-    def _recon_only() -> None:
-        _ = sim.reconstruct(sino)
-
-    recon_ms, recon_std = _time_runs(_recon_only, runs=runs, warmup=warmup, sync_device=sim.device)
-
-    recon = sim.reconstruct(sino)
-    _sync(sim.device)
-
-    recon_np = recon.detach().cpu().numpy().astype(np.float32, copy=False)
-    psnr = _psnr_db(phantom_2d, recon_np, data_range=float(phantom_2d.max() - phantom_2d.min()))
-
-    return MethodResult(
-        method=name,
-        proj_ms=proj_ms,
-        recon_ms=recon_ms,
-        psnr_db=psnr,
-        proj_std_ms=proj_std,
-        recon_std_ms=recon_std,
-    )
-
-
-def _bench_tactomo_cone(
-    phantom_2d: np.ndarray,
-    runs: int,
-    warmup: int,
-    device: torch.device,
-) -> MethodResult:
-    geo = _make_tactomo_cone()
-    sim = ttm.CTSimulator(
-        geometry=geo,
-        config=ttm.FDKConfig(),
-        backend="torch",
-        device=device,
-        grad_enabled=False,
-    )
-
-    vol_np = _stack_to_volume(phantom_2d, nz=geo.volume_size[2])
-    vol_t = torch.from_numpy(vol_np).to(sim.device)
-
-    _warmup_tactomo_cone_kernels(geo, sim.device)
-
-    # 3D 工作量极大：默认用单次计时并复用输出，避免重复跑多遍导致耗时过长
-    proj_ms, proj = _time_once(lambda: sim.forward_project(vol_t), sync_device=sim.device)
-    recon_ms, recon = _time_once(lambda: sim.reconstruct(proj), sync_device=sim.device)
-
-    recon_np = recon.detach().cpu().numpy().astype(np.float32, copy=False)
-    mid = recon_np.shape[2] // 2
-    psnr = _psnr_db(
-        phantom_2d,
-        recon_np[:, :, mid],
-        data_range=float(phantom_2d.max() - phantom_2d.min()),
-    )
-
-    return MethodResult(
-        method="TacTomo",
-        proj_ms=proj_ms,
-        recon_ms=recon_ms,
-        psnr_db=psnr,
-        proj_std_ms=None,
-        recon_std_ms=None,
-        note="PSNR 为中间层切片",
-    )
-
-
-# ----------------------------- Bench (ASTRA 2D) -----------------------------
-
-
-class _Astra2DPipeline:
-    def __init__(
-        self,
-        proj_geom: Dict,
-        vol_geom: Dict,
-        projector_type: str,
-        fp_alg: str,
-        fbp_alg: str,
-        filter_type: str = "Ram-Lak",
-    ):
-        self.proj_geom = proj_geom
-        self.vol_geom = vol_geom
-        self.projector_type = projector_type
-        self.fp_alg = fp_alg
-        self.fbp_alg = fbp_alg
-        self.filter_type = filter_type
-
-        self.proj_id: Optional[int] = None
-        self.vol_id: Optional[int] = None
-        self.sino_id: Optional[int] = None
-        self.rec_id: Optional[int] = None
-        self.fp_id: Optional[int] = None
-        self.fbp_id: Optional[int] = None
-
-    def build(self, phantom_2d: np.ndarray) -> None:
-        self.proj_id = astra.create_projector(self.projector_type, self.proj_geom, self.vol_geom)
-        self.vol_id = astra.data2d.create("-vol", self.vol_geom, phantom_2d)
-        self.sino_id = astra.data2d.create("-sino", self.proj_geom)
-
-        cfg_fp = astra.astra_dict(self.fp_alg)
-        cfg_fp["ProjectorId"] = self.proj_id
-        cfg_fp["ProjectionDataId"] = self.sino_id
-        cfg_fp["VolumeDataId"] = self.vol_id
-        self.fp_id = astra.algorithm.create(cfg_fp)
-
-        self.rec_id = astra.data2d.create("-vol", self.vol_geom)
-        cfg_fbp = astra.astra_dict(self.fbp_alg)
-        cfg_fbp["ReconstructionDataId"] = self.rec_id
-        cfg_fbp["ProjectionDataId"] = self.sino_id
-        if "CUDA" not in self.fbp_alg:
-            cfg_fbp["ProjectorId"] = self.proj_id
-        cfg_fbp["FilterType"] = self.filter_type
-        self.fbp_id = astra.algorithm.create(cfg_fbp)
-
-    def run_forward(self) -> None:
-        assert self.fp_id is not None
-        astra.algorithm.run(self.fp_id)
-
-    def run_reconstruct(self) -> None:
-        assert self.fbp_id is not None
-        astra.algorithm.run(self.fbp_id)
-
-    def forward(self) -> np.ndarray:
-        assert self.sino_id is not None
-        self.run_forward()
-        return astra.data2d.get(self.sino_id).astype(np.float32, copy=False)
-
-    def reconstruct(self) -> np.ndarray:
-        assert self.rec_id is not None
-        self.run_reconstruct()
-        return astra.data2d.get(self.rec_id).astype(np.float32, copy=False)
-
-    def close(self) -> None:
-        for alg_id in [self.fp_id, self.fbp_id]:
-            if alg_id is not None:
-                astra.algorithm.delete(alg_id)
-        for did in [self.vol_id, self.sino_id, self.rec_id]:
-            if did is not None:
-                astra.data2d.delete(did)
-        if self.proj_id is not None:
-            astra.projector.delete(self.proj_id)
-
-
-def _bench_astra_parallel(
-    method: str,
-    geo: ttm.ParallelBeamGeometry,
-    phantom_2d: np.ndarray,
-    runs: int,
-    warmup: int,
-    use_cuda: bool,
-) -> MethodResult:
-    vol_geom = _astra_vol_geom_2d(
-        int(geo.img_size_2d[0]),
-        float(geo.pixel_size),
-        shift_x=float(geo.detector_offset),
-    )
-    proj_geom = _astra_proj_geom_parallel(geo)
-
-    if use_cuda:
-        pipeline = _Astra2DPipeline(proj_geom, vol_geom, "cuda", "FP_CUDA", "FBP_CUDA")
-    else:
-        pipeline = _Astra2DPipeline(proj_geom, vol_geom, "linear", "FP", "FBP")
-
-    try:
-        pipeline.build(phantom_2d)
-        pipeline.run_forward()
-        pipeline.run_reconstruct()
-
-        sync_dev = torch.device("cuda") if use_cuda and torch.cuda.is_available() else None
-        proj_ms, proj_std = _time_runs(pipeline.run_forward, runs=runs, warmup=warmup, sync_device=sync_dev)
-        pipeline.run_forward()
-        recon_ms, recon_std = _time_runs(pipeline.run_reconstruct, runs=runs, warmup=warmup, sync_device=sync_dev)
-        pipeline.run_reconstruct()
-        assert pipeline.rec_id is not None
-        recon = astra.data2d.get(pipeline.rec_id).astype(np.float32, copy=False)
-
-        psnr = _psnr_db(phantom_2d, recon, data_range=float(phantom_2d.max() - phantom_2d.min()))
-        return MethodResult(method=method, proj_ms=proj_ms, recon_ms=recon_ms, psnr_db=psnr, proj_std_ms=proj_std, recon_std_ms=recon_std)
-    finally:
-        pipeline.close()
-
-
-def _bench_astra_fan_cuda(
-    geo: ttm.FanBeamGeometry,
-    phantom_2d: np.ndarray,
-    runs: int,
-    warmup: int,
-) -> MethodResult:
-    vol_geom = _astra_vol_geom_2d(int(geo.img_size_2d[0]), float(geo.pixel_size))
-    proj_geom = _astra_proj_geom_fan(geo)
-
-    pipeline = _Astra2DPipeline(proj_geom, vol_geom, "cuda", "FP_CUDA", "FBP_CUDA")
-    try:
-        pipeline.build(phantom_2d)
-        pipeline.run_forward()
-        pipeline.run_reconstruct()
-
-        sync_dev = torch.device("cuda") if torch.cuda.is_available() else None
-        proj_ms, proj_std = _time_runs(pipeline.run_forward, runs=runs, warmup=warmup, sync_device=sync_dev)
-        pipeline.run_forward()
-        recon_ms, recon_std = _time_runs(pipeline.run_reconstruct, runs=runs, warmup=warmup, sync_device=sync_dev)
-        pipeline.run_reconstruct()
-        assert pipeline.rec_id is not None
-        recon = astra.data2d.get(pipeline.rec_id).astype(np.float32, copy=False)
-
-        psnr = _psnr_db(phantom_2d, recon, data_range=float(phantom_2d.max() - phantom_2d.min()))
-        return MethodResult(method="ASTRA CUDA", proj_ms=proj_ms, recon_ms=recon_ms, psnr_db=psnr, proj_std_ms=proj_std, recon_std_ms=recon_std)
-    finally:
-        pipeline.close()
-
-
-# ----------------------------- Bench (ODL) -----------------------------
-
-
-def _odl_space_2d(image_size: int, pixel_size: float):
-    half = (image_size - 1) * pixel_size * 0.5
-    return odl.uniform_discr(
-        min_pt=[-half, -half],
-        max_pt=[half, half],
-        shape=[image_size, image_size],
-        dtype="float32",
-    )
-
-
-def _odl_partitions_2d(
-    angles: np.ndarray,
-    n_det: int,
-    det_spacing: float,
-    det_center: float,
-    det_offset: float,
-):
-    # ODL 的 fbp_op 需要 uniform discretization（内部会做 padding/resize）。
-    angles = angles.astype(np.float32, copy=False)
-    if angles.size >= 2:
-        dtheta = float(abs(angles[1] - angles[0]))
-    else:
-        dtheta = 1.0
-
-    a0 = float(angles[0])
-    a1 = float(angles[-1])
-    if a1 < a0:
-        a0, a1 = a1, a0
-    apart = odl.uniform_partition(min_pt=a0 - 0.5 * dtheta, max_pt=a1 + 0.5 * dtheta, shape=int(angles.size))
-
-    u_min = (0.0 - float(det_center)) * float(det_spacing) + float(det_offset)
-    u_max = ((float(n_det) - 1.0) - float(det_center)) * float(det_spacing) + float(det_offset)
-    if u_max < u_min:
-        u_min, u_max = u_max, u_min
-
-    det_spacing = float(det_spacing)
-    dpart = odl.uniform_partition(
-        min_pt=u_min - 0.5 * det_spacing,
-        max_pt=u_max + 0.5 * det_spacing,
-        shape=int(n_det),
-    )
-
-    return apart, dpart
-
-
-def _bench_odl_2d(
-    method: str,
-    impl: str,
-    geometry_kind: str,
-    geo,
-    phantom_2d: np.ndarray,
-    runs: int,
-    warmup: int,
-) -> MethodResult:
-    space = _odl_space_2d(int(geo.img_size_2d[0]), float(getattr(geo, "pixel_size", 1.0)))
-    phantom_el = space.element(phantom_2d.astype(np.float32, copy=False))
-
-    apart, dpart = _odl_partitions_2d(
-        geo.angles,
-        int(geo.n_detectors),
-        float(geo.detector_spacing),
-        float(geo.detector_center),
-        float(geo.detector_offset),
-    )
-
-    if geometry_kind == "parallel":
-        geom = odl.tomo.Parallel2dGeometry(apart, dpart)
-    elif geometry_kind == "fan":
-        geom = odl.tomo.FanBeamGeometry(
-            apart,
-            dpart,
-            src_radius=float(geo.source_distance),
-            det_radius=float(geo.detector_distance),
-        )
-    else:
-        raise ValueError(f"Unknown geometry_kind: {geometry_kind}")
-
-    ray_trafo = RayTransform(space, geom, impl=impl, use_cache=True)
-    fbp = odl.tomo.fbp_op(ray_trafo, filter_type="Ram-Lak")
-
-    _ = ray_trafo(phantom_el)
-    _ = fbp(ray_trafo(phantom_el))
-
-    sync_dev = torch.device("cuda") if impl == "astra_cuda" and torch.cuda.is_available() else None
-    proj_ms, proj_std = _time_runs(lambda: ray_trafo(phantom_el), runs=runs, warmup=warmup, sync_device=sync_dev)
-    sino = ray_trafo(phantom_el)
-
-    recon_ms, recon_std = _time_runs(lambda: fbp(sino), runs=runs, warmup=warmup, sync_device=sync_dev)
-    recon = fbp(sino)
-
-    recon_np = np.asarray(recon).astype(np.float32, copy=False)
-    psnr = _psnr_db(phantom_2d, recon_np, data_range=float(phantom_2d.max() - phantom_2d.min()))
-    return MethodResult(method=method, proj_ms=proj_ms, recon_ms=recon_ms, psnr_db=psnr, proj_std_ms=proj_std, recon_std_ms=recon_std)
-
-
-# ----------------------------- Bench (ASTRA 3D) -----------------------------
-
-
-def _bench_astra_cone_cuda(
-    phantom_2d: np.ndarray,
-    runs: int,
-    warmup: int,
-) -> MethodResult:
-    if not ASTRA_AVAILABLE:
-        return MethodResult(method="ASTRA CUDA", proj_ms=None, recon_ms=None, psnr_db=None, note="ASTRA not available")
-
-    geo = _make_tactomo_cone()
-    proj_geom, vol_geom = _astra_cone_geoms(geo)
-    vol_np = _stack_to_volume(phantom_2d, nz=geo.volume_size[2])
-
-    sync_dev = torch.device("cuda") if torch.cuda.is_available() else None
-
-    # 3D 工作量极大：默认用单次计时并复用输出，避免重复跑多遍导致耗时过长
-    # 注意：returnData=False 避免把巨大的 sinogram 从 GPU 拷回 CPU（会显著增加时间/内存且不影响 FDK）。
-    proj_ms, sino_id = _time_once(
-        lambda: astra.create_sino3d_gpu(vol_np, proj_geom, vol_geom, returnData=False),
-        sync_device=sync_dev,
-    )
-    rec_id = astra.data3d.create("-vol", vol_geom)
-
-    cfg = astra.astra_dict("FDK_CUDA")
-    cfg["ReconstructionDataId"] = rec_id
-    cfg["ProjectionDataId"] = sino_id
-    alg_id = astra.algorithm.create(cfg)
-
-    try:
-        recon_ms, _ = _time_once(lambda: astra.algorithm.run(alg_id), sync_device=sync_dev)
-        rec = np.asarray(astra.data3d.get(rec_id), dtype=np.float32)
-        mid = rec.shape[2] // 2
-        psnr = _psnr_db(phantom_2d, rec[:, :, mid], data_range=float(phantom_2d.max() - phantom_2d.min()))
-        return MethodResult(
-            method="ASTRA CUDA",
-            proj_ms=proj_ms,
-            recon_ms=recon_ms,
-            psnr_db=psnr,
-            proj_std_ms=None,
-            recon_std_ms=None,
-            note="PSNR 为中间层切片",
-        )
-    finally:
-        astra.algorithm.delete(alg_id)
-        astra.data3d.delete(sino_id)
-        astra.data3d.delete(rec_id)
-
-
-# ----------------------------- Reporting -----------------------------
-
-
-def _format_cell(v: Optional[float], ndigits: int = 2) -> str:
-    if v is None or (isinstance(v, float) and (np.isnan(v) or np.isinf(v))):
-        return "N/A"
-    return f"{v:.{ndigits}f}"
-
-
-def _print_table(title: str, results: List[MethodResult]) -> None:
-    print("\n" + "=" * 92)
-    print(title)
-    print("=" * 92)
-    header = f"{'Method':<18} | {'Proj (ms)':>10} | {'Recon (ms)':>10} | {'PSNR (dB)':>10} | Note"
-    print(header)
-    print("-" * len(header))
-    for r in results:
-        print(
-            f"{r.method:<18} | {_format_cell(r.proj_ms):>10} | {_format_cell(r.recon_ms):>10} | {_format_cell(r.psnr_db):>10} | {r.note}"
-        )
-
-
-def _plot_benchmark_svg(
-    out_path: Path,
-    geom_order: List[str],
-    method_order: List[str],
-    metrics: Dict[str, Dict[str, MethodResult]],
-) -> None:
-    _ensure_dir(out_path)
-
-    style = "seaborn-v0_8-whitegrid" if "seaborn-v0_8-whitegrid" in plt.style.available else "default"
-    plt.style.use(style)
-
-    fig, axes = plt.subplots(1, 3, figsize=(14.5, 4.8), dpi=120)
-    fig.suptitle("TacTomo Benchmark (Analytical Reconstruction)", fontsize=14, fontweight="bold")
-
-    metric_specs = [
-        ("proj_ms", "Forward Projection Time (ms)"),
-        ("recon_ms", "Analytical Reconstruction Time (ms)"),
-        ("psnr_db", "Projection→Reconstruction PSNR (dB)"),
-    ]
-
-    x = np.arange(len(geom_order), dtype=np.float32)
-    width = 0.18
-
-    palette = {
-        "TacTomo": "#1f77b4",
-        "ASTRA CUDA": "#ff7f0e",
-        "ODL+ASTRA CUDA": "#2ca02c",
-        "ASTRA CPU": "#7f7f7f",
-    }
-
-    for ax, (key, title) in zip(axes, metric_specs, strict=True):
-        for mi, method in enumerate(method_order):
-            vals: List[float] = []
-            for geom in geom_order:
-                r = metrics[geom].get(method)
-                v = getattr(r, key) if r is not None else None
-                vals.append(float(v) if v is not None else float("nan"))
-
-            offset = (mi - (len(method_order) - 1) / 2) * width
-            bars = ax.bar(
-                x + offset,
-                vals,
-                width=width,
-                label=method,
-                color=palette.get(method, None),
-                alpha=0.95,
-            )
-
-            for b, v in zip(bars, vals, strict=True):
-                if math.isnan(v):
-                    ax.text(
-                        b.get_x() + b.get_width() * 0.5,
-                        0.0,
-                        "N/A",
-                        ha="center",
-                        va="bottom",
-                        fontsize=8,
-                        rotation=90,
-                        color="#666666",
-                    )
-
-        ax.set_title(title, fontsize=11, fontweight="bold")
-        ax.set_xticks(x)
-        ax.set_xticklabels(geom_order, fontsize=10)
-        ax.grid(True, axis="y", alpha=0.3)
-        ax.set_ylim(bottom=0)
-
-    handles, labels = axes[0].get_legend_handles_labels()
-    fig.legend(
-        handles,
-        labels,
-        loc="upper center",
-        ncol=len(method_order),
-        frameon=False,
-        bbox_to_anchor=(0.5, 1.02),
-    )
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.92))
-
-    fig.savefig(out_path, format="svg", bbox_inches="tight")
-    plt.close(fig)
-
-
-# ----------------------------- Main -----------------------------
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--runs2d", type=int, default=10, help="2D 计时 runs（不含 warmup）")
-    parser.add_argument("--runs3d", type=int, default=1, help="3D 计时 runs（不含 warmup）")
-    parser.add_argument("--warmup2d", type=int, default=1, help="2D warmup 次数")
-    parser.add_argument(
-        "--warmup3d",
-        type=int,
-        default=0,
-        help="3D warmup 次数（默认 0：避免额外大规模 forward/backward；Taichi 编译已用小张量预热）",
-    )
-    parser.add_argument(
-        "--out",
-        type=str,
-        default=str(Path("docs/assets/benchmark.svg")),
-        help="输出 SVG 路径（建议放到 docs/assets）",
-    )
-    parser.add_argument("--skip_cone", action="store_true", help="跳过 Cone-beam 基准（仅用于快速验证脚本）")
-    args = parser.parse_args()
-
-    phantom_2d = _load_test_phantom_2d()
-    data_range = float(phantom_2d.max() - phantom_2d.min())
-    print(
-        f"[Info] Phantom: {phantom_2d.shape}, range=[{phantom_2d.min():.4f},{phantom_2d.max():.4f}], data_range={data_range:.4f}"
-    )
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[Info] Torch device: {device}")
-    print(f"[Info] ASTRA available: {ASTRA_AVAILABLE}")
-    print(f"[Info] ODL available: {ODL_AVAILABLE}")
-
-    results_by_geom: Dict[str, List[MethodResult]] = {}
-
-    # ---------------- Parallel ----------------
-    geo_parallel = _make_tactomo_parallel()
-    parallel_results: List[MethodResult] = []
-
-    parallel_results.append(
-        _bench_tactomo_2d(
-            "TacTomo",
-            geo_parallel,
-            phantom_2d,
-            config=ttm.FBPConfig(),
-            runs=int(args.runs2d),
-            warmup=int(args.warmup2d),
-            device=device,
-        )
-    )
-
-    if ASTRA_AVAILABLE:
-        parallel_results.append(
-            _bench_astra_parallel(
-                "ASTRA CUDA",
-                geo_parallel,
-                phantom_2d,
-                int(args.runs2d),
-                int(args.warmup2d),
-                use_cuda=True,
-            )
-        )
-        parallel_results.append(
-            _bench_astra_parallel(
-                "ASTRA CPU",
-                geo_parallel,
-                phantom_2d,
-                int(args.runs2d),
-                int(args.warmup2d),
-                use_cuda=False,
-            )
-        )
-    else:
-        parallel_results.append(MethodResult("ASTRA CUDA", None, None, None, note="ASTRA not available"))
-        parallel_results.append(MethodResult("ASTRA CPU", None, None, None, note="ASTRA not available"))
-
-    if ODL_AVAILABLE:
-        parallel_results.append(
-            _bench_odl_2d(
-                "ODL+ASTRA CUDA",
-                "astra_cuda",
-                "parallel",
-                geo_parallel,
-                phantom_2d,
-                int(args.runs2d),
-                int(args.warmup2d),
-            )
-        )
-    else:
-        parallel_results.append(MethodResult("ODL+ASTRA CUDA", None, None, None, note="ODL not available"))
-
-    results_by_geom["Parallel"] = parallel_results
-    _print_table("Parallel-beam (FBP)", parallel_results)
-    _cleanup_cuda(device)
-
-    # ---------------- Fan ----------------
-    geo_fan = _make_tactomo_fan()
-    fan_results: List[MethodResult] = []
-
-    fan_results.append(
-        _bench_tactomo_2d(
-            "TacTomo",
-            geo_fan,
-            phantom_2d,
-            config=ttm.FBPConfig(),
-            runs=int(args.runs2d),
-            warmup=int(args.warmup2d),
-            device=device,
-        )
-    )
-
-    if ASTRA_AVAILABLE:
-        fan_results.append(_bench_astra_fan_cuda(geo_fan, phantom_2d, int(args.runs2d), int(args.warmup2d)))
-    else:
-        fan_results.append(MethodResult("ASTRA CUDA", None, None, None, note="ASTRA not available"))
-
-    if ODL_AVAILABLE:
-        fan_results.append(
-            _bench_odl_2d(
-                "ODL+ASTRA CUDA",
-                "astra_cuda",
-                "fan",
-                geo_fan,
-                phantom_2d,
-                int(args.runs2d),
-                int(args.warmup2d),
-            )
-        )
-        fan_cpu = _bench_odl_2d(
-            "ASTRA CPU",
-            "astra_cpu",
-            "fan",
-            geo_fan,
-            phantom_2d,
-            int(args.runs2d),
-            int(args.warmup2d),
-        )
-        fan_cpu.note = "ASTRA CPU FBP（官方）不支持 fan-beam，改用 ODL astra_cpu"
-        fan_results.append(fan_cpu)
-    else:
-        fan_results.append(MethodResult("ODL+ASTRA CUDA", None, None, None, note="ODL not available"))
-        fan_results.append(MethodResult("ASTRA CPU", None, None, None, note="ODL not available"))
-
-    results_by_geom["Fan"] = fan_results
-    _print_table("Fan-beam (FBP)", fan_results)
-    _cleanup_cuda(device)
-
-    # ---------------- Cone ----------------
-    cone_results: List[MethodResult] = []
-    if args.skip_cone:
-        cone_results = [
-            MethodResult("TacTomo", None, None, None, note="skipped"),
-            MethodResult("ASTRA CUDA", None, None, None, note="skipped"),
-            MethodResult("ODL+ASTRA CUDA", None, None, None, note="ODL 无 FDK（当前版本）"),
-            MethodResult("ASTRA CPU", None, None, None, note="ASTRA CPU 不支持 3D"),
-        ]
-    else:
-        try:
-            cone_results.append(
-                _bench_tactomo_cone(
-                    phantom_2d,
-                    runs=int(args.runs3d),
-                    warmup=int(args.warmup3d),
-                    device=device,
-                )
-            )
+            func(*args)
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
         except Exception as e:
-            cone_results.append(
-                MethodResult("TacTomo", None, None, None, note=f"Exception: {type(e).__name__}")
+            print(f"  [Warmup Failed]: {e}")
+            print("  -> Skipping warmup...")
+
+    t_start = time.time()
+    for _ in range(n_iter):
+        res = func(*args)
+
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+    t_avg = (time.time() - t_start) / n_iter
+    return t_avg, res
+
+
+class BenchmarkRunner:
+    def __init__(self):
+        self.report_data = []
+
+    def log(self, geometry, library, t_proj, t_recon, psnr, note=""):
+        """
+        记录数据 (内部保持秒，输出转毫秒)
+        """
+        self.report_data.append(
+            {
+                "Geometry": geometry,
+                "Library": library,
+                "Proj Time (s)": t_proj,
+                "Recon Time (s)": t_recon,
+                "Total Time (s)": t_proj + t_recon,
+                "PSNR (dB)": psnr,
+                "Note": note,
+            }
+        )
+
+    def save_report(self):
+        # 创建副本用于转换单位
+        df = pd.DataFrame(self.report_data).copy()
+
+        # 转换为毫秒 (ms)
+        df["Proj Time (ms)"] = df["Proj Time (s)"] * 1000
+        df["Recon Time (ms)"] = df["Recon Time (s)"] * 1000
+        df["Total Time (ms)"] = df["Total Time (s)"] * 1000
+
+        # 移除秒列
+        df = df.drop(columns=["Proj Time (s)", "Recon Time (s)", "Total Time (s)"])
+
+        # 调整列顺序
+        cols = [
+            "Geometry",
+            "Library",
+            "Proj Time (ms)",
+            "Recon Time (ms)",
+            "Total Time (ms)",
+            "PSNR (dB)",
+            "Note",
+        ]
+        df = df[cols]
+
+        try:
+            # floatfmt 控制小数位数
+            md_table = df.to_markdown(index=False, floatfmt=".2f")
+            with open(
+                os.path.join(RESULTS_DIR, "benchmark_report.md"), "w", encoding="utf-8"
+            ) as f:
+                f.write("# CT Reconstruction Benchmark Report\n\n")
+                f.write(f"Generated on: {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n")
+                f.write(md_table)
+            print(
+                f"\nReport saved to {os.path.join(RESULTS_DIR, 'benchmark_report.md')}"
+            )
+        except:
+            print(df)
+
+    def plot_results(self, geometry_name, current_geo_results):
+        if not current_geo_results:
+            return
+
+        # 分离 GPU 结果和 CPU 参考结果
+        gpu_data = []
+        cpu_ref = None
+
+        for res in current_geo_results:
+            if res["Library"] == "ASTRA_CPU":
+                cpu_ref = res
+            else:
+                gpu_data.append(res)
+
+        if not gpu_data:
+            return
+
+        labels = [d["Library"] for d in gpu_data]
+        # 转换为毫秒
+        t_proj = [d["Proj Time (s)"] * 1000 for d in gpu_data]
+        t_recon = [d["Recon Time (s)"] * 1000 for d in gpu_data]
+        psnrs = [d["PSNR (dB)"] for d in gpu_data]
+
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6))
+
+        # --- Plot 1: Time (ms) ---
+        x = np.arange(len(labels))
+        width = 0.35
+
+        ax1.bar(x, t_proj, width, label="Projection", color="#4e79a7")
+        ax1.bar(
+            x, t_recon, width, bottom=t_proj, label="Reconstruction", color="#f28e2b"
+        )
+
+        ax1.set_ylabel("Time (ms)")
+        ax1.set_title(f"{geometry_name} - Execution Time (Lower is Better)")
+        ax1.set_xticks(x)
+        ax1.set_xticklabels(labels)
+
+        # [修改] 图例放在左上角
+        ax1.legend(loc="upper left")
+
+        # 标注 GPU 时间数值
+        for i, (tp, tr) in enumerate(zip(t_proj, t_recon)):
+            ax1.text(
+                i,
+                tp / 2,
+                f"{tp:.1f}",
+                ha="center",
+                va="center",
+                color="white",
+                fontsize=9,
+            )
+            ax1.text(
+                i,
+                tp + tr / 2,
+                f"{tr:.1f}",
+                ha="center",
+                va="center",
+                color="white",
+                fontsize=9,
+            )
+            ax1.text(
+                i,
+                tp + tr,
+                f"{tp+tr:.1f} ms",
+                ha="center",
+                va="bottom",
+                fontweight="bold",
             )
 
-        if ASTRA_AVAILABLE and getattr(astra, "use_cuda", lambda: False)():
+        # [修改] CPU 参考时间放在左上角，图例下方 (y=0.75 左右)
+        if cpu_ref:
+            cpu_proj_ms = cpu_ref["Proj Time (s)"] * 1000
+            cpu_recon_ms = cpu_ref["Recon Time (s)"] * 1000
+            cpu_total_ms = cpu_ref["Total Time (s)"] * 1000
+
+            cpu_text = (
+                f"Reference (ODL CPU):\n"
+                f"Proj: {cpu_proj_ms:.1f} ms\n"
+                f"Recon: {cpu_recon_ms:.1f} ms\n"
+                f"Total: {cpu_total_ms:.1f} ms"
+            )
+
+            # 这里的坐标是 axes 坐标系 (0-1)
+            ax1.text(
+                0.02,
+                0.78,
+                cpu_text,
+                transform=ax1.transAxes,
+                fontsize=10,
+                verticalalignment="top",
+                horizontalalignment="left",
+                bbox=dict(boxstyle="round", facecolor="wheat", alpha=0.5),
+            )
+
+        # --- Plot 2: PSNR ---
+        ax2.bar(x, psnrs, width=0.5, color="#59a14f")
+        ax2.set_ylabel("PSNR (dB)")
+        ax2.set_title(f"{geometry_name} - Reconstruction Quality")
+        ax2.set_xticks(x)
+        ax2.set_xticklabels(labels)
+        if len(psnrs) > 0:
+            ax2.set_ylim(bottom=max(0, min(psnrs) - 10))
+
+        for i, v in enumerate(psnrs):
+            ax2.text(i, v, f"{v:.2f} dB", ha="center", va="bottom", fontweight="bold")
+
+        plt.tight_layout()
+        save_path = os.path.join(
+            RESULTS_DIR, f"benchmark_{geometry_name.lower().replace(' ', '_')}.png"
+        )
+        plt.savefig(save_path, dpi=150)
+        plt.close()
+        print(f"Plot saved to: {save_path}")
+
+
+runner = BenchmarkRunner()
+
+
+# ==================== ODL + ASTRA CPU Helper ====================
+def run_odl_cpu_reference(
+    geometry_type,
+    phantom,
+    det_spacing,
+    n_detectors,
+    angle_range_tuple,
+    vol_lim,
+    sdd=None,
+    odd=None,
+):
+    """
+    使用 ODL + impl='astra_cpu' 运行 CPU 基准测试。
+    解决了 ASTRA 原生 CPU FBP 不支持 Fan Beam 的问题。
+    """
+    print(f"  -> Running ODL+ASTRA CPU Reference ({geometry_type})...")
+    try:
+        img_size = phantom.shape[0]
+
+        # 1. 定义空间
+        space = odl.uniform_discr(
+            [-vol_lim, -vol_lim],
+            [vol_lim, vol_lim],
+            [img_size, img_size],
+            dtype="float32",
+        )
+
+        # 2. 定义几何
+        # angle_range_tuple: (start, end, n_angles)
+        start, end, n_angles = angle_range_tuple
+        angle_partition = odl.uniform_partition(start, end, n_angles)
+        det_partition = odl.uniform_partition(
+            -n_detectors / 2 * det_spacing, n_detectors / 2 * det_spacing, n_detectors
+        )
+
+        if geometry_type == "parallel":
+            geom = odl.tomo.Parallel2dGeometry(angle_partition, det_partition)
+        else:  # fan
+            # 优先尝试 FanFlat
             try:
-                cone_results.append(
-                    _bench_astra_cone_cuda(
-                        phantom_2d,
-                        runs=int(args.runs3d),
-                        warmup=int(args.warmup3d),
-                    )
+                geom = odl.tomo.FanFlatGeometry(
+                    angle_partition, det_partition, src_radius=sdd, det_radius=odd
                 )
-            except Exception as e:
-                cone_results.append(
-                    MethodResult(
-                        "ASTRA CUDA", None, None, None, note=f"Exception: {type(e).__name__}"
-                    )
+            except AttributeError:
+                geom = odl.tomo.FanBeamGeometry(
+                    angle_partition, det_partition, src_radius=sdd, det_radius=odd
                 )
-        else:
-            cone_results.append(
-                MethodResult("ASTRA CUDA", None, None, None, note="ASTRA CUDA not available")
+
+        # 3. 定义算子 (使用 astra_cpu)
+        op = odl.tomo.RayTransform(space, geom, impl="astra_cpu")
+        fbp = odl.tomo.fbp_op(op)  # ODL 会自动选择适合 CPU 的 FBP 实现
+
+        # 4. 运行
+        p_odl = space.element(phantom)
+
+        t_proj, sino = timer(lambda: op(p_odl), n_iter=1, warmup=False)
+        t_recon, recon = timer(lambda: fbp(sino), n_iter=1, warmup=False)
+
+        psnr = compute_psnr(phantom, recon.asarray(), data_range=1)
+
+        return t_proj, t_recon, psnr
+
+    except Exception as e:
+        print(f"  [ODL CPU Failed]: {e}")
+        import traceback
+
+        traceback.print_exc()
+        return 0, 0, 0
+
+
+# ==================== 1. Parallel Beam Benchmark ====================
+def run_parallel_benchmark():
+    print("\n" + "=" * 60)
+    print("Running Parallel Beam Benchmark...")
+    print("=" * 60)
+
+    img_size = 512
+    n_angles = 768
+    n_detectors = 912
+    det_spacing = 42 * np.sqrt(2.0) / 912
+    pixel_size = 42 / 512
+
+    phantom = generate_phantom((img_size, img_size))
+    current_results = []
+
+    # --- 1. Tactomo ---
+    print("Benchmarking Tactomo...")
+    try:
+        geo = ParallelBeamGeometry(
+            image_size=img_size,
+            n_angles=n_angles,
+            n_detectors=n_detectors,
+            detector_spacing=det_spacing,
+            pixel_size=pixel_size,
+            detector_offset=0,
+        )
+        sim = CTSimulator(
+            geo, FBPConfig(), backend="torch", grad_enabled=False, inplace=False
+        )
+        p_torch = torch.from_numpy(phantom).cuda()
+
+        t_proj, sino_out = timer(
+            lambda x: sim.forward_project(x.clone()), p_torch, warmup=True
+        )
+        t_recon, recon_out = timer(
+            lambda x: sim.reconstruct(x.clone()), sino_out, warmup=True
+        )
+
+        psnr = compute_psnr(phantom, recon_out.cpu().numpy(), data_range=1)
+
+        res = {
+            "Geometry": "Parallel",
+            "Library": "Tactomo",
+            "Proj Time (s)": t_proj,
+            "Recon Time (s)": t_recon,
+            "Total Time (s)": t_proj + t_recon,
+            "PSNR (dB)": psnr,
+            "Note": "",
+        }
+        runner.report_data.append(res)
+        current_results.append(res)
+    except Exception as e:
+        print(f"Tactomo Failed: {e}")
+
+    # --- 2. ASTRA CUDA ---
+    print("Benchmarking ASTRA CUDA...")
+    try:
+        lim = img_size * pixel_size / 2
+        vol_geom = astra.create_vol_geom(img_size, img_size, -lim, lim, -lim, lim)
+        angles = np.linspace(0, np.pi, n_angles, False)
+        proj_geom = astra.create_proj_geom("parallel", det_spacing, n_detectors, angles)
+
+        def astra_run(algo_name, data, p_geom, v_geom):
+            pid = astra.create_projector("cuda", p_geom, v_geom)
+            if algo_name == "FP_CUDA":
+                vol_id = astra.data2d.create("-vol", v_geom, data)
+                sino_id = astra.data2d.create("-sino", p_geom)
+            else:
+                sino_id = astra.data2d.create("-sino", p_geom, data)
+                vol_id = astra.data2d.create("-vol", v_geom)
+
+            cfg = astra.astra_dict(algo_name)
+            cfg["ProjectorId"] = pid
+            cfg["ProjectionDataId"] = sino_id
+            # [Fix] Removed GPU_RAM
+
+            if algo_name == "FP_CUDA":
+                cfg["VolumeDataId"] = vol_id
+            else:
+                cfg["ReconstructionDataId"] = vol_id
+
+            alg_id = astra.algorithm.create(cfg)
+            astra.algorithm.run(alg_id)
+            res = astra.data2d.get(sino_id if algo_name == "FP_CUDA" else vol_id)
+
+            astra.algorithm.delete(alg_id)
+            astra.data2d.delete([sino_id, vol_id])
+            astra.projector.delete(pid)
+            return res
+
+        phantom_astra = np.ascontiguousarray(phantom)
+
+        t_proj, sino_astra = timer(
+            lambda p: astra_run("FP_CUDA", p.copy(), proj_geom, vol_geom),
+            phantom_astra,
+            warmup=True,
+        )
+        t_recon, recon_astra = timer(
+            lambda s: astra_run("FBP_CUDA", s.copy(), proj_geom, vol_geom),
+            sino_astra,
+            warmup=True,
+        )
+
+        psnr = compute_psnr(phantom, recon_astra, data_range=1)
+
+        res = {
+            "Geometry": "Parallel",
+            "Library": "ASTRA_CUDA",
+            "Proj Time (s)": t_proj,
+            "Recon Time (s)": t_recon,
+            "Total Time (s)": t_proj + t_recon,
+            "PSNR (dB)": psnr,
+            "Note": "",
+        }
+        runner.report_data.append(res)
+        current_results.append(res)
+    except Exception as e:
+        print(f"ASTRA CUDA Failed: {e}")
+
+    # --- 3. ODL (ASTRA Backend) ---
+    print("Benchmarking ODL+ASTRA_CUDA...")
+    try:
+        space = odl.uniform_discr(
+            [-img_size / 2 * pixel_size, -img_size / 2 * pixel_size],
+            [img_size / 2 * pixel_size, img_size / 2 * pixel_size],
+            [img_size, img_size],
+            dtype="float32",
+        )
+        angle_partition = odl.uniform_partition(0, np.pi, n_angles)
+        detector_partition = odl.uniform_partition(
+            -n_detectors / 2 * det_spacing, n_detectors / 2 * det_spacing, n_detectors
+        )
+        geom_odl = odl.tomo.Parallel2dGeometry(angle_partition, detector_partition)
+
+        op = odl.tomo.RayTransform(space, geom_odl, impl="astra_cuda")
+        fbp = odl.tomo.fbp_op(op)
+
+        p_odl = space.element(phantom)
+        t_proj, sino_odl = timer(lambda x: op(x.copy()), p_odl, warmup=True)
+        t_recon, recon_odl = timer(lambda x: fbp(x.copy()), sino_odl, warmup=True)
+
+        psnr = compute_psnr(phantom, recon_odl.asarray(), data_range=1)
+
+        res = {
+            "Geometry": "Parallel",
+            "Library": "ODL+ASTRA",
+            "Proj Time (s)": t_proj,
+            "Recon Time (s)": t_recon,
+            "Total Time (s)": t_proj + t_recon,
+            "PSNR (dB)": psnr,
+            "Note": "",
+        }
+        runner.report_data.append(res)
+        current_results.append(res)
+    except Exception as e:
+        print(f"ODL Failed: {e}")
+
+    # --- 4. ASTRA CPU (via ODL) ---
+    lim = img_size * pixel_size / 2
+    t_p_cpu, t_r_cpu, psnr_cpu = run_odl_cpu_reference(
+        "parallel", phantom, det_spacing, n_detectors, (0, np.pi, n_angles), lim
+    )
+
+    # 保持 Library 名称为 ASTRA_CPU 以便绘图函数将其作为参考处理
+    res_cpu = {
+        "Geometry": "Parallel",
+        "Library": "ASTRA_CPU",
+        "Proj Time (s)": t_p_cpu,
+        "Recon Time (s)": t_r_cpu,
+        "Total Time (s)": t_p_cpu + t_r_cpu,
+        "PSNR (dB)": psnr_cpu,
+        "Note": "Reference",
+    }
+    runner.report_data.append(res_cpu)
+    current_results.append(res_cpu)
+
+    # Plot
+    runner.plot_results("Parallel Beam", current_results)
+
+
+# ==================== 2. Fan Beam Benchmark ====================
+def run_fan_benchmark():
+    print("\n" + "=" * 60)
+    print("Running Fan Beam Benchmark...")
+    print("=" * 60)
+
+    img_size = 512
+    n_angles = 805
+    n_detectors = 1525
+    det_spacing = 0.13
+    pixel_size = 0.08203125
+    sdd = 200
+    odd = 200
+    angle_range = (0, 2 * np.pi)
+
+    phantom = generate_phantom((img_size, img_size))
+    current_results = []
+
+    # --- 1. Tactomo ---
+    print("Benchmarking Tactomo...")
+    try:
+        geo = FanBeamGeometry(
+            image_size=img_size,
+            n_angles=n_angles,
+            n_detectors=n_detectors,
+            detector_spacing=det_spacing,
+            pixel_size=pixel_size,
+            source_distance=sdd,
+            detector_distance=odd,
+            angle_range=angle_range,
+        )
+        sim = CTSimulator(
+            geo, FBPConfig(), backend="torch", grad_enabled=False, inplace=False
+        )
+        p_torch = torch.from_numpy(phantom).cuda()
+
+        t_proj, sino_out = timer(
+            lambda x: sim.forward_project(x.clone()), p_torch, warmup=True
+        )
+        t_recon, recon_out = timer(
+            lambda x: sim.reconstruct(x.clone()), sino_out, warmup=True
+        )
+
+        psnr = compute_psnr(phantom, recon_out.cpu().numpy(), data_range=1)
+
+        res = {
+            "Geometry": "FanBeam",
+            "Library": "Tactomo",
+            "Proj Time (s)": t_proj,
+            "Recon Time (s)": t_recon,
+            "Total Time (s)": t_proj + t_recon,
+            "PSNR (dB)": psnr,
+            "Note": "",
+        }
+        runner.report_data.append(res)
+        current_results.append(res)
+    except Exception as e:
+        print(f"Tactomo Failed: {e}")
+
+    # --- 2. ASTRA CUDA ---
+    print("Benchmarking ASTRA CUDA...")
+    try:
+        lim = img_size * pixel_size / 2
+        vol_geom = astra.create_vol_geom(img_size, img_size, -lim, lim, -lim, lim)
+        angles = np.linspace(angle_range[0], angle_range[1], n_angles, False)
+        proj_geom = astra.create_proj_geom(
+            "fanflat", det_spacing, n_detectors, angles, sdd, odd
+        )
+
+        def astra_run(algo_name, data, pg, vg):
+            pid = astra.create_projector("cuda", pg, vg)
+            if algo_name == "FP_CUDA":
+                vid = astra.data2d.create("-vol", vg, data)
+                sid = astra.data2d.create("-sino", pg)
+            else:
+                sid = astra.data2d.create("-sino", pg, data)
+                vid = astra.data2d.create("-vol", vg)
+
+            cfg = astra.astra_dict(algo_name)
+            cfg["ProjectorId"] = pid
+            cfg["ProjectionDataId"] = sid
+            # [Fix] Removed GPU_RAM
+
+            if algo_name == "FP_CUDA":
+                cfg["VolumeDataId"] = vid
+            else:
+                cfg["ReconstructionDataId"] = vid
+
+            alg = astra.algorithm.create(cfg)
+            astra.algorithm.run(alg)
+            res = astra.data2d.get(sid if algo_name == "FP_CUDA" else vid)
+
+            astra.projector.delete(pid)
+            astra.data2d.delete([sid, vid])
+            astra.algorithm.delete(alg)
+            return res
+
+        t_proj, sino_astra = timer(
+            lambda p: astra_run("FP_CUDA", p.copy(), proj_geom, vol_geom),
+            phantom,
+            warmup=True,
+        )
+        t_recon, recon_astra = timer(
+            lambda s: astra_run("FBP_CUDA", s.copy(), proj_geom, vol_geom),
+            sino_astra,
+            warmup=True,
+        )
+
+        psnr = compute_psnr(phantom, recon_astra, data_range=1)
+
+        res = {
+            "Geometry": "FanBeam",
+            "Library": "ASTRA_CUDA",
+            "Proj Time (s)": t_proj,
+            "Recon Time (s)": t_recon,
+            "Total Time (s)": t_proj + t_recon,
+            "PSNR (dB)": psnr,
+            "Note": "",
+        }
+        runner.report_data.append(res)
+        current_results.append(res)
+    except Exception as e:
+        print(f"ASTRA CUDA Failed: {e}")
+
+    # --- 3. ODL ---
+    print("Benchmarking ODL+ASTRA_CUDA...")
+    try:
+        space = odl.uniform_discr(
+            [-lim, -lim],
+            [lim, lim],
+            [img_size, img_size],
+            dtype="float32",
+        )
+        angle_partition = odl.uniform_partition(
+            angle_range[0], angle_range[1], n_angles
+        )
+        det_partition = odl.uniform_partition(
+            -n_detectors / 2 * det_spacing, n_detectors / 2 * det_spacing, n_detectors
+        )
+
+        try:
+            geom_odl = odl.tomo.FanFlatGeometry(
+                angle_partition, det_partition, src_radius=sdd, det_radius=odd
+            )
+        except AttributeError:
+            geom_odl = odl.tomo.FanBeamGeometry(
+                angle_partition, det_partition, src_radius=sdd, det_radius=odd
             )
 
-        cone_results.append(MethodResult("ODL+ASTRA CUDA", None, None, None, note="ODL 无 FDK（当前版本）"))
-        cone_results.append(MethodResult("ASTRA CPU", None, None, None, note="ASTRA CPU 不支持 3D"))
+        op = odl.tomo.RayTransform(space, geom_odl, impl="astra_cuda")
+        fbp = odl.tomo.fbp_op(op)
 
-    results_by_geom["Cone"] = cone_results
-    _print_table("Cone-beam (FDK)", cone_results)
+        p_odl = space.element(phantom)
+        t_proj, sino_odl = timer(lambda x: op(x.copy()), p_odl, warmup=True)
+        t_recon, recon_odl = timer(lambda x: fbp(x.copy()), sino_odl, warmup=True)
 
-    # ---------------- Plot ----------------
-    method_order = ["TacTomo", "ASTRA CUDA", "ODL+ASTRA CUDA", "ASTRA CPU"]
-    geom_order = ["Parallel", "Fan", "Cone"]
+        psnr = compute_psnr(phantom, recon_odl.asarray(), data_range=1)
 
-    metrics: Dict[str, Dict[str, MethodResult]] = {g: {r.method: r for r in results_by_geom[g]} for g in geom_order}
+        res = {
+            "Geometry": "FanBeam",
+            "Library": "ODL+ASTRA",
+            "Proj Time (s)": t_proj,
+            "Recon Time (s)": t_recon,
+            "Total Time (s)": t_proj + t_recon,
+            "PSNR (dB)": psnr,
+            "Note": "",
+        }
+        runner.report_data.append(res)
+        current_results.append(res)
+    except Exception as e:
+        print(f"ODL Failed: {e}")
 
-    out_path = Path(args.out)
-    _plot_benchmark_svg(out_path, geom_order, method_order, metrics)
-    print(f"\n[OK] Benchmark figure saved to: {out_path.as_posix()}")
-    return 0
+    # --- 4. ASTRA CPU (via ODL) ---
+    lim = img_size * pixel_size / 2
+    t_p_cpu, t_r_cpu, psnr_cpu = run_odl_cpu_reference(
+        "fan",
+        phantom,
+        det_spacing,
+        n_detectors,
+        (angle_range[0], angle_range[1], n_angles),
+        lim,
+        sdd,
+        odd,
+    )
+
+    res_cpu = {
+        "Geometry": "FanBeam",
+        "Library": "ASTRA_CPU",
+        "Proj Time (s)": t_p_cpu,
+        "Recon Time (s)": t_r_cpu,
+        "Total Time (s)": t_p_cpu + t_r_cpu,
+        "PSNR (dB)": psnr_cpu,
+        "Note": "Reference",
+    }
+    runner.report_data.append(res_cpu)
+    current_results.append(res_cpu)
+
+    runner.plot_results("Fan Beam", current_results)
+
+
+# ==================== 3. Cone Beam Benchmark ====================
+def run_cone_benchmark():
+    print("\n" + "=" * 60)
+    print("Running Cone Beam Benchmark (Tactomo vs Astra CUDA)...")
+    print("=" * 60)
+
+    # Params
+    vol_shape = (512, 512, 512)
+    n_angles = 965
+    det_shape = (1152, 1152)
+    det_spacing = 0.11
+    pixel_size = 42 / 512
+    sdd = 600.0
+    odd = 400.0
+    angle_range = (0, 2 * np.pi)
+
+    print("Generating 3D Phantom...")
+    try:
+        phantom = generate_phantom(vol_shape)
+    except MemoryError:
+        print("Not enough memory for 3D Phantom.")
+        return
+
+    current_results = []
+
+    # --- 1. Tactomo ---
+    print("Benchmarking Tactomo...")
+    try:
+        geo = ConeBeamGeometry(
+            volume_size=vol_shape,
+            n_angles=n_angles,
+            detector_size=det_shape,
+            detector_spacing=(det_spacing, det_spacing),
+            source_distance=sdd,
+            detector_distance=odd,
+            voxel_size=(pixel_size, pixel_size, pixel_size),
+            angle_range=angle_range,
+            unit="mm",
+        )
+        sim = CTSimulator(geo, FDKConfig(), backend="torch", grad_enabled=False)
+        p_torch = torch.from_numpy(phantom).cuda()
+
+        torch.cuda.empty_cache()
+        gc.collect()
+
+        t_proj, sino_out = timer(
+            lambda x: sim.forward_project(x.clone()), p_torch, n_iter=1, warmup=False
+        )
+        t_recon, recon_out = timer(
+            lambda x: sim.reconstruct(x.clone()), sino_out, n_iter=1, warmup=False
+        )
+
+        mid_idx = vol_shape[0] // 2
+        psnr = compute_psnr(
+            phantom[:,:,mid_idx], recon_out[:,:,mid_idx].cpu().numpy(), data_range=1
+        )
+
+        res = {
+            "Geometry": "ConeBeam",
+            "Library": "Tactomo",
+            "Proj Time (s)": t_proj,
+            "Recon Time (s)": t_recon,
+            "Total Time (s)": t_proj + t_recon,
+            "PSNR (dB)": psnr,
+            "Note": "",
+        }
+        runner.report_data.append(res)
+        current_results.append(res)
+    except Exception as e:
+        print(f"Tactomo ConeBeam Failed: {e}")
+
+    del p_torch, sino_out, recon_out
+    torch.cuda.empty_cache()
+    gc.collect()
+
+    # --- 2. ASTRA CUDA ---
+    print("Benchmarking ASTRA CUDA 3D...")
+    try:
+        lim = vol_shape[0] * pixel_size / 2
+        vol_geom = astra.create_vol_geom(
+            vol_shape[0], vol_shape[1], vol_shape[2], -lim, lim, -lim, lim, -lim, lim
+        )
+        angles = np.linspace(angle_range[0], angle_range[1], n_angles, False)
+        proj_geom = astra.create_proj_geom(
+            "cone",
+            det_spacing,
+            det_spacing,
+            det_shape[0],
+            det_shape[1],
+            angles,
+            sdd,
+            odd,
+        )
+
+        def astra_run_3d(algo, d, pg, vg):
+            # [Fix] Removed GPU_RAM
+            if "FP" in algo:
+                vid = astra.data3d.create("-vol", vg, d)
+                sid = astra.data3d.create("-sino", pg)
+                cfg = astra.astra_dict(algo)
+                cfg["ProjectionDataId"] = sid
+                cfg["VolumeDataId"] = vid
+                alg = astra.algorithm.create(cfg)
+                astra.algorithm.run(alg)
+                res = astra.data3d.get(sid)
+            else:
+                sid = astra.data3d.create("-sino", pg, d)
+                vid = astra.data3d.create("-vol", vg)
+                cfg = astra.astra_dict(algo)
+                cfg["ProjectionDataId"] = sid
+                cfg["ReconstructionDataId"] = vid
+                alg = astra.algorithm.create(cfg)
+                astra.algorithm.run(alg)
+                res = astra.data3d.get(vid)
+
+            astra.algorithm.delete(alg)
+            astra.data3d.delete([vid, sid])
+            return res
+
+        phantom_astra = np.ascontiguousarray(phantom.transpose(2, 0, 1))
+
+        t_proj, sino_astra = timer(
+            lambda p: astra_run_3d("FP3D_CUDA", p, proj_geom, vol_geom),
+            phantom_astra,
+            n_iter=1,
+            warmup=False,
+        )
+        t_recon, recon_astra = timer(
+            lambda s: astra_run_3d("FDK_CUDA", s, proj_geom, vol_geom),
+            sino_astra,
+            n_iter=1,
+            warmup=False,
+        )
+
+        mid_z = vol_shape[2] // 2
+        p_slice = phantom[:, :, mid_z]
+        r_slice = recon_astra[mid_z, :, :]
+
+        psnr = compute_psnr(p_slice, r_slice, data_range=1)
+
+        res = {
+            "Geometry": "ConeBeam",
+            "Library": "ASTRA_CUDA",
+            "Proj Time (s)": t_proj,
+            "Recon Time (s)": t_recon,
+            "Total Time (s)": t_proj + t_recon,
+            "PSNR (dB)": psnr,
+            "Note": "",
+        }
+        runner.report_data.append(res)
+        current_results.append(res)
+    except Exception as e:
+        print(f"ASTRA Cone Beam failed: {e}")
+
+    runner.plot_results("Cone Beam", current_results)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    if not torch.cuda.is_available():
+        print("WARNING: CUDA is not available.")
+
+    run_parallel_benchmark()
+    run_fan_benchmark()
+    run_cone_benchmark()
+
+    runner.save_report()

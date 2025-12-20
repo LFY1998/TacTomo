@@ -31,3 +31,5 @@ ENV/
 # Logs
 *.log
 /legacy/Simulator_legacy_single_file.py
+!/benchmark_results/*.png
+!/unit_test/test_phantom.npy

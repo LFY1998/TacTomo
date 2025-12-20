@@ -227,10 +227,11 @@ def test_conebeam_fdk_no_grad():
         config=FDKConfig(),
         backend='torch',
         grad_enabled=False,
+        # device=torch.device("cuda:0")
     )
     import scipy
     # phantom_2d = create_shepp_logan(128)
-    phantom_2d = np.load(r"J:\MAR Data\Train\Image\Target\body3\target_2560.npy")
+    phantom_2d = np.load(r"unit_test\test_phantom.npy")
     phantom_3d = np.stack([phantom_2d] * 512, axis=2).astype(np.float32)
     phantom_torch = torch.from_numpy(phantom_3d).cuda()
 
@@ -614,6 +615,6 @@ if __name__ == "__main__":
     #         print(f"Available tests: {', '.join(tests.keys())}")
     # else:
     #     run_all_tests()
-    test_parallel_beam_no_grad()
-    test_fanbeam_no_grad()
+    # test_parallel_beam_no_grad()
+    # test_fanbeam_no_grad()
     test_conebeam_fdk_no_grad()

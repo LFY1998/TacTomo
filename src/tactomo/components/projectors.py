@@ -867,7 +867,7 @@ class ConeBeamProjector(ProjectionOperator):
 
                 return volume_cpu
             raise
-        if proj.device == device_obj:
+        if proj.device == device_obj or device_obj == torch.device("cuda"):
             # 一次性重建：用 set-kernel 避免 volume 的读-改-写
             conebeam_backward_set_kernel(
                 proj,
@@ -987,5 +987,3 @@ class ConeBeamProjector(ProjectionOperator):
 
 
 # ==================== Filters ====================
-
-
