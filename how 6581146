@@ -1,0 +1,59 @@
+[33m7fd9eb4[m[33m ([m[1;36mHEAD[m[33m, [m[1;32mautodiff[m[33m)[m HEAD@{0}: checkout: moving from autodiff to 7fd9eb4fe2d01d65e2d4f595379e77cc4e8f4ad5
+[33m7fd9eb4[m[33m ([m[1;36mHEAD[m[33m, [m[1;32mautodiff[m[33m)[m HEAD@{1}: checkout: moving from 7fd9eb4fe2d01d65e2d4f595379e77cc4e8f4ad5 to autodiff
+[33m7fd9eb4[m[33m ([m[1;36mHEAD[m[33m, [m[1;32mautodiff[m[33m)[m HEAD@{2}: checkout: moving from autodiff to 7fd9eb4fe2d01d65e2d4f595379e77cc4e8f4ad5
+[33m7fd9eb4[m[33m ([m[1;36mHEAD[m[33m, [m[1;32mautodiff[m[33m)[m HEAD@{3}: checkout: moving from 65811466765af3202ce6630b50aec9b68947d5db to autodiff
+[33m6581146[m HEAD@{4}: commit: ```
+[33m8879029[m HEAD@{5}: commit: ```
+[33mfe6b707[m HEAD@{6}: commit: refactor(ct_sim): 移除旧版兼容导入接口
+[33m9d26684[m HEAD@{7}: commit: refactor(core): 重构核心模拟器代码结构
+[33m9775772[m HEAD@{8}: commit: chore(project): 移除项目IDE配置与开发日志文件
+[33m5c75f1e[m HEAD@{9}: checkout: moving from autodiff to 5c75f1e0b92387015754f20ab4ed2bce4178cc89
+[33m7fd9eb4[m[33m ([m[1;36mHEAD[m[33m, [m[1;32mautodiff[m[33m)[m HEAD@{10}: commit: feat(simulator): 移除CT仿真框架核心模块
+[33m5c75f1e[m HEAD@{11}: commit: refactor(Simulator): 移除锥束步进射线追踪实现
+[33md7d34d8[m HEAD@{12}: commit: feat(ct): 引入重建配置类并重构 SART 重建器
+[33m590c484[m HEAD@{13}: commit: feat(Simulator): 调整SART重建算法参数并更新测试配置
+[33ma7bc23e[m HEAD@{14}: commit: feat(reconstruction): 实现 OS-SART 重建器的预条件支持
+[33maa59258[m HEAD@{15}: commit: feat(Simulator): 实现 OS-SART 重建算法支持
+[33m3f53e21[m HEAD@{16}: commit: refactor(simulator): 重构双线性插值实现以提升物理一致性
+[33m3922082[m HEAD@{17}: commit: feat(simulator): 实现手写梯度核以替代 Taichi 自动微分
+[33m8b46da5[m HEAD@{18}: commit: refactor(Simulator): 重构插值与积分函数以增强AD安全性
+[33m22851f3[m HEAD@{19}: commit: feat(simulator): 重构插值与积分函数以增强AD兼容性与数值稳定性
+[33mfbd6115[m HEAD@{20}: commit: feat(simulator): 改进 Joseph 积分算法并支持梯度计算
+[33m3f09a5d[m HEAD@{21}: commit: refactor(projection): 重构投影算子以支持Joseph射线追踪并移除步进法
+[33m9162e65[m HEAD@{22}: checkout: moving from master to autodiff
+[33mdc84001[m[33m ([m[1;32mmaster[m[33m)[m HEAD@{23}: checkout: moving from autodiff to master
+[33m9162e65[m HEAD@{24}: checkout: moving from 9162e6588dc3f79fe0f434f550079b2d6d1a86d3 to autodiff
+[33m9162e65[m HEAD@{25}: checkout: moving from master to 9162e6588dc3f79fe0f434f550079b2d6d1a86d3
+[33mdc84001[m[33m ([m[1;32mmaster[m[33m)[m HEAD@{26}: commit: chore: 更新 .gitignore 文件
+[33m2965286[m HEAD@{27}: commit: feat(simulator): 实现射线驱动反向投影算法
+[33m9162e65[m HEAD@{28}: commit: feat(Simulator): 引入 inplace 操作支持并优化插值方法
+[33mf834a2d[m HEAD@{29}: commit: perf(sim): 优化 ConeBeam FDK 重建性能与显存管理
+[33mea581fd[m HEAD@{30}: commit: refactor(simulator): 重构锥束后向投影内核以提升性能
+[33m822f108[m HEAD@{31}: commit: refactor(projection): 将投影插值方法从Lanczos-2替换为Cubic插值
+[33mce5baa1[m HEAD@{32}: commit: fix(test): 调整体素大小以匹配实际数据尺寸
+[33mc804bdc[m HEAD@{33}: commit: refactor(simulator): 统一使用 ti.types.ndarray 直连路径
+[33mcca58f9[m HEAD@{34}: commit: refactor(Simulator): 重构投影函数以使用 torch.Tensor 和 Taichi ndarray 直连
+[33m417fe0f[m HEAD@{35}: commit: feat(simulator): 优化并行束与扇形束投影性能
+[33m38ee4a9[m HEAD@{36}: commit: feat(simulator): 实现锥束投影的高性能 torch-taichi 直连加速
+[33me92c170[m HEAD@{37}: commit: feat(simulator): 添加最小短扫角度计算与显示
+[33mb65cf44[m HEAD@{38}: commit: fix(test): 调整锥束CT几何参数以优化重建质量
+[33m1ce5077[m HEAD@{39}: commit: feat(ct): 添加探测器切向偏移参数支持
+[33m65cedf2[m HEAD@{40}: commit: fix(Simulator): 优化锥束反投影归一化因子计算
+[33m111189d[m HEAD@{41}: commit: refactor(simulator): 统一几何类中的乘号符号并优化Taichi字段处理
+[33mc4a207e[m HEAD@{42}: commit: feat(ct): 实现扇束和锥束的自适应冗余加权及扫描模式识别
+[33mab893cb[m HEAD@{43}: commit: 合并
+[33m9620ecd[m HEAD@{44}: commit: fix(simulator): 添加角度步进量加权计算
+[33m660f588[m HEAD@{45}: commit: feat(test): 更新锥束FDK测试配置并启用新测试
+[33m2b2d402[m HEAD@{46}: commit: feat(simulator): 实现 Joseph 射线积分算法并替换 Siddon 算法
+[33mc691eb2[m HEAD@{47}: commit: feat(simulator): 增强CT几何配置与采样验证功能
+[33m73fbd97[m HEAD@{48}: commit: fix(simulator): 修正图像坐标转换逻辑
+[33me55edb2[m HEAD@{49}: commit: chore(config): 添加.gitignore文件以忽略特定文件类型
+[33m37d99a2[m HEAD@{50}: commit: feat(simulator): 实现迭代式CT重建分析器并优化几何参数配置
+[33m3c79fcd[m HEAD@{51}: commit: chore(results): 移除旧的重建结果图像文件
+[33m3d11d97[m HEAD@{52}: commit: feat(ctsim): 实现采样定理验证和插值优化
+[33m544ddf0[m HEAD@{53}: commit: feat(ct): 实现FDK标准锥束重建算法
+[33mc7c1c92[m HEAD@{54}: commit: ```
+[33me403cc2[m HEAD@{55}: commit: ```
+[33m0c89b4f[m HEAD@{56}: commit (amend): fix(Simulator):修复光线与包围盒求交逻辑并增强Taichi字段管理
+[33m90759ea[m HEAD@{57}: commit: fix(Simulator):修复光线与包围盒求交逻辑并增强Taichi字段管理
+[33mfdc930a[m HEAD@{58}: commit (initial): ```
