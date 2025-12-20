@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=68", "wheel", "setuptools_scm[toml]>=8"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "tactomo"
-version = "0.1.0"
+dynamic = ["version"]
 description = "TacTomo: 基于 Taichi 的 CT 仿真与重建框架（PyTorch 可选安装）"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -32,4 +32,8 @@ include-package-data = false
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools_scm]
+version_scheme = "post-release"
+local_scheme = "node-and-date"
 

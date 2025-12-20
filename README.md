@@ -8,6 +8,12 @@ TacTomo（`import tactomo`）是一个基于 **Taichi** 的 CT 仿真与重建�
 pip install tactomo
 ```
 
+从 Git 安装（用于获取最新提交/修复，推荐固定 tag 或 commit 以保证可复现）：
+
+```bash
+pip install "tactomo @ git+https://github.com/LFY1998/TacTomo.git@main"
+```
+
 说明：
 - TacTomo 不在依赖中固定 `torch`（因为不同平台/CUDA 版本安装方式不同），如需使用投影/重建与 autograd，请自行安装匹配版本的 PyTorch。
 - Taichi 与 NumPy 会随 TacTomo 一起安装（见 `pyproject.toml` 的依赖声明）。
