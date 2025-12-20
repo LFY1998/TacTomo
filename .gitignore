@@ -33,3 +33,9 @@ ENV/
 /legacy/Simulator_legacy_single_file.py
 !/benchmark_results/*.png
 !/unit_test/test_phantom.npy
+/docs/TAICHI_DEV_MANUAL.md
+/docs/TROUBLESHOOTING.md
+/docs/PROJECT_MANUAL.md
+/docs/MIGRATION_GUIDE.md
+/docs/DEVLOG_PARALLEL_FAN_OPT.md
+/docs/DEVLOG_CONEBEAM_FDK_OPT.md
