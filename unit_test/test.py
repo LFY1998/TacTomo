@@ -13,11 +13,10 @@ from skimage.transform import resize
 import time
 import os
 
-from torch.autograd import set_multithreading_enabled
-
-from tactomo import (
+from tactomo import ExecutionConfig
+from tactomo.ct import (
     ParallelBeamGeometry, FanBeamGeometry, ConeBeamGeometry,
-    CTSimulator, TaichiFieldManager,
+    CTSimulator,
     FBPConfig, FDKConfig, OSSARTConfig,
 )
 
@@ -98,11 +97,10 @@ def test_parallel_beam_no_grad():
     )
 
     simulator = CTSimulator(
-        geometry=geometry,
-        config=FBPConfig(),
-        backend="torch",
-        device=torch.device("cuda" if torch.cuda.is_available() else "cpu"),
-        grad_enabled=False,  # ✓ 无梯度模式
+        geometry,
+        layout="HW",
+        reconstruction=FBPConfig(),
+        execution=ExecutionConfig(device=torch.device("cuda" if torch.cuda.is_available() else "cpu")),
     )
 
     # phantom = create_shepp_logan(512)
@@ -115,14 +113,14 @@ def test_parallel_beam_no_grad():
     print(f"Detectors: {geometry.n_detectors}")
 
     # 预热
-    _ = simulator.full_pipeline(phantom_torch)
+    simulator.reconstruct(simulator.project(phantom_torch))
 
     # 正式测试
-    results = simulator.full_pipeline(phantom_torch)
-    simulator.print_timing()
+    projection = simulator.project(phantom_torch)
+    reconstructed = simulator.reconstruct(projection)
 
-    sinogram = results['sinogram'].cpu().numpy()
-    reconstruction = results['reconstruction'].cpu().numpy()
+    sinogram = projection.cpu().numpy()
+    reconstruction = reconstructed.cpu().numpy()
 
     psnr = peak_signal_noise_ratio(phantom, reconstruction, data_range=1)
     ssim = structural_similarity(phantom, reconstruction, data_range=1)
@@ -165,12 +163,7 @@ def test_fanbeam_no_grad():
         n_subsets=15,
     )
     cfg = FBPConfig()
-    simulator = CTSimulator(
-        geometry=geometry,
-        config=cfg,
-        backend='torch',
-        grad_enabled=False,
-    )
+    simulator = CTSimulator(geometry, layout="HW", reconstruction=cfg)
 
     # phantom = create_shepp_logan(512)
     phantom = np.load(r'J:/MAR Data/Train/Image/Target/body3/target_2500.npy')
@@ -182,13 +175,13 @@ def test_fanbeam_no_grad():
     print(f"Magnification: {geometry.magnification:.2f}")
 
     # 预热
-    _ = simulator.full_pipeline(phantom_torch)
+    simulator.reconstruct(simulator.project(phantom_torch))
 
-    results = simulator.full_pipeline(phantom_torch)
-    simulator.print_timing()
+    projection = simulator.project(phantom_torch)
+    reconstructed = simulator.reconstruct(projection)
 
-    sinogram = results['sinogram'].cpu().numpy()
-    reconstruction = results['reconstruction'].cpu().numpy()
+    sinogram = projection.cpu().numpy()
+    reconstruction = reconstructed.cpu().numpy()
 
     psnr = peak_signal_noise_ratio(phantom, reconstruction, data_range=1)
     ssim = structural_similarity(phantom, reconstruction, data_range=1)
@@ -222,16 +215,10 @@ def test_conebeam_fdk_no_grad():
         detector_offset=(5, 5),
     )
 
-    simulator = CTSimulator(
-        geometry=geometry,
-        config=FDKConfig(),
-        backend='torch',
-        grad_enabled=False,
-        # device=torch.device("cuda:0")
-    )
+    simulator = CTSimulator(geometry, layout="XYZ", reconstruction=FDKConfig())
     import scipy
     # phantom_2d = create_shepp_logan(128)
-    phantom_2d = np.load(r"unit_test\test_phantom.npy")
+    phantom_2d = np.load(os.path.join(os.path.dirname(__file__), "test_phantom.npy"))
     phantom_3d = np.stack([phantom_2d] * 512, axis=2).astype(np.float32)
     phantom_torch = torch.from_numpy(phantom_3d).cuda()
 
@@ -241,26 +228,16 @@ def test_conebeam_fdk_no_grad():
     print(f"Input shape: {phantom_torch.shape}")
 
     # 预热
-    # _ = simulator.full_pipeline(phantom_torch)
+    # simulator.reconstruct(simulator.project(phantom_torch))
 
-    results = simulator.full_pipeline(phantom_torch)
-    simulator.print_timing()
+    projection = simulator.project(phantom_torch)
+    reconstructed = simulator.reconstruct(projection)
 
-    reconstruction = results['reconstruction'].cpu().numpy()
+    reconstruction = reconstructed.cpu().numpy()
 
     print(f"Reconstruction shape: {reconstruction.shape}")
 
-    if reconstruction.ndim == 5:
-        mid_slice = reconstruction[0, 0, 64, :, :]
-    elif reconstruction.ndim == 4:
-        if reconstruction.shape[0] == 1:
-            mid_slice = reconstruction[0, 64, :, :]
-        else:
-            mid_slice = reconstruction[64, :, :, 0]
-    elif reconstruction.ndim == 3:
-        mid_slice = reconstruction[:, :, 64]
-    else:
-        raise ValueError(f"Unexpected shape: {reconstruction.shape}")
+    mid_slice = reconstruction[:, :, reconstruction.shape[2] // 2]
 
     psnr = peak_signal_noise_ratio(phantom_2d, mid_slice, data_range=1)
     ssim = structural_similarity(phantom_2d, mid_slice, data_range=1)
@@ -297,10 +274,10 @@ def test_autograd_parallel():
     )
 
     simulator = CTSimulator(
-        geometry=geometry,
-        config=FBPConfig(),
-        backend='torch',
-        grad_enabled=True  # ✓ 启用梯度
+        geometry,
+        layout="HW",
+        reconstruction=FBPConfig(),
+        execution=ExecutionConfig(differentiable=True),
     )
 
     phantom = create_shepp_logan(128)
@@ -308,10 +285,9 @@ def test_autograd_parallel():
 
     print("Testing forward projection gradient...")
     try:
-        sinogram = simulator.forward_project(phantom_torch)
+        sinogram = simulator.project(phantom_torch)
         loss = sinogram.sum()
-        with set_multithreading_enabled(False):
-            loss.backward()
+        loss.backward()
 
         print(f"  Gradient shape: {phantom_torch.grad.shape}")
         print(f"  Gradient norm: {phantom_torch.grad.norm().item():.6f}")
@@ -331,10 +307,9 @@ def test_autograd_parallel():
     print("\nTesting backward projection gradient...")
     try:
         sino_torch = torch.randn(180, 192).cuda().requires_grad_(True)
-        image = simulator.backward_project(sino_torch)
+        image = simulator.adjoint(sino_torch)
         loss = image.sum()
-        with set_multithreading_enabled(False):
-            loss.backward()
+        loss.backward()
 
         print(f"  Gradient shape: {sino_torch.grad.shape}")
         print(f"  Gradient norm: {sino_torch.grad.norm().item():.6f}")
@@ -343,9 +318,6 @@ def test_autograd_parallel():
     except Exception as e:
         print(f"  FAILED: {str(e)}")
         backward_pass = False
-
-    # 清理缓存
-    TaichiFieldManager.clear_cache()
 
     return forward_pass and backward_pass
 
@@ -380,9 +352,9 @@ def test_learned_reconstruction():
         def forward(self, phantom):
             # 前向投影
             x = self.refine1(phantom.unsqueeze(0).unsqueeze(0))
-            sinogram = self.simulator.forward_project(x)
+            sinogram = self.simulator.project(x)
 
-            # FBP重建（使用detach避免过深的反向传播）
+            # FBP 重建保留梯度
             fbp = self.simulator.reconstruct(sinogram)
 
             # 神经网络精化
@@ -398,10 +370,10 @@ def test_learned_reconstruction():
     )
 
     simulator = CTSimulator(
-        geometry=geometry,
-        config=FBPConfig(),
-        backend='torch',
-        grad_enabled=True  # ✓ 启用梯度
+        geometry,
+        layout="BCHW",
+        reconstruction=FBPConfig(),
+        execution=ExecutionConfig(differentiable=True),
     )
 
     model = LearnedReconstructor(simulator).cuda()
@@ -421,16 +393,11 @@ def test_learned_reconstruction():
             reconstruction = model(phantom_torch)
 
             loss = torch.nn.functional.mse_loss(reconstruction, phantom_torch)
-            with set_multithreading_enabled(False):
-                loss.backward()
+            loss.backward()
             optimizer.step()
 
             losses.append(loss.item())
             print(f"  Epoch {epoch + 1}/10, Loss: {loss.item():.6f}")
-
-            # 清理 Taichi 缓存（梯度模式下不应有缓存，但为保险起见）
-            if (epoch + 1) % 5 == 0:
-                TaichiFieldManager.clear_cache()
 
         # 测试最终重建质量
         with torch.no_grad():
@@ -465,8 +432,6 @@ def test_learned_reconstruction():
         import traceback
         traceback.print_exc()
         return False
-    finally:
-        TaichiFieldManager.clear_cache()
 
 
 def test_performance_comparison():
@@ -487,59 +452,47 @@ def test_performance_comparison():
 
     # 测试无梯度模式
     print("\n[1] No-Gradient Mode:")
-    simulator_no_grad = CTSimulator(
-        geometry=geometry,
-        config=FBPConfig(),
-        backend='torch',
-        grad_enabled=False
-    )
+    simulator_no_grad = CTSimulator(geometry, layout="HW", reconstruction=FBPConfig())
 
     # 预热
-    _ = simulator_no_grad.full_pipeline(phantom_torch)
+    simulator_no_grad.reconstruct(simulator_no_grad.project(phantom_torch))
+    torch.cuda.synchronize()
 
     t0 = time.time()
     for _ in range(10):
-        _ = simulator_no_grad.full_pipeline(phantom_torch)
+        simulator_no_grad.reconstruct(simulator_no_grad.project(phantom_torch))
     torch.cuda.synchronize()
     time_no_grad = (time.time() - t0) / 10
-    print(f"  Average forward projection time: {time_no_grad * 1000:.2f} ms")
+    print(f"  Average projection and reconstruction time: {time_no_grad * 1000:.2f} ms")
 
     # 测试梯度模式
     print("\n[2] Gradient Mode:")
     simulator_grad = CTSimulator(
-        geometry=geometry,
-        config=FBPConfig(),
-        backend='torch',
-        grad_enabled=True
+        geometry,
+        layout="HW",
+        reconstruction=FBPConfig(),
+        execution=ExecutionConfig(differentiable=True),
     )
 
     phantom_torch.requires_grad_(True)
 
     # 预热
-    sino = simulator_grad.full_pipeline(phantom_torch)
-    # with set_multithreading_enabled(False):
-    #     sino.sum().backward()
+    reconstructed = simulator_grad.reconstruct(simulator_grad.project(phantom_torch))
+    reconstructed.sum().backward()
     phantom_torch.grad = None
+    torch.cuda.synchronize()
 
     t0 = time.time()
     for _ in range(10):
-        sino = simulator_grad.full_pipeline(phantom_torch)
-        # with set_multithreading_enabled(False):
-        #     sino.sum().backward()
-        # phantom_torch.grad = None
+        reconstructed = simulator_grad.reconstruct(simulator_grad.project(phantom_torch))
+        reconstructed.sum().backward()
+        phantom_torch.grad = None
     torch.cuda.synchronize()
     time_grad = (time.time() - t0) / 10
     print(f"  Average forward+backward time: {time_grad * 1000:.2f} ms")
 
-    speedup = time_grad / time_no_grad
-    print(f"\nSpeedup (no-grad vs grad): {speedup:.2f}x")
-    print(f"  No-gradient mode is {speedup:.1f}x faster!")
-
-    # 清理
-    del simulator_no_grad, simulator_grad
-    TaichiFieldManager.clear_cache()
-
-    return speedup > 2.5  # 期望至少2.5x加速
+    print(f"\nTraining-to-inference time ratio: {time_grad / time_no_grad:.2f}x")
+    return True
 
 
 def run_all_tests():

@@ -4,7 +4,8 @@ from typing import Dict, Optional
 
 import torch
 
-from tactomo import (
+from tactomo import ExecutionConfig
+from tactomo.ct import (
     ParallelBeamGeometry,
     FanBeamGeometry,
     ParallelBeamProjector,
@@ -56,7 +57,7 @@ def adjoint_dot_test_forward(projector, device: torch.device) -> Dict[str, float
     """
     img_size = projector.geometry.img_size_2d[0]
     x = torch.randn(1, 1, img_size, img_size, device=device, requires_grad=True)
-    y = projector.forward(x)
+    y = projector.project(x)
     w = torch.randn_like(y)
     dot_primal = (y * w).sum()
     x.grad = None
@@ -85,7 +86,7 @@ def adjoint_dot_test_backward(projector, device: torch.device) -> Dict[str, floa
     n_angles = projector.geometry.n_angles
     n_det = projector.geometry.n_detectors
     s = torch.randn(1, 1, n_angles, n_det, device=device, requires_grad=True)
-    img = projector.backward_project(s)
+    img = projector.adjoint(s)
     z = torch.randn_like(img)
     dot_primal = (img * z).sum()
     s.grad = None
@@ -115,7 +116,7 @@ def finite_difference_directional_test_forward(
 
     Args:
         projector_grad: grad-enabled projector (uses autograd Function).
-        projector_nograd: no-grad projector (direct Taichi kernel).
+        projector_nograd: no-grad projector.
         device: torch.device.
         eps: finite difference step.
     """
@@ -125,7 +126,7 @@ def finite_difference_directional_test_forward(
     dx = dx / (dx.norm() + 1e-6)
 
     x = x0.clone().detach().requires_grad_(True)
-    y = projector_grad.forward(x)
+    y = projector_grad.project(x)
     w = torch.randn_like(y)
     f = (y * w).sum()
     x.grad = None
@@ -137,8 +138,8 @@ def finite_difference_directional_test_forward(
     directional_autodiff = float((g * dx).sum().detach())
 
     with torch.no_grad():
-        f_p = float((projector_nograd.forward(x0 + eps * dx) * w).sum().detach())
-        f_m = float((projector_nograd.forward(x0 - eps * dx) * w).sum().detach())
+        f_p = float((projector_nograd.project(x0 + eps * dx) * w).sum().detach())
+        f_m = float((projector_nograd.project(x0 - eps * dx) * w).sum().detach())
     directional_fd = (f_p - f_m) / (2.0 * eps)
     rel_err = abs(directional_autodiff - directional_fd) / (abs(directional_fd) + 1e-6)
     return {
@@ -169,7 +170,7 @@ def finite_difference_directional_test_backward(
     ds = ds / (ds.norm() + 1e-6)
 
     s = s0.clone().detach().requires_grad_(True)
-    img = projector_grad.backward_project(s)
+    img = projector_grad.adjoint(s)
     z = torch.randn_like(img)
     f = (img * z).sum()
     s.grad = None
@@ -181,8 +182,8 @@ def finite_difference_directional_test_backward(
     directional_autodiff = float((g * ds).sum().detach())
 
     with torch.no_grad():
-        f_p = float((projector_nograd.backward_project(s0 + eps * ds) * z).sum().detach())
-        f_m = float((projector_nograd.backward_project(s0 - eps * ds) * z).sum().detach())
+        f_p = float((projector_nograd.adjoint(s0 + eps * ds) * z).sum().detach())
+        f_m = float((projector_nograd.adjoint(s0 - eps * ds) * z).sum().detach())
     directional_fd = (f_p - f_m) / (2.0 * eps)
     rel_err = abs(directional_autodiff - directional_fd) / (abs(directional_fd) + 1e-6)
     return {
@@ -215,16 +216,16 @@ def perf_compare(
     x = torch.randn(1, 1, img_size, img_size, device=device)
     s = torch.randn(1, 1, n_angles, n_det, device=device)
 
-    # Warmup to trigger Taichi compilation and cache.
+    # Warmup to compile the native kernels.
     for _ in range(max(0, warmup)):
         with torch.no_grad():
-            _ = projector_nograd.forward(x)
-            _ = projector_nograd.backward_project(s)
+            _ = projector_nograd.project(x)
+            _ = projector_nograd.adjoint(s)
         x_w = x.clone().detach().requires_grad_(True)
-        y_w = projector_grad.forward(x_w)
+        y_w = projector_grad.project(x_w)
         y_w.sum().backward()
         s_w = s.clone().detach().requires_grad_(True)
-        img_w = projector_grad.backward_project(s_w)
+        img_w = projector_grad.adjoint(s_w)
         img_w.sum().backward()
 
     # Forward timing (A)
@@ -232,7 +233,7 @@ def perf_compare(
     t0 = time.perf_counter()
     for _ in range(iters):
         x_g = x.detach().clone().requires_grad_(True)
-        _ = projector_grad.forward(x_g)
+        _ = projector_grad.project(x_g)
     _sync(device)
     forward_grad_ms = (time.perf_counter() - t0) * 1000 / iters
 
@@ -240,7 +241,7 @@ def perf_compare(
     t1 = time.perf_counter()
     for _ in range(iters):
         with torch.no_grad():
-            _ = projector_nograd.forward(x)
+            _ = projector_nograd.project(x)
     _sync(device)
     forward_nograd_ms = (time.perf_counter() - t1) * 1000 / iters
 
@@ -249,7 +250,7 @@ def perf_compare(
     t2 = time.perf_counter()
     for _ in range(iters):
         s_g = s.detach().clone().requires_grad_(True)
-        _ = projector_grad.backward_project(s_g)
+        _ = projector_grad.adjoint(s_g)
     _sync(device)
     backproj_grad_ms = (time.perf_counter() - t2) * 1000 / iters
 
@@ -257,7 +258,7 @@ def perf_compare(
     t3 = time.perf_counter()
     for _ in range(iters):
         with torch.no_grad():
-            _ = projector_nograd.backward_project(s)
+            _ = projector_nograd.adjoint(s)
     _sync(device)
     backproj_nograd_ms = (time.perf_counter() - t3) * 1000 / iters
 
@@ -267,7 +268,7 @@ def perf_compare(
     t4 = time.perf_counter()
     for _ in range(iters):
         x_g = x.detach().clone().requires_grad_(True)
-        y = projector_grad.forward(x_g)
+        y = projector_grad.project(x_g)
         loss = (y * w).sum()
         loss.backward()
     _sync(device)
@@ -279,7 +280,7 @@ def perf_compare(
     t5 = time.perf_counter()
     for _ in range(iters):
         s_g = s.detach().clone().requires_grad_(True)
-        img = projector_grad.backward_project(s_g)
+        img = projector_grad.adjoint(s_g)
         loss = (img * z).sum()
         loss.backward()
     _sync(device)
@@ -310,13 +311,29 @@ def run_suite(
 
     # Parallel
     para_geom = build_parallel_geometry(img, n_angles, n_det)
-    para_proj_grad = ParallelBeamProjector(para_geom, grad_enabled=True, device=device)
-    para_proj_nograd = ParallelBeamProjector(para_geom, grad_enabled=False, device=device)
+    para_proj_grad = ParallelBeamProjector(
+        para_geom,
+        layout="BCHW",
+        execution=ExecutionConfig(device=device, differentiable=True),
+    )
+    para_proj_nograd = ParallelBeamProjector(
+        para_geom,
+        layout="BCHW",
+        execution=ExecutionConfig(device=device),
+    )
 
     # Fan
     fan_geom = build_fan_geometry(img, n_angles, n_det)
-    fan_proj_grad = FanBeamProjector(fan_geom, grad_enabled=True, device=device)
-    fan_proj_nograd = FanBeamProjector(fan_geom, grad_enabled=False, device=device)
+    fan_proj_grad = FanBeamProjector(
+        fan_geom,
+        layout="BCHW",
+        execution=ExecutionConfig(device=device, differentiable=True),
+    )
+    fan_proj_nograd = FanBeamProjector(
+        fan_geom,
+        layout="BCHW",
+        execution=ExecutionConfig(device=device),
+    )
 
     report: Dict[str, Dict[str, Dict[str, float]]] = {
         "parallel": {
@@ -393,7 +410,6 @@ def parse_args() -> argparse.Namespace:
 
 
 if __name__ == "__main__":
-    torch.autograd.set_multithreading_enabled(False)
     args = parse_args()
     device = torch.device(args.device)
     rpt = run_suite(device, args.img, args.angles, args.det, iters=args.iters, eps=args.eps)

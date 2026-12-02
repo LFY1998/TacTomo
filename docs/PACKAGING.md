@@ -1,61 +1,18 @@
-# 打包与发布（PyPI）
+# 安装与打包
 
-本项目已适配为可发布到 PyPI 的 Python 库：
+需要 Python 3.10+、NumPy 和 PyTorch。MRI 使用 PyTorch FFT。CT CUDA 用户先按设备环境选择 PyTorch 构建，再用 `pip install -e '.[cuda12]'` 或 `pip install -e '.[cuda13]'` 安装对应的 CuPy。
 
-- PyPI 项目名：`tactomo`
-- import 名：`tactomo`（小写）
-- 源码布局：src 布局（核心代码在 `src/tactomo/`）
-- Python 版本：`python_requires >= 3.10`
-- 许可证：MIT（见 `LICENSE`）
-- 依赖策略：不在依赖中固定 `torch`（由用户按平台/CUDA 自行安装）
+CT CUDA 首次调用时通过 NVRTC 编译，无需 NVCC。CuPy 需要可定位的 CUDA 运行库、NVRTC 和头文件。如果环境已有 CUDA Toolkit，可将 `CUDA_PATH` 指向匹配的 Toolkit；也可通过 CuPy 的 `ctk` extra 安装对应 CUDA 组件，例如 `pip install 'cupy-cuda12x[ctk]'`。CUDA 编译缓存由 CuPy 管理，可通过 `CUPY_CACHE_DIR` 调整。
 
-## 1. 版本号维护
+CT CPU 路径在 Linux 或 macOS 上使用本地 C++17 编译器。默认命令是 `c++`，可通过 `CXX` 指定。默认缓存路径为 `~/.cache/tactomo/cpu`，支持 `XDG_CACHE_HOME` 和 `TACTOMO_CACHE_DIR`。
 
-本项目使用 `setuptools_scm` 从 Git tag 自动生成版本号：
+使用 `pip install -e '.[viz]'` 安装 Matplotlib，供公共绘图工具使用。
 
-- `pyproject.toml` 不再手动写死 `version`，而是 `dynamic = ["version"]`
-- 运行时 `tactomo.__version__` 读取已安装包的元数据版本（与构建产物一致）
+## 构建
 
-发布建议：在要发布的 commit 上打 tag（例如 `v0.1.0`），再构建并上传；从 Git 安装时版本会带上 `post`/commit 信息以便追踪。
-
-## 2. 本地构建（sdist + wheel）
-
-在仓库根目录执行（PowerShell + conda 示例）：
-
-```powershell
-conda run -n <你的环境名> python -m pip install -U build twine
-conda run -n <你的环境名> python -m build
-conda run -n <你的环境名> python -m twine check dist/*
+```bash
+python -m pip install build
+python -m build
 ```
 
-构建产物会生成在 `dist/`。
-
-## 3. 发布到 PyPI / TestPyPI
-
-建议先发到 TestPyPI 做一次全流程验证：
-
-```powershell
-conda run -n <你的环境名> python -m twine upload -r testpypi dist/*
-```
-
-确认无误后再发布到 PyPI：
-
-```powershell
-conda run -n <你的环境名> python -m twine upload dist/*
-```
-
-## 4. 发布内容与裁剪
-
-已通过 `MANIFEST.in` 做了 sdist 裁剪（避免把开发脚本打包进去）：
-
-- 不包含：`unit_test/`、`legacy/`
-- wheel 默认只包含 `src/tactomo/` 下的包代码
-
-如需把更多资料（例如 `docs/`）纳入 sdist，可在 `MANIFEST.in` 里按需 `include`/`recursive-include`。
-
-## 5. 关于 PyTorch 依赖（重要）
-
-TacTomo 的核心 API 需要 PyTorch（尤其是投影/重建与 autograd），但由于 PyTorch 安装与 CUDA/平台强相关，本项目不会在 `dependencies` 中固定 `torch`。
-
-建议在文档/README 中明确提示用户先安装匹配版本的 PyTorch，再 `pip install tactomo`。
-
+版本由 `setuptools-scm` 从 Git 元数据生成。wheel 和 sdist 包含原生 `.cu` 和 `.h` 源码，使用时按目标设备编译。构建后可在独立环境中安装 wheel，再分别运行 CPU 与 CUDA 投影示例。

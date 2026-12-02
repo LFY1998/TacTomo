@@ -5,7 +5,7 @@ import matplotlib
 import odl
 from PIL import Image
 
-import tactomo as cts
+import tactomo.ct as cts
 import torch
 import numpy as np
 import matplotlib.pyplot as plt
@@ -172,9 +172,9 @@ def test_odl_vs_ctsim_complete():
     )
 
     simulator = cts.CTSimulator(
-        geometry=geometry,
-        config=cts.FBPConfig(filter_type=cts.FilterType.RAMP),
-        backend='torch',
+        geometry,
+        layout="HW",
+        reconstruction=cts.FBPConfig(filter_type=cts.FilterType.RAMP),
     )
 
     print(f"✅ ODL 几何参数:")
@@ -209,7 +209,7 @@ def test_odl_vs_ctsim_complete():
 
     # CT Simulator 前向投影
     phantom_torch = torch.from_numpy(phantom_np)
-    cts_sinogram = simulator.forward_project(phantom_torch)
+    cts_sinogram = simulator.project(phantom_torch)
     cts_sino_np = cts_sinogram.cpu().numpy().astype(np.float32)
 
     # 计算前向投影指标

@@ -1,111 +1,41 @@
-# 架构说明（tactomo 分层设计）
+# 成像系统架构
 
-## 1. 目标与原则
-
-编码风格：
-
-- **低耦合高内聚**：几何只管几何、kernel 只管计算、接口只管调度
-- **分层清晰**：上层依赖下层抽象，下层不反向依赖上层
-- **可扩展**：新增几何/算子/重建算法时，尽量做到“增量开发、局部改动”
-- **对用户友好**：默认入口统一在 `CTSimulator`（Facade），并在 `tactomo/__init__.py` 暴露常用 API
-
-## 2. 目录结构与职责
-
-```
-src/tactomo/
-  __init__.py                # 对外导出稳定 API
-  types.py                   # Enum / 类型别名（尽量叶子节点）
-  constants.py               # 常量（PI/INF 等）
-  taichi_runtime.py          # Taichi 初始化（幂等）
-
-  config/
-    reconstruction.py        # FBPConfig/FDKConfig/OSSARTConfig（纯数据对象）
-
-  geometry/
-    base.py                  # CTGeometry 抽象基类
-    parallel.py              # ParallelBeamGeometry
-    fan.py                   # FanBeamGeometry
-    cone.py                  # ConeBeamGeometry
-    validator.py             # SamplingValidator（几何采样诊断）
-
-  kernels/                   # 最底层：Taichi kernel（不依赖 torch）
-    common.py                # 插值、Joseph 积分等通用 @ti.func
-    parallel.py              # 平行束 kernels
-    fan.py                   # 扇束 kernels
-    cone.py                  # 锥束 kernels
-
-  ops/                       # torch.autograd.Function（桥接层）
-    parallel_ops.py
-    fan_ops.py
-
-  components/                # 面向张量的可复用组件
-    projectors.py            # Projector（调用 ops/kernels，负责 I/O 归一化）
-    filters.py               # Ramp/FDK/Parker 等滤波/权重
-    utils.py                 # TensorUtils / TaichiMainThreadExecutor / TaichiFieldManager(legacy)
-
-  reconstruction/            # 重建算法层
-    base.py                  # ReconstructionAlgorithm
-    analytical.py            # FBP/FDK
-    iterative.py             # OS-SART（Parallel/Fan；Cone 暂不支持）
-
-  simulator.py               # CTSimulator（Facade 组装入口）
+```mermaid
+flowchart TD
+    User["应用 / PyTorch 模型"]
+    CT["tactomo.ct · 几何、投影、FBP / FDK / OS-SART"]
+    MRI["tactomo.mri · Cartesian 编码与零填充"]
+    Tools["tactomo.tools · 图像、切片与指标"]
+    Core["tactomo.core · 成像契约、执行配置、数组转换"]
+    User --> CT
+    User --> MRI
+    User --> Tools
+    CT --> Core
+    MRI --> Core
+    Tools --> Core
 ```
 
-## 3. 依赖方向（硬规则）
+每种模态负责自己的物理参数、数据布局、噪声、数值精度、重建和设备能力。共用层保持独立。导入 `tactomo`、`tactomo.mri` 或 `tactomo.tools` 时无需加载 CT 内核。Matplotlib 在绘图调用时加载，CuPy 在 CT CUDA 内核首次使用时加载。
 
-建议遵循如下依赖方向（上层可以依赖下层，下层不能依赖上层）：
+## 共用契约
 
-```
-simulator
-  └─ reconstruction, components
-      ├─ ops (仅在需要 autograd 时)
-      ├─ filters
-      ├─ geometry
-      └─ kernels
-           ├─ constants
-           └─ taichi_runtime
-types/config/constants 作为底层公共模块，被上层引用
-```
+- `ImagingSystem[Scene, Measurements]` 是实现 `simulate(scene)` 的 PyTorch 模块。`system(scene)` 调用同一个入口。场景和观测量可以使用各模态的类型。
+- `LinearImagingSystem` 额外定义匹配的 `adjoint(measurements)`。实数用转置，复数用 Hermitian 伴随。重建由模态决定，例如 CT 使用 FDK，而 MRI 的快速重建使用零填充逆 FFT。
+- `ExecutionConfig` 统一设备选择、输出类型、梯度和输入复制。具体系统声明支持的设备，负责形状和精度转换。共用张量转换保留各轴语义。
+- `tactomo.tools` 消费选好的 NumPy 数组或 Torch 张量，无需访问扫描仪、内核或重建器。公共性能和精度测试分别验证形状、算子契约及物理结果。
 
-这样可以显著降低拆分后最常见的问题：**循环引用**。
+## 当前模态
 
-## 4. Taichi 初始化策略（幂等）
+**CT** 的几何和布局生成投影参数。Joseph 前向与离散伴随共用射线采样。解析反投影通过自己的几何权重实现。投影、伴随、加权反投影和 FDK 滤波通过 PyTorch dispatcher 接入 CPU、CUDA、形状推导和梯度。FDK 完整模式对 FFT 工作区分块，流式模式进一步切分视角和重建体积。CT 原生算子注册在 `tactomo_ct` 命名空间。
 
-Taichi 的 `ti.init()` 不是可重入的；多次初始化会导致异常。
+**MRI** 的首个实现是理想单线圈 2D Cartesian 编码。以复数图像和中心化 k 空间为数据域，使用 PyTorch FFT 和固定的二值采样掩膜。幅值、相位和对数幅值的显示由公共工具选择。[MRI 接口](MRI.md)
 
-本项目在 `src/tactomo/taichi_runtime.py` 中提供：
+## 接入下一种模态
 
-- `ensure_taichi_initialized()`：CUDA 优先、CPU fallback，并确保只初始化一次
+1. 在 `src/tactomo/<modality>/` 下建立包，定义入口、采集参数、数据单位、轴的顺序和设备支持范围。
+2. 实现前向仿真。有可验证的线性条件时实现伴随，重建、噪声和高层图像生成在本模态内组合。新增原生算子采用本模态的注册命名空间和可选依赖。
+3. 用解析用例或独立参考检查数值与物理意义。线性系统加内积与梯度测试，同时检查只导入该模态时的依赖、安装包和 PyTorch 集成。
 
-`src/tactomo/kernels/*` 与 `src/tactomo/components/utils.py` 会调用 `ensure_taichi_initialized()`，确保 kernel 定义/执行前 runtime 已就绪。
+**SPECT 的设计起点**是活动分布到探测器期望计数的映射。固定衰减和探测器响应时可实现匹配的线性算子，再独立组合散射与 Poisson 计数采样。[SPECT 系统模型](https://pmc.ncbi.nlm.nih.gov/articles/PMC10593395/)
 
-> 如果你需要更细粒度的 `ti.init` 控制（例如自定义 arch / offline cache），建议在入口脚本中显式初始化，并保证不会重复调用。
-
-## 5. Autograd 支持范围
-
-- Parallel/Fan：支持 `grad_enabled=True`，通过 `src/tactomo/ops/*` 的 `torch.autograd.Function` 调用 forward/backward kernels。
-- Cone：当前不支持可微投影（在 `CTSimulator` 构造时会显式阻止）。
-
-## 6. 扩展点（推荐做法）
-
-### 6.1 新增几何
-
-- 在 `src/tactomo/geometry/` 增加新几何类（数据字段 + validate + 派生属性）
-- 如需采样诊断，扩展 `SamplingValidator`
-
-### 6.2 新增 Taichi kernel
-
-- 通用函数放到 `src/tactomo/kernels/common.py`
-- 几何相关 kernel 放到对应 `src/tactomo/kernels/<type>.py`
-- 保持 kernels **不依赖 torch**
-
-### 6.3 新增可微算子（torch autograd）
-
-- 在 `src/tactomo/ops/` 增加 `Function`（forward/backward）
-- 仅在 ops 层处理 `ctx`、contiguous、dtype/device 对齐
-
-### 6.4 新增重建算法
-
-- 新增算法类放在 `src/tactomo/reconstruction/`
-- 新增配置放在 `src/tactomo/config/`
-- 在 `src/tactomo/simulator.py` 中挂接（或未来改为注册机制）
+**US 的设计起点**是介质、换能器和发射波形到接收 RF 数据的映射。传播求解和波束形成可在超声模块内组织，非线性传播只需实现共用仿真契约。[非线性超声传播模型](https://www.k-wave.org/papers/2012-Treeby-JASA.pdf)

@@ -1,7 +1,8 @@
 include README.md
 include LICENSE
 include pyproject.toml
+include benchmark_results/compare_backends.py benchmark_results/compare_fdk_astra.py benchmark_results/native_cuda.md
+recursive-include src/tactomo/ct/kernels *.cu *.h
 
 prune unit_test
-prune legacy
 

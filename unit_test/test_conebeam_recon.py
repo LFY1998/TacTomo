@@ -27,7 +27,8 @@ import torch.nn.functional as F
 import pydicom
 import matplotlib.pyplot as plt
 
-from tactomo import (
+from tactomo import ExecutionConfig
+from tactomo.ct import (
     ConeBeamGeometry,
     ConeBeamProjector,
     FDKReconstructor,
@@ -172,15 +173,10 @@ def main():
         auto_validate_sampling=False,
     )
 
-    projector = ConeBeamProjector(
-        geometry=geom,
-        backend="torch",
-        device=DEVICE,
-        grad_enabled=False,
-    )
+    projector = ConeBeamProjector(geom, layout="XYZ", execution=ExecutionConfig(device=DEVICE))
 
     print("[Info] 开始前向投影（注意显存与时间占用）...")
-    projection = projector.forward(volume)  # (A, U, V)
+    projection = projector.project(volume)  # (A, U, V)
     if isinstance(projection, torch.Tensor):
         projection_cpu = projection.detach().cpu()
     else:
@@ -200,9 +196,10 @@ def main():
     plt.show()
 
     # 重建
-    reconstructor = FDKReconstructor(projector)
+    del projection
+    reconstructor = FDKReconstructor(projector, offload_output=True)
     print("[Info] 开始 FDK 重建...")
-    recon = reconstructor.reconstruct(projection_cpu.to(DEVICE))
+    recon = reconstructor.reconstruct(projection_cpu)
     if isinstance(recon, torch.Tensor):
         recon_cpu = recon.detach().cpu()
     else:

@@ -11,7 +11,8 @@ plt.rcParams['font.family'] = 'DejaVu Sans'
 plt.rcParams['axes.unicode_minus'] = False
 
 # Assume your module imports
-from tactomo import (
+from tactomo import ExecutionConfig
+from tactomo.ct import (
     CTSimulator,
     FanBeamGeometry,
     FilterType,
@@ -43,11 +44,10 @@ class GaussianNoiseReconstructionAnalyzer:
 
         # Create CT simulator
         self.simulator = CTSimulator(
-            geometry=geometry,
-            config=config,
-            backend='torch',
-            device=self.device,
-            grad_enabled=False,
+            geometry,
+            layout="HW",
+            reconstruction=config,
+            execution=ExecutionConfig(device=self.device),
         )
 
     def generate_gaussian_noise(self, shape=(512, 512), mean=0.0, std=1.0):
@@ -130,7 +130,7 @@ class GaussianNoiseReconstructionAnalyzer:
         noise_tensor = torch.from_numpy(original_noise).float().to(self.device)
 
         # Forward projection
-        sinogram = self.simulator.forward_project(noise_tensor)
+        sinogram = self.simulator.project(noise_tensor)
         print(f"   Sinogram shape: {sinogram.shape}")
 
         # Reconstruction

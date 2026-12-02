@@ -1,9 +1,12 @@
 import torch
 import numpy as np
 import matplotlib.pyplot as plt
-import taichi as ti
 import time
-from tactomo import *
+from tactomo import ExecutionConfig
+from tactomo.ct import (
+    ConeBeamGeometry, CTSimulator, FanBeamGeometry, FanBeamProjector,
+    FBPConfig, FBPReconstructor, FDKConfig, ParallelBeamGeometry,
+)
 
 
 
@@ -96,11 +99,11 @@ def test_fanbeam_offset_artifact():
     phantom = create_phantom(img_size, type="dot")
 
     # 3. 创建仿真器
-    sim_true = CTSimulator(geo_true, config=FBPConfig(), backend="torch")
+    sim_true = CTSimulator(geo_true, layout="BCHW", reconstruction=FBPConfig())
 
     # 4. 前向投影 (生成带偏移的 Sinogram)
     print("-> 正在生成投影数据 (Geometry with Offset)...")
-    sinogram_true = sim_true.forward(phantom)
+    sinogram_true = sim_true.project(phantom)
 
     # 5. 重建 A (匹配): 使用正确的几何 (Offset = 3.0)
     print("-> 正在重建 (Matched Geometry)...")
@@ -109,7 +112,7 @@ def test_fanbeam_offset_artifact():
     # 6. 重建 B (失配): 使用错误的几何 (Offset = 0.0)
     # 我们手动创建一个使用错误几何的重建器
     print("-> 正在重建 (Mismatched Geometry - Expecting Artifacts)...")
-    projector_wrong = FanBeamProjector(geo_wrong, backend="torch")
+    projector_wrong = FanBeamProjector(geo_wrong, layout="BCHW")
     reconstructor_wrong = FBPReconstructor(projector_wrong)
     recon_mismatched = reconstructor_wrong.reconstruct(sinogram_true)
 
@@ -170,12 +173,12 @@ def test_conebeam_fdk_offset():
     volume[0, 0][mask] = 1.0
 
     # 仿真器
-    sim = CTSimulator(geo, config=FDKConfig(), backend="torch")
+    sim = CTSimulator(geo, layout="BCXYZ", reconstruction=FDKConfig())
 
     # 运行
     print("-> 运行 3D FDK 前向投影...")
     t0 = time.time()
-    proj = sim.forward(volume)
+    proj = sim.project(volume)
     t1 = time.time()
     print(f"   耗时: {t1-t0:.4f}s")
 
@@ -220,10 +223,10 @@ def test_autograd_with_offset():
         requires_grad=True,
         device="cuda" if torch.cuda.is_available() else "cpu",
     )
-    sim = CTSimulator(geo, grad_enabled=True, backend="torch")
+    sim = CTSimulator(geo, layout="BCHW", execution=ExecutionConfig(differentiable=True))
 
     print("-> 前向传播 (带梯度)...")
-    sino = sim.forward(phantom)
+    sino = sim.project(phantom)
     loss = sino.sum()
 
     print("-> 反向传播...")

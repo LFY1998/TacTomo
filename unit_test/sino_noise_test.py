@@ -13,7 +13,8 @@ plt.rcParams['font.family'] = 'DejaVu Sans'
 plt.rcParams['axes.unicode_minus'] = False
 
 # Import your modules
-from tactomo import (
+from tactomo import ExecutionConfig
+from tactomo.ct import (
     CTSimulator,
     FanBeamGeometry,
     FilterType,
@@ -44,11 +45,10 @@ class MaskedProjectionNoiseAnalyzer:
 
         # Create CT simulator
         self.simulator = CTSimulator(
-            geometry=geometry,
-            config=config,
-            backend='torch',
-            device=self.device,
-            grad_enabled=False
+            geometry,
+            layout="HW",
+            reconstruction=config,
+            execution=ExecutionConfig(device=self.device),
         )
 
         # Initialize mask
@@ -75,7 +75,7 @@ class MaskedProjectionNoiseAnalyzer:
         print(f"   Created all-ones image: {ones_image.shape}")
 
         # Forward project
-        projection_M = self.simulator.forward_project(ones_image)
+        projection_M = self.simulator.project(ones_image)
         projection_M_np = projection_M.cpu().numpy()
         print(f"   Projection M shape: {projection_M_np.shape}")
         print(f"   Projection M range: [{projection_M_np.min():.6f}, {projection_M_np.max():.6f}]")
@@ -234,7 +234,7 @@ class MaskedProjectionNoiseAnalyzer:
 
         # 8. Reproject
         print("\n🔄 Performing reprojection...")
-        reprojection = self.simulator.forward_project(reconstructed_image)
+        reprojection = self.simulator.project(reconstructed_image)
         reprojection_np = reprojection.cpu().numpy()
         print(f"   Reprojection shape: {reprojection_np.shape}")
 

@@ -1,4 +1,4 @@
-﻿import time
+import time
 import os
 import sys
 import numpy as np
@@ -17,7 +17,8 @@ from skimage.data import shepp_logan_phantom
 from skimage.transform import resize
 
 # 引入你的库
-from tactomo import (
+from tactomo import ExecutionConfig
+from tactomo.ct import (
     ParallelBeamGeometry,
     FanBeamGeometry,
     ConeBeamGeometry,
@@ -354,12 +355,15 @@ def run_parallel_benchmark():
             detector_offset=0,
         )
         sim = CTSimulator(
-            geo, FBPConfig(), backend="torch", grad_enabled=False, inplace=False
+            geo,
+            layout="HW",
+            reconstruction=FBPConfig(),
+            execution=ExecutionConfig(copy_input=True),
         )
         p_torch = torch.from_numpy(phantom).cuda()
 
         t_proj, sino_out = timer(
-            lambda x: sim.forward_project(x.clone()), p_torch, warmup=True
+            lambda x: sim.project(x.clone()), p_torch, warmup=True
         )
         t_recon, recon_out = timer(
             lambda x: sim.reconstruct(x.clone()), sino_out, warmup=True
@@ -539,12 +543,15 @@ def run_fan_benchmark():
             angle_range=angle_range,
         )
         sim = CTSimulator(
-            geo, FBPConfig(), backend="torch", grad_enabled=False, inplace=False
+            geo,
+            layout="HW",
+            reconstruction=FBPConfig(),
+            execution=ExecutionConfig(copy_input=True),
         )
         p_torch = torch.from_numpy(phantom).cuda()
 
         t_proj, sino_out = timer(
-            lambda x: sim.forward_project(x.clone()), p_torch, warmup=True
+            lambda x: sim.project(x.clone()), p_torch, warmup=True
         )
         t_recon, recon_out = timer(
             lambda x: sim.reconstruct(x.clone()), sino_out, warmup=True
@@ -746,14 +753,14 @@ def run_cone_benchmark():
             angle_range=angle_range,
             unit="mm",
         )
-        sim = CTSimulator(geo, FDKConfig(), backend="torch", grad_enabled=False)
+        sim = CTSimulator(geo, layout="XYZ", reconstruction=FDKConfig())
         p_torch = torch.from_numpy(phantom).cuda()
 
         torch.cuda.empty_cache()
         gc.collect()
 
         t_proj, sino_out = timer(
-            lambda x: sim.forward_project(x.clone()), p_torch, n_iter=1, warmup=False
+            lambda x: sim.project(x.clone()), p_torch, n_iter=1, warmup=False
         )
         t_recon, recon_out = timer(
             lambda x: sim.reconstruct(x.clone()), sino_out, n_iter=1, warmup=False

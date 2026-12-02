@@ -25,7 +25,8 @@ import torch.nn.functional as F
 
 import pydicom
 
-from tactomo import ConeBeamGeometry, ConeBeamProjector
+from tactomo import ExecutionConfig
+from tactomo.ct import ConeBeamGeometry, ConeBeamProjector
 
 # ============ 用户可调整的基本参数 ============
 DCM_PATH = Path(r"E:\Liaofeiyang\c-arm cbct cases\INNVOLUTION_CBCT\Patient1\patient1.dcm")
@@ -101,15 +102,10 @@ def main():
         auto_validate_sampling=False,
     )
 
-    projector = ConeBeamProjector(
-        geometry=geom,
-        backend="torch",
-        device=DEVICE,
-        grad_enabled=False,
-    )
+    projector = ConeBeamProjector(geom, layout="XYZ", execution=ExecutionConfig(device=DEVICE))
 
     print("[Info] 开始前向投影（可能耗时/占用较多显存）...")
-    projection = projector.forward(volume)  # shape (A, U, V)
+    projection = projector.project(volume)  # shape (A, U, V)
     if isinstance(projection, torch.Tensor):
         projection = projection.detach().cpu()
 

@@ -23,13 +23,13 @@ class IterativeReconstructionAnalyzer:
         self.geometry = geometry
         self.device = torch.device(device if torch.cuda.is_available() else 'cpu')
 
-        from tactomo import CTSimulator
+        from tactomo import ExecutionConfig
+        from tactomo.ct import CTSimulator
         self.simulator = CTSimulator(
-            geometry=geometry,
-            config=config,
-            backend='torch',
-            device=self.device,
-            grad_enabled=False,
+            geometry,
+            layout="HW",
+            reconstruction=config,
+            execution=ExecutionConfig(device=self.device),
         )
 
         self.results = {
@@ -64,7 +64,7 @@ class IterativeReconstructionAnalyzer:
             t_start = time.time()
 
             # 前向投影
-            sinogram = self.simulator.forward_project(current_image)
+            sinogram = self.simulator.project(current_image)
             self.results['sinograms'].append(sinogram.cpu().numpy())
 
             # 重建
@@ -266,7 +266,7 @@ class IterativeReconstructionAnalyzer:
 
 def main():
     """主函数 (改进版)"""
-    from tactomo import FanBeamGeometry, FilterType, FBPConfig
+    from tactomo.ct import FanBeamGeometry, FilterType, FBPConfig
 
     # 1. 加载数据
     phantom_path = r'J:/MAR Data/Train/Image/Target/body3/target_2500.npy'

@@ -1,37 +1,52 @@
 [build-system]
-requires = ["setuptools>=68", "wheel", "setuptools_scm[toml]>=8"]
+requires = ["setuptools>=77", "wheel", "setuptools_scm[toml]>=8"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "tactomo"
 dynamic = ["version"]
-description = "TacTomo: 基于 Taichi 的 CT 仿真与重建框架（PyTorch 可选安装）"
+description = "PyTorch imaging simulation framework with independent CT and MRI systems"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "TacTomo Contributors" }]
-keywords = ["ct", "tomography", "taichi", "reconstruction", "simulation"]
+keywords = ["medical-imaging", "ct", "mri", "cuda", "pytorch", "simulation"]
 classifiers = [
-  "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS :: MacOS X",
   "Topic :: Scientific/Engineering",
 ]
 dependencies = [
   "numpy>=1.23",
-  "taichi>=1.7.0",
+  "torch>=2.4",
 ]
+
+[project.optional-dependencies]
+cuda12 = ["cupy-cuda12x>=13.4,<15"]
+cuda13 = ["cupy-cuda13x>=14,<15"]
+test = ["pytest>=8"]
+viz = ["matplotlib>=3.7"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [tool.setuptools]
 package-dir = { "" = "src" }
 include-package-data = false
 
+[tool.setuptools.package-data]
+"tactomo.ct.kernels" = ["*.cu", "*.h"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
+namespaces = false
 
 [tool.setuptools_scm]
 version_scheme = "post-release"
