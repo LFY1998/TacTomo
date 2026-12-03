@@ -58,6 +58,7 @@ recursive-include docs *.md
 include docs/assets/tactomo-gallery.png
 include examples/multimodal_phantoms.py examples/spectral_ct_physics.py
 include examples/ct_focal_training.py
+include examples/helical_ct.py
 recursive-include src/tactomo/ct/kernels *.cu *.h
 recursive-include src/tactomo/oct *.cu
 recursive-include src/tactomo/ultrasound *.cu

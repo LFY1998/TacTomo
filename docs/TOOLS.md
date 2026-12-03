@@ -1,4 +1,95 @@
-# 公共可视化与指标
+# 成像实用工具
+
+| 模块 | 工具 | 用途 |
+| --- | --- | --- |
+| `tactomo.ct.tools` | `fan_to_parallel`、`parallel_to_fan`、`cone_to_fan_slice`、`reproject` | 重排二维投影、提取共面探测器行、在另一采集几何上生成投影 |
+| `tactomo.mri.tools` | `trajectory_to_cycles_per_pixel`、`extract_cartesian_acs` | 转换设备轨迹的坐标顺序和单位，截取中心 ACS |
+| `tactomo.spect.tools` | `triple_energy_window_scatter` | 用两侧能窗估计光峰窗散射计数及泊松方差 |
+| `tactomo.pet.tools` | `histogram_coincidences` | 将列表模式事件分箱为符合计数和 TOF 直方图 |
+| `tactomo.ultrasound.tools` | `rf_to_iq`、`rf_envelope`、`rf_to_bmode` | RF 复解调、包络提取和 B 模式对数压缩 |
+| `tactomo.oct.tools` | `linearize_kspace`、`bscan_decibels` | 扣除光谱背景、重采样到均匀波数、显示 B 扫描 |
+
+各模块接受 NumPy 和 PyTorch 数组。MRI 与 OCT 工具返回 PyTorch 张量。CT 重排和切片提取、PET 分箱、超声及公用显示工具保留输入数组类型。SPECT 在两个输入均为 NumPy 时返回 NumPy。直接变换保留 PyTorch 张量的设备。`reproject()` 继承两个扫描仪的执行配置，同时启用可微 Torch 路径时可反传。PET 分箱提供整数计数。
+
+## CT 投影转换
+
+| 输入和目标 | 入口 | 条件 |
+| --- | --- | --- |
+| 平板扇束 → 平行束 | `fan_to_parallel(data, fan, parallel)` | 参数化二维几何，同一世界坐标系与长度单位，输入为 `(..., A, U)` 线积分 |
+| 平行束 → 平板扇束 | `parallel_to_fan(data, parallel, fan)` | 同上 |
+| 共面锥束 → 单层扇束 | `cone_to_fan_slice(data, cone)` | `(..., A, U, V)` 线积分。所有源共处一个 XY 平面，U 方向平行于该面，X/Y 体素间距相等 |
+| 圆轨道锥束 ↔ 螺旋锥束 | `reproject(data, source_scanner, target_scanner)` | 两个 `CTSimulator` 使用相同体积网格、物理单位和布局。先按源配置重建，再对目标几何投影 |
+| 锥束或螺旋 → 单层扇束或平行束 | `reproject(data, source_scanner, target_scanner, axial_slice=z)` | 先完成三维重建，再取零基 Z 索引上的切片投影。二维目标与切片的物理网格及批次、通道布局一致 |
+
+二维重排用等价射线的角度与横向偏移做双线性插值。扇束的源到面板射线段需覆盖成像物体。覆盖不足默认报错。`fill_value` 指定缺测值，`return_mask=True` 返回目标 `AU` 网格的几何覆盖掩膜。应在重建前处理这些缺测射线。掩膜反映几何与插值邻域，设备坏道和丢帧由数据质量标记表示。原始读数可先使用暗场与平场转换成线积分。[扇束射线重排参考](https://www5.informatik.uni-erlangen.de/fileadmin/persons/MaierAndreas/maier/Hornegger16-CRB.pdf#page=5) · [CT 原始读数校正](QUICKSTART.md#从原始强度重建)
+
+```python
+from tactomo.ct.tools import fan_to_parallel
+
+parallel_data, covered = fan_to_parallel(
+    fan_line_integrals, fan_geometry, parallel_geometry,
+    fill_value=float("nan"), return_mask=True,
+)
+```
+
+共面提取返回 `(fan_data, fan_geometry)`。默认读取实际落在源平面的探测器行。偶数行探测器的源平面可能在两行之间，可显式选 `interpolation="linear"` 近似该虚拟行。二维重建的 `(H,W)` 对应锥束体积中的 `(Y,X)`。跨三维轨迹时，`reproject()` 先逆解源数据，再用目标几何生成线积分。结果受源数据覆盖和重建误差影响。[螺旋 CT 重建](QUICKSTART.md#螺旋-ct-重建)
+
+```python
+from tactomo.ct.tools import cone_to_fan_slice, reproject
+
+fan_data, fan_geometry = cone_to_fan_slice(circular_data, circular_scanner.geometry)
+synthetic_helix = reproject(circular_data, circular_scanner, helical_scanner)
+synthetic_circular = reproject(helical_data, helical_scanner, circular_scanner)
+synthetic_parallel_slice = reproject(helical_data, helical_scanner, parallel_scanner, axial_slice=8)
+```
+
+## MRI 轨迹与 ACS
+
+`trajectory_to_cycles_per_pixel()` 将设备坐标转换到 `NonCartesianMRI` 使用的 `(ky,kx)` cycles/pixel。显式声明 `xy` 或 `yx` 顺序。物理单位 `cycles/mm`、`rad/mm` 需要传入 `(dy,dx)`，`cycles/fov` 需要目标 `(H,W)`。它保留样本顺序和前导轴。接入算子前应将坐标和 k 空间数据按相同样本顺序整理。`extract_cartesian_acs(kspace, (h,w))` 从 DC 居中的末两轴取中心窗口，保留线圈轴，并返回切片视图。[MRI 采集与标定](MRI.md) · [MRD 原始采集格式](https://ismrmrd.readthedocs.io/en/stable/mrd_raw_data.html)
+
+```python
+from tactomo.mri.tools import extract_cartesian_acs, trajectory_to_cycles_per_pixel
+
+trajectory_kykx = trajectory_to_cycles_per_pixel(
+    scanner_trajectory, units="rad/mm", order="xy", pixel_spacing_mm=(0.8, 0.8),
+)
+acs = extract_cartesian_acs(centered_kspace, (24, 24))
+```
+
+## PET 列表模式与 SPECT 散射
+
+`histogram_coincidences(geometry, detector_pairs)` 接收 `(N,2)` 的整数探测器 ID。输出 `L` 轴按 `RingGeometry.detector_pairs` 排列。同时传入 `tof` 和 `time_difference_ps` 可获得 `(L,T)`。时差按输入顺序取第一个探测器的到达时刻减第二个，单位为 ps。交换探测器时会自动调整符号。时间箱左闭右开，只统计窗内且符合配置的事件。大数据可分块处理后累加计数。[PET 探测器与 TOF 约定](PET.md#飞行时间)
+
+`triple_energy_window_scatter()` 要求三个能窗同步采集，输入为两侧窗计数和三个窗宽（keV）。结果可作为原始光峰计数做 ML-EM 的加性 `background`。`return_variance=True` 返回 `(scatter, variance)`，方差按两侧窗计数为独立泊松变量计算。[Ogawa 等，三能窗散射估计](https://doi.org/10.1109/42.97591) · [SPECT 重建](SPECT.md#期望采样和重建)
+
+```python
+from tactomo.pet.tools import histogram_coincidences
+from tactomo.spect.tools import triple_energy_window_scatter
+
+counts = histogram_coincidences(pet_geometry, detector_ids, tof=tof, time_difference_ps=arrival_delta_ps)
+background = triple_energy_window_scatter(
+    low_counts, high_counts, lower_width_kev=6, photopeak_width_kev=24, upper_width_kev=6,
+)
+activity = spect_scanner.reconstruct(photopeak_counts, background=background)
+```
+
+## 超声 RF 和 OCT 光谱
+
+`rf_to_iq(rf, sample_rate=..., center_frequency=...)` 沿默认末轴将 RF 转成同采样率的复基带。频率单位为 Hz，首样本时间 `time_origin` 以秒表示。解调保留原采样长度，低通滤波和抽取可接在输出之后。`rf_to_bmode()` 对波束形成后的实 RF 做包络与 dB 显示，默认深度轴为 `-2`。[超声 RF 与波束形成](ULTRASOUND.md)
+
+`linearize_kspace(raw, calibration, layout="XK")` 返回 `(fringe, k_rad_mm)`，在探测器原始顺序扣除背景并插值到升序均匀波数。输出用于检查标定或接入自定义频域处理。`OCTFFTReconstructor` 可直接处理原始光谱，并使用同一重采样映射。`bscan_decibels()` 对 `XZ` 或 `BXZ` 深度剖面取幅值后做 dB 显示。超声与 OCT 的显示默认用整个输入的峰值，比较不同采集时可指定相同的线性幅度 `reference`。[OCT 光谱标定](OCT.md#带标定的-fft-重建)
+
+```python
+from tactomo.oct.tools import bscan_decibels, linearize_kspace
+from tactomo.ultrasound.tools import rf_to_bmode, rf_to_iq
+
+iq = rf_to_iq(channel_rf, sample_rate=20e6, center_frequency=5e6, axis=-1)
+bmode = rf_to_bmode(beamformed_rf, dynamic_range_db=60)
+fringe, k_rad_mm = linearize_kspace(raw_spectra, oct_calibration, layout="XK")
+bscan = bscan_decibels(depth_profile, layout="XZ", dynamic_range_db=60)
+```
+
+## 公共可视化与指标
 
 安装绘图依赖后即可在脚本、Notebook 和无界面环境里使用相同接口。
 
@@ -11,6 +102,7 @@ pip install -e '.[viz]'
 | `plot_images(images)` | 选好的单张或多张 2D 图像，对比图像使用共享显示范围 |
 | `plot_slices(volume, axes=(0, 1, 2), indices=None)` | 一个 3D 体，按指定轴取切片，默认每轴取中心 |
 | `plot_comparison(reference, estimate)` | 同形 2D 图像，显示参考、估计与绝对误差 |
+| `amplitude_to_db(amplitude, dynamic_range_db=60, reference=None)` | 对非负幅度做 `20 log10` 变换，截到 `[-dynamic_range_db, 0]` |
 | `rmse(reference, estimate)` | 同形数组的均方根误差，复数使用复值差的幅度 |
 | `psnr(reference, estimate, data_range=...)` | 使用显式强度范围的 PSNR |
 

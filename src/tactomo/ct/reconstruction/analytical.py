@@ -69,7 +69,7 @@ class FDKReconstructor(AnalyticalReconstruction):
         if config.output_device == "compute" and projector.execution.output != "torch":
             raise ValueError("FDK output_device='compute' requires Torch output.")
         if isinstance(self.geometry, ConeBeamGeometry) and self.geometry.is_calibrated:
-            raise ValueError("FDK requires a circular scan model. Use OSSARTConfig with per-view calibrations.")
+            raise ValueError("FDK requires a circular scan model. Use OSSARTConfig for helical or measured view poses.")
         self.validate_compatibility(ReconstructionMethod.FDK)
         self.filter = FDKFilter(
             config.filter_type, projector.execution.output, workspace_bytes=config.workspace_bytes

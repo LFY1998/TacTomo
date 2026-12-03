@@ -72,10 +72,11 @@ Measured-data validation includes 2DeteCT raw CT data, Bonn spiral MRI, and PICM
 ## CT with scanner calibration
 
 - Import **per-view ray vectors** for all three CT geometries, or projection matrices for fan beam and cone beam. OS-SART uses the calibrated projector and its matched adjoint. FBP and FDK use supported parameterized scan geometries. [Geometry and coordinate conventions](docs/API_REFERENCE.md)
+- Reconstruct **multi-turn helical CT** with 3D OS-SART from an ideal trajectory or measured per-view poses. This feature is available from a development checkout. [Helical CT example](docs/QUICKSTART.md#螺旋-ct-重建)
 - Simulate **polyenergetic transmission**, filtration, focal-spot blur, scatter, photon-counting or energy-integrating detector response, and noise. Calibrate raw readings for material decomposition or fit them directly with a joint material model. [Spectral CT guide](docs/CT_PHYSICS.md)
 - Stream **views and volume slabs** for large cone-beam FDK reconstructions. Choose CPU output to reduce GPU memory use. [FDK memory and device settings](docs/API_REFERENCE.md#大体积-fdk) · [Accuracy and performance](docs/DEVELOPMENT_GUIDE.md)
 
-`ExecutionConfig` selects the compute device, output type, and gradient mode for supported paths. `tactomo.tools` provides image and volume views and error metrics for PyTorch and NumPy arrays. [Architecture](docs/ARCHITECTURE.md) · [Visualization tools](docs/TOOLS.md)
+`ExecutionConfig` selects the compute device, output type, and gradient mode for supported paths. The development checkout provides modality-specific measurement preparation under `tactomo.<modality>.tools`. Shared visualization and metrics live in `tactomo.tools`. [Architecture](docs/ARCHITECTURE.md) · [Imaging tools](docs/TOOLS.md)
 
 ## Development
 

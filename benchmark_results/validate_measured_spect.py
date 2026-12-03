@@ -20,6 +20,7 @@ import torch
 
 from tactomo import ExecutionConfig
 from tactomo.spect import ParallelHoleCollimator, ParallelHoleGeometry, ParallelHoleSPECT
+from tactomo.spect.tools import triple_energy_window_scatter
 
 
 SOURCE = "https://osf.io/9qr8x/"
@@ -128,9 +129,10 @@ def read_acquisition(directory, case, pydicom):
         hi.append(float(window.EnergyWindowUpperLimit))
     widths = np.subtract(hi, lo)
     counts, low, high = (ds.pixel_array[order, row, :].astype(np.float64) for ds in spectra)
-    low_weight, high_weight = widths[0] / (2 * widths[1:])
-    scatter = low_weight * low + high_weight * high
-    scatter_variance = low_weight**2 * low + high_weight**2 * high
+    scatter, scatter_variance = triple_energy_window_scatter(
+        low, high, lower_width_kev=widths[1], photopeak_width_kev=widths[0], upper_width_kev=widths[2],
+        return_variance=True,
+    )
     acquisition = Acquisition(
         counts, scatter, scatter_variance, angles, radii, center_xy, pitch, dwell, z, np.stack((lo, hi), axis=1),
     )

@@ -4,7 +4,7 @@
 
 从 `tactomo.ct` 导入 `CTSimulator`。
 
-`CTSimulator(geometry, *, layout=None, reconstruction=None, execution=None)` 是公开入口。参数化平行束和扇形束默认使用 FBP，参数化圆轨迹锥束默认使用 FDK。三种几何都可使用 OS-SART，逐视角标定默认选择它。
+`CTSimulator(geometry, *, layout=None, reconstruction=None, execution=None)` 是公开入口。参数化平行束和扇形束默认使用 FBP，参数化圆轨迹锥束默认使用 FDK。三种几何都可使用 OS-SART，理想螺旋和逐视角标定默认选择它。
 
 | 参数 | 职责 |
 | --- | --- |
@@ -70,13 +70,20 @@
 | 构造方式 | 几何输入 |
 | --- | --- |
 | `ConeBeamGeometry(...)` | 设置圆轨迹距离、角范围、探测器间距及偏移。扫描等中心在 `volume_center` |
+| `ConeBeamGeometry.from_helix(...)` | 从未折回的弧度范围及每圈轴向进给生成理想螺旋。旋转轴平行于世界 Z 轴，并经过 `volume_center` 的 XY 位置 |
 | `ConeBeamGeometry.from_intrinsics(...)` | `intrinsics` 为共用的 `(3,3)` 或逐帧 `(A,3,3)` 内参。`world_to_source` 为从世界坐标到源坐标的 `[R\|t]`，支持 `(A,3,4)` 和齐次 `(A,4,4)`。源坐标正 Z 指向探测器 |
 | `ConeBeamGeometry.from_projection_matrices(...)` | 逐帧 `(A,3,4)` 投影矩阵 `P`，将世界 XYZ 映射到探测器像素。以 `volume_center` 决定投影矩阵的朝向 |
 | `ConeBeamGeometry.from_vectors(...)` | `(A,12)` 世界坐标表，顺序为源位置、面板中心、沿 U 前进一像素的向量、沿 V 前进一像素的向量 |
 
-四种构造都返回 `ConeBeamGeometry`，都可通过 `geometry.view_vectors` 读取同一格式的向量表。内参和 `P` 以零基像素中心为单位，裁剪、合并或翻转探测器数据时需对几何使用相同坐标变换。矩阵导入提供 `source_to_detector` 或 `detector_u_spacing` 其中一项来确定面板的物理尺度。二者均可为共用标量或逐视角向量。`source_to_detector` 沿面板法向，`volume_center`、`voxel_size` 和物理探测器尺寸使用相同单位。向量表格式与 ASTRA `cone_vec` 相同。TacTomo 的 `(U,V)` 分别对应探测器列和行。[投影矩阵约定](https://docs.opencv.org/4.x/d9/d0c/group__calib3d.html) · [ASTRA 向量格式](https://astra-toolbox.com/docs/geom3d.html#cone-vec)
+以上构造都返回 `ConeBeamGeometry`，都可通过 `geometry.view_vectors` 读取同一格式的向量表。内参和 `P` 以零基像素中心为单位，裁剪、合并或翻转探测器数据时需对几何使用相同坐标变换。矩阵导入提供 `source_to_detector` 或 `detector_u_spacing` 其中一项来确定面板的物理尺度。二者均可为共用标量或逐视角向量。`source_to_detector` 沿面板法向，`volume_center`、`voxel_size` 和物理探测器尺寸使用相同单位。向量表格式与 ASTRA `cone_vec` 相同。TacTomo 的 `(U,V)` 分别对应探测器列和行。[投影矩阵约定](https://docs.opencv.org/4.x/d9/d0c/group__calib3d.html) · [ASTRA 向量格式](https://astra-toolbox.com/docs/geom3d.html#cone-vec)
 
-逐帧标定用于投影、伴随、OS-SART 和固定几何下的图像或投影梯度，支持非均匀采样、平板倾斜及源位置变化。FDK 需要由参数化圆轨迹定义的角度和权重。逐帧标定默认使用 OS-SART，显式请求 FDK 会提示几何不兼容。[实测数据接入示例](QUICKSTART.md#使用逐视角标定)
+逐视角几何用于投影、伴随、OS-SART 和固定几何下的图像或投影梯度，支持非均匀采样、平板倾斜及源位置变化。FDK 需要由参数化圆轨迹定义的角度和权重，螺旋轨迹使用三维 OS-SART。[实测数据接入示例](QUICKSTART.md#使用逐视角标定)
+
+### 理想螺旋的采集参数
+
+`from_helix(volume_size, n_angles, detector_size, *, detector_spacing, source_distance, detector_distance, axial_travel_per_turn, ...)` 按采集顺序生成平板锥束视角。`angle_range` 使用连续弧度，可跨多圈或递减。`angle_endpoint` 默认 `False`，仅在数据包含结束角时用 `True`。
+
+`axial_travel_per_turn` 是源相对于物体每转一圈的有符号轴向位移，单位与 `voxel_size` 相同。以世界坐标为准，正值沿 +Z，对两种旋转方向均相同。`start_z` 可指定首帧源的绝对 Z 坐标。省略时，首末实际采样的 Z 坐标关于 `volume_center[2]` 居中。源和探测器在轴向同步平移，面板 `detector_offset` 仍按 `(U,V)` 给定。[螺旋 CT 示例](QUICKSTART.md#螺旋-ct-重建)
 
 ## 大体积 FDK
 

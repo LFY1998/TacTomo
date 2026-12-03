@@ -55,6 +55,18 @@ class ChannelQuadrature:
         return quadrature.reshape(data.shape)
 
 
+def real_trace(rf, axis):
+    data = dense_real(rf, "RF signal")
+    if isinstance(axis, bool) or not isinstance(axis, Integral) or not -data.ndim <= axis < data.ndim:
+        raise ValueError("axis must be an integer indexing an RF dimension.")
+    axis = int(axis) % data.ndim
+    if not data.shape[axis]:
+        raise ValueError("The RF sample axis must contain at least one sample.")
+    if data.dtype != torch.float64:
+        data = data.to(dtype=torch.float32)
+    return data, axis
+
+
 def rf_envelope(rf: TensorType, *, axis: int = -2) -> TensorType:
     """Return the analytic-signal magnitude along the depth or sample axis.
 
@@ -62,15 +74,7 @@ def rf_envelope(rf: TensorType, *, axis: int = -2) -> TensorType:
     ``axis=-1`` for the fast-time axis of channel data. Tensor inputs keep
     their device and autograd graph. The FFT uses periodic boundaries.
     """
-    data = dense_real(rf, "RF signal")
-    if isinstance(axis, bool) or not isinstance(axis, Integral) or not -data.ndim <= axis < data.ndim:
-        raise ValueError("axis must be an integer indexing an RF dimension.")
-    axis = int(axis) % data.ndim
-    length = data.shape[axis]
-    if not length:
-        raise ValueError("The RF envelope axis must contain at least one sample.")
-    if data.dtype != torch.float64:
-        data = data.to(dtype=torch.float32)
+    data, axis = real_trace(rf, axis)
     if data.numel():
         result = torch.complex(data, rf_quadrature(data, axis)).abs()
     else:

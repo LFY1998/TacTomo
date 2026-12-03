@@ -17,6 +17,7 @@ import numpy as np
 
 from ..types import GeometryType, PhysicalUnit, ReconstructionMethod
 from ._cone_views import (
+    axial_view_vectors,
     camera_array,
     common_detector_spacing,
     source_poses,
@@ -40,8 +41,9 @@ class ConeBeamGeometry(CTGeometry):
     """Flat-panel cone-beam acquisition with ideal or measured view poses.
 
     The direct constructor defines a circular scan around the volume center.
-    Use a calibration constructor for an explicit pose at each view. Both
-    forms expose physical rays as ``view_vectors`` in acquisition order.
+    ``from_helix`` generates explicit poses for a constant-travel helix, and
+    the calibration constructors import measured poses. All forms expose
+    physical rays as ``view_vectors`` in acquisition order.
     """
 
     volume_size: Tuple[int, int, int]
@@ -102,6 +104,72 @@ class ConeBeamGeometry(CTGeometry):
         return cls(
             volume_size, len(vectors), detector_size, angle_range=None, detector_offset=None,
             voxel_size=voxel_size, unit=unit, volume_center=volume_center, _calibrated_vectors=vectors,
+        )
+
+    @classmethod
+    def from_helix(
+        cls, volume_size, n_angles, detector_size, *, detector_spacing,
+        source_distance, detector_distance, axial_travel_per_turn,
+        angle_range=(0.0, math.tau), start_z=None, detector_offset=(0.0, 0.0),
+        voxel_size=(1.0, 1.0, 1.0), volume_center=(0.0, 0.0, 0.0),
+        unit: PhysicalUnit = "mm", angle_endpoint: bool = False,
+    ) -> ConeBeamGeometry:
+        """Generate an ideal cone-beam helix about the world Z axis through the volume center.
+
+        ``angle_range`` is an unwrapped, directed interval in radians. The
+        source and detector advance together by ``axial_travel_per_turn`` in
+        world Z per complete turn in acquisition order. A positive value
+        always advances toward +Z, for either direction of rotation. Set
+        ``angle_endpoint=True`` to include the final angle as a sample.
+
+        ``start_z`` sets the absolute Z of the first source position. By
+        default, the first and last sampled source positions are centered
+        about ``volume_center[2]``. Lengths use the geometry's ``unit``.
+        The result stores explicit view poses for a matched adjoint and
+        OS-SART reconstruction.
+        """
+        positive_count("n_angles", n_angles)
+        if n_angles < 2:
+            raise ValueError("A helical scan requires at least two views.")
+        if not isinstance(angle_endpoint, bool):
+            raise ValueError("angle_endpoint must be a bool.")
+        angle_start, angle_stop = fixed_tuple("angle_range", angle_range, 2)
+        finite_real("angle_range", angle_start)
+        finite_real("angle_range", angle_stop)
+        angular_span = float(angle_stop) - float(angle_start)
+        if angular_span == 0:
+            raise ValueError("angle_range must span a nonzero interval.")
+        finite_real("axial_travel_per_turn", axial_travel_per_turn)
+        if axial_travel_per_turn == 0:
+            raise ValueError("axial_travel_per_turn must be nonzero for a helical scan.")
+        finite_real("source_distance", source_distance, positive=True)
+        finite_real("detector_distance", detector_distance, positive=True)
+        finite_real("source-to-detector distance", float(source_distance) + float(detector_distance), positive=True)
+        detector_spacing = fixed_tuple("detector_spacing", detector_spacing, 2)
+        for spacing in detector_spacing:
+            finite_real("detector_spacing", spacing, positive=True)
+        detector_offset = fixed_tuple("detector_offset", detector_offset, 2)
+        for offset in detector_offset:
+            finite_real("detector_offset", offset)
+        volume_center = fixed_tuple("volume_center", volume_center, 3)
+        for component in volume_center:
+            finite_real("volume_center", component)
+
+        through_scan = np.linspace(0.0, angular_span, num=int(n_angles), endpoint=angle_endpoint)
+        initial_phase = math.remainder(float(angle_start), math.tau)
+        axial_motion = (np.abs(through_scan) / math.tau) * float(axial_travel_per_turn)
+        if start_z is None:
+            height = float(volume_center[2]) + (axial_motion - axial_motion[-1] / 2)
+        else:
+            finite_real("start_z", start_z)
+            height = float(start_z) + axial_motion
+        origins = np.broadcast_to(np.asarray(volume_center, dtype=np.float64), (int(n_angles), 3)).copy()
+        origins[:, 2] = height
+        vectors = axial_view_vectors(
+            initial_phase + through_scan, origins, source_distance, detector_distance, detector_spacing, detector_offset,
+        )
+        return cls.from_vectors(
+            volume_size, detector_size, vectors, voxel_size=voxel_size, volume_center=volume_center, unit=unit,
         )
 
     @classmethod
@@ -171,17 +239,10 @@ class ConeBeamGeometry(CTGeometry):
         """World-coordinate rows ``(source, detector_center, step_u, step_v)``."""
         if self.is_calibrated:
             return np.asarray(self._calibrated_vectors, dtype=np.float64)
-        angles = self.angles.astype(np.float64)
-        zeros = np.zeros_like(angles)
-        radial = np.column_stack((np.cos(angles), np.sin(angles), zeros))
-        tangent = np.column_stack((-radial[:, 1], radial[:, 0], zeros))
-        axial = np.column_stack((zeros, zeros, np.ones_like(angles)))
-        origin = np.asarray(self.volume_center)
-        source = origin - self.source_distance * radial
-        offset_u, offset_v = self.detector_offset
-        detector = origin + self.detector_distance * radial + offset_u * tangent + offset_v * axial
-        spacing_u, spacing_v = self.detector_spacing
-        return np.concatenate((source, detector, spacing_u * tangent, spacing_v * axial), axis=-1)
+        return axial_view_vectors(
+            self.angles.astype(np.float64), np.asarray(self.volume_center), self.source_distance,
+            self.detector_distance, self.detector_spacing, self.detector_offset,
+        )
 
     def _require_circular(self) -> None:
         if self.is_calibrated:
@@ -214,7 +275,7 @@ class ConeBeamGeometry(CTGeometry):
             if any(value is not None for value in (
                 self.angle_range, self.angle_endpoint, self.source_distance, self.detector_distance, self.detector_offset,
             )):
-                raise ValueError("Use either the circular scan parameters or the per-view calibration constructors.")
+                raise ValueError("Use either the circular scan parameters or an explicit-view constructor.")
             validate_vectors(vectors, self.detector_size, self.volume_center)
             return
         validate_acquisition(self)
@@ -317,7 +378,7 @@ class ConeBeamGeometry(CTGeometry):
         print(f"Voxel Size          : {info['voxel_size']}")
         print(f"Field of View       : {info['fov']}")
         if self.is_calibrated:
-            print(f"Calibrated Views    : {info['views']}")
+            print(f"Explicit Views      : {info['views']}")
         else:
             print(f"SID                 : {info['sid']}")
             print(f"Cone Angle          : {info['cone_angle']}")

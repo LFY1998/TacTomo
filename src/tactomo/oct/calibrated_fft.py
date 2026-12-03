@@ -14,48 +14,39 @@ from ..core import ExecutionConfig, TensorType
 from ..core._linear import MatchedLinearTransform
 from ..core.tensors import prepare_tensor, restore_tensor
 from . import _fft_cuda
+from ._kspace import _resample_uniform_k, _uniform_k_grid
 from .geometry import OCTCalibration, _spectral_vector
 from .spectral_domain import _dense_tensor
 
 
 class _FFTPlan:
     def __init__(self, calibration, window, fft_size, rows_per_chunk, device):
-        physical = np.asarray(calibration.wavenumbers, dtype=np.float64)
-        self.reversed = physical[0] > physical[-1]
-        indices = np.arange(physical.size, dtype=np.int64)
-        if self.reversed:
-            indices = indices[::-1]
-        increasing = physical[indices]
-        interval = (increasing[-1] - increasing[0]) / (increasing.size - 1)
-        if interval <= 0:
-            raise ValueError("The uniform wavenumber interval must be representable.")
-        uniform = np.linspace(increasing[0], increasing[-1], increasing.size)
-        self.n_spectral = int(increasing.size)
+        grid = _uniform_k_grid(calibration.wavenumbers)
+        self.reversed = grid.reverse
+        self.n_spectral = int(grid.wavenumbers.size)
         self.fft_size = fft_size
         self.n_depths = (fft_size + 1) // 2
         self.rows_per_chunk = rows_per_chunk
-        depth_spacing = math.pi / calibration.refractive_index / fft_size / interval
+        depth_spacing = math.pi / calibration.refractive_index / fft_size / grid.spacing
         bins = np.arange(self.n_depths, dtype=np.float64)
         depth = depth_spacing * bins
         if not np.isfinite(depth).all() or depth_spacing <= 0:
             raise ValueError("Calibrated FFT depths must be representable.")
         # 2 n k_min z_j = 2π j (k_min / Δk) / N.
-        carrier_cycles = (increasing[0] / interval / fft_size) % 1
+        carrier_cycles = (grid.wavenumbers[0] / grid.spacing / fft_size) % 1
         carrier = np.exp(-1j * math.tau * carrier_cycles * bins)
         self.depths = torch.as_tensor(depth, device=device)
-        self.same_grid = np.array_equal(increasing, uniform)
+        self.same_grid = grid.same_grid
 
-        left = np.searchsorted(increasing, uniform, side="right").clip(1, increasing.size - 1) - 1
-        fraction = (uniform - increasing[left]) / (increasing[left + 1] - increasing[left])
-        lower, upper = indices[left], indices[left + 1]
+        lower, upper, fraction = grid.lower, grid.upper, grid.fraction
         self.lower = torch.as_tensor(lower, device=device)
         self.upper = torch.as_tensor(upper, device=device)
         phase = calibration.dispersion_phase_rad
         weights = np.asarray(window) / max(window)
         weights = weights / weights.sum()
         if phase is not None:
-            phase = np.asarray(phase)[indices]
-            phase = (1 - fraction) * phase[left] + fraction * phase[left + 1]
+            phase = np.asarray(phase)
+            phase = (1 - fraction) * phase[lower] + fraction * phase[upper]
             if np.any(phase):
                 weights = weights * np.exp(-1j * phase)
         self.factors = tuple(self._precision(fraction, weights, carrier, dtype, device) for dtype in (
@@ -139,12 +130,9 @@ class _FFTPlan:
     def _prepare_torch(self, raw, background, fraction, weight):
         if background is not None:
             raw = raw - background
-        if self.same_grid:
-            uniform = self._reorder(raw)
-        else:
-            low = raw.index_select(-1, self.lower)
-            high = raw.index_select(-1, self.upper)
-            uniform = torch.lerp(low, high, fraction)
+        uniform = _resample_uniform_k(
+            raw, self.lower, self.upper, fraction, same_grid=self.same_grid, reverse=self.reversed,
+        )
         return uniform * weight
 
 

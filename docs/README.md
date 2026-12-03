@@ -20,7 +20,7 @@
 - [环形 PET](PET.md)
 - [脉冲回波与平面波超声](ULTRASOUND.md) · [实测与数值验证](ULTRASOUND_VALIDATION.md)
 - [频域 OCT](OCT.md) · [实测与数值验证](OCT_VALIDATION.md)
-- [公共可视化与指标](TOOLS.md)
+- [各模态实用工具、公共可视化与指标](TOOLS.md)
 - [开发与验证](DEVELOPMENT_GUIDE.md)
 - [安装与打包](PACKAGING.md)
 - [发布候选验收](RELEASE_VALIDATION.md)

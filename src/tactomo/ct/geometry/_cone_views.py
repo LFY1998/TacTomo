@@ -1,4 +1,4 @@
-"""Convert flat-panel cone calibrations to physical source and detector vectors."""
+"""Generate or import physical source and detector vectors for cone views."""
 
 from __future__ import annotations
 
@@ -6,6 +6,19 @@ import numpy as np
 
 from ._projective_calibration import camera_array as camera_array
 from ._projective_calibration import detector_basis_from_matrices, real_array
+
+
+def axial_view_vectors(angles, origins, source_distance, detector_distance, detector_spacing, detector_offset):
+    """Build cone views around a common axis with fixed or per-view origins."""
+    zeros = np.zeros_like(angles)
+    radial = np.column_stack((np.cos(angles), np.sin(angles), zeros))
+    tangent = np.column_stack((-radial[:, 1], radial[:, 0], zeros))
+    axial = np.column_stack((zeros, zeros, np.ones_like(angles)))
+    source = origins - source_distance * radial
+    offset_u, offset_v = detector_offset
+    detector = origins + detector_distance * radial + offset_u * tangent + offset_v * axial
+    spacing_u, spacing_v = detector_spacing
+    return np.concatenate((source, detector, spacing_u * tangent, spacing_v * axial), axis=-1)
 
 
 def source_poses(values):

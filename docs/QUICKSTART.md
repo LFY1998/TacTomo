@@ -52,6 +52,37 @@ reconstruction = sim.reconstruct(sim.project(volume))
 
 锥束体数据为 `(X, Y, Z)`，投影为 `(视角, U, V)`。FDK 支持圆轨道全扫，以及满足横向覆盖要求的短扫。大体积可启用流式分块。[显存与设备配置](API_REFERENCE.md#大体积-fdk)
 
+## 螺旋 CT 重建
+
+用开发版源码安装后，可通过 `ConeBeamGeometry.from_helix()` 定义理想平板螺旋轨迹。下例以每圈 7 mm 的轴向进给采集四圈。投影布局是 `(视角, U, V)`，单体积布局是 `XYZ`。重建采用三维 OS-SART。
+
+```python
+import math
+import torch
+from tactomo import ExecutionConfig
+from tactomo.ct import CTSimulator, ConeBeamGeometry, OSSARTConfig
+
+geometry = ConeBeamGeometry.from_helix(
+    (18, 18, 24), 120, (32, 18),
+    detector_spacing=(1.15, 1.15),
+    source_distance=60.0, detector_distance=40.0,
+    axial_travel_per_turn=7.0, angle_range=(0.0, 4 * math.tau),
+)
+scanner = CTSimulator(
+    geometry, layout="XYZ", execution=ExecutionConfig(device="cpu"),
+    reconstruction=OSSARTConfig(max_iterations=10, n_subsets=6, tolerance=0, nonnegative=True),
+)
+volume = torch.zeros(geometry.volume_size, device=scanner.device)
+volume[4:9, 5:11, 4:10] = 0.02
+volume[9:14, 8:13, 14:21] = 0.03
+line_integrals = scanner.project(volume)
+reconstruction = scanner.reconstruct(line_integrals)
+```
+
+已有设备标定时，可用 `ConeBeamGeometry.from_vectors()` 或 `from_projection_matrices()` 构造扫描仪，并将相同采集顺序的线积分交给 `reconstruct()`。采集长度、轴向进给及探测器高度共同决定体积各层的覆盖范围，两端尤其依赖完整的视角覆盖。圆轨道 FDK 需要其对应的扫描几何。[螺旋锥束重建参考](https://doi.org/10.1088/0031-9155/48/23/001) · [轴向进给和坐标约定](API_REFERENCE.md#理想螺旋的采集参数)
+
+从仓库根目录运行 `python examples/helical_ct.py --device cpu --verify`，可用两个不同 Z 高度的球体及其解析射线积分验证完整重建。CUDA 用户可将设备改为 `cuda`。[独立解析体模示例](../examples/helical_ct.py)
+
 ## 扇形束与 OS-SART
 
 ```python
@@ -138,3 +169,7 @@ image = scanner.reconstruct(line_integrals)
 ```
 
 已有扇束的逐视角 `2×3` 投影矩阵时，使用 `FanBeamGeometry.from_projection_matrices()`。平行束用 `ParallelBeamGeometry.from_vectors()`，把每行开头的源位置换成平行射线方向。[二维坐标约定](API_REFERENCE.md#平行束与扇形束的逐视角标定)
+
+## 投影转换
+
+开发版的 `tactomo.ct.tools` 提供扇束与平行束线积分重排、共面锥束的扇束切片提取，以及基于三维重建的圆轨道、螺旋和指定轴向切片再投影。[转换条件、覆盖掩膜与示例](TOOLS.md#ct-投影转换)

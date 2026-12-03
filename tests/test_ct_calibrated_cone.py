@@ -48,6 +48,67 @@ def _tilted():
     return _calibrated(ideal, vectors[::-1])
 
 
+def _helix():
+    return ConeBeamGeometry.from_helix(
+        (12, 10, 9), 48, (19, 15),
+        detector_spacing=(1.1, 1.3), source_distance=42.0, detector_distance=23.0,
+        axial_travel_per_turn=3.0, angle_range=(0.23, 0.23 + 2 * math.tau),
+        voxel_size=(0.7, 1.0, 0.85), detector_offset=(0.31, -0.82),
+        volume_center=(3.5, -2.5, 1.8),
+    )
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+@pytest.mark.parametrize("advance", [-4.0, 4.0])
+@pytest.mark.parametrize("include_last", [False, True])
+def test_helical_view_poses_follow_rotation_and_axial_motion(direction, advance, include_last):
+    cx, cy, cz = 3.0, -2.0, 7.0
+    geometry = ConeBeamGeometry.from_helix(
+        (5, 7, 9), 8 + include_last, (11, 13),
+        detector_spacing=(1.25, 1.5), source_distance=20.0, detector_distance=10.0,
+        axial_travel_per_turn=advance, angle_range=(0.0, direction * 2 * math.tau),
+        angle_endpoint=include_last, volume_center=(cx, cy, cz), detector_offset=(0.5, -0.25),
+    )
+    source, panel, step_u, step_v = geometry.view_vectors.reshape(-1, 4, 3).transpose(1, 0, 2)
+    z = cz + (np.arange(geometry.n_views) - (geometry.n_views - 1) / 2) * advance / 4
+    np.testing.assert_allclose(source[:, 2], z, atol=1e-13)
+    np.testing.assert_allclose(panel[:, 2], z - 0.25, atol=1e-13)
+    np.testing.assert_allclose(source[:2, :2], ((cx - 20, cy), (cx, cy - 20 * direction)), atol=1e-13)
+    np.testing.assert_allclose(panel[:2, :2], ((cx + 10, cy + 0.5), (cx - 0.5 * direction, cy + 10 * direction)),
+                               atol=1e-13)
+    np.testing.assert_allclose(step_u[:2], ((0, 1.25, 0), (-1.25 * direction, 0, 0)), atol=1e-13)
+    np.testing.assert_allclose(step_v, np.tile((0, 0, 1.5), (geometry.n_views, 1)))
+    np.testing.assert_allclose(source[4:, :2], source[:-4, :2], atol=1e-13)
+
+
+def test_helical_start_z_and_reconstruction_dispatch():
+    geometry = ConeBeamGeometry.from_helix(
+        (4, 3, 7), 5, (5, 3), detector_spacing=(1.0, 1.0),
+        source_distance=20.0, detector_distance=12.0, axial_travel_per_turn=-10.0,
+        start_z=19.0, volume_center=(2.0, 3.0, 11.0),
+    )
+    np.testing.assert_allclose(geometry.view_vectors[:, 2], (19, 17, 15, 13, 11))
+    system = CTSimulator(geometry, layout="XYZ", execution=ExecutionConfig(device="cpu"))
+    assert isinstance(system.reconstruction_config, OSSARTConfig)
+    with pytest.raises(ValueError, match="FDK requires a circular scan"):
+        CTSimulator(geometry, layout="XYZ", reconstruction=FDKConfig(), execution=system.execution)
+
+
+@pytest.mark.parametrize("overrides, message", [
+    ({"n_angles": 1}, "at least two views"),
+    ({"angle_range": (0.2, 0.2)}, "angle_range"),
+    ({"axial_travel_per_turn": 0.0}, "axial_travel_per_turn"),
+    ({"start_z": float("nan")}, "start_z"),
+])
+def test_helical_scan_rejects_invalid_acquisition(overrides, message):
+    settings = {
+        "n_angles": 5, "detector_size": (5, 3), "detector_spacing": (1.0, 1.0),
+        "source_distance": 20.0, "detector_distance": 12.0, "axial_travel_per_turn": 10.0,
+    }
+    with pytest.raises(ValueError, match=message):
+        ConeBeamGeometry.from_helix((4, 3, 7), **(settings | overrides))
+
+
 def _box_lengths(geometry):
     source, center, du, dv = geometry.view_vectors.reshape(-1, 4, 3).transpose(1, 0, 2)
     u, v = [np.arange(size) - (size - 1) / 2 for size in geometry.detector_size]
@@ -106,8 +167,9 @@ def test_matrix_and_intrinsic_imports_share_physical_vectors():
 
 
 @pytest.mark.parametrize("device", ["cpu", _CUDA])
-def test_calibrated_non_circular_rays_match_box_intersections_and_adjoint(device):
-    geometry = _tilted()
+@pytest.mark.parametrize("make_geometry", [_tilted, _helix], ids=["tilted", "helical"])
+def test_calibrated_non_circular_rays_match_box_intersections_and_adjoint(device, make_geometry):
+    geometry = make_geometry()
     system = CTSimulator(geometry, layout="XYZ", execution=ExecutionConfig(device=device, differentiable=True))
     uniform = torch.ones(geometry.volume_size, device=device, requires_grad=True)
     projections = system.project(uniform)
@@ -146,8 +208,9 @@ def test_circular_vector_form_matches_specialized_projection():
 
 
 @pytest.mark.parametrize("device", ["cpu", _CUDA])
-def test_calibrated_sart_uses_ordered_view_pairs_and_replays_gradients(device):
-    geometry = _tilted()
+@pytest.mark.parametrize("make_geometry", [_tilted, _helix], ids=["tilted", "helical"])
+def test_calibrated_sart_uses_ordered_view_pairs_and_replays_gradients(device, make_geometry):
+    geometry = make_geometry()
     system = CTSimulator(
         geometry, layout="XYZ", execution=ExecutionConfig(device=device, differentiable=True),
         reconstruction=OSSARTConfig(max_iterations=4, n_subsets=3, tolerance=0, shuffle_subsets=False),

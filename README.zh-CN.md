@@ -72,10 +72,11 @@ print(tuple(sinogram.shape), tuple(reconstruction.shape))  # (120, 128) (64, 64)
 ## CT 设备几何与物理
 
 - 三种 CT 几何都能导入**逐视角射线向量**，扇束和锥束也可导入投影矩阵。OS-SART 使用标定后的投影与匹配伴随。FBP 和 FDK 使用相应的参数化扫描几何。[几何与坐标约定](docs/API_REFERENCE.md)
+- 开发版支持**多圈螺旋 CT**。三维 OS-SART 可直接使用理想螺旋轨迹或实测逐视角几何。[螺旋重建示例](docs/QUICKSTART.md#螺旋-ct-重建)
 - 可模拟**多色透射**、滤过、有限焦点、散射、光子计数或能量积分探测器响应及噪声。支持校正原始读数后分解材料，也支持直接拟合原始读数进行联合材料重建。[多色 CT 指南](docs/CT_PHYSICS.md)
 - 大体积锥束 FDK 可按**视角和体积切片**分块计算，并可将重建输出放在 CPU 以降低 GPU 显存占用。[FDK 显存与设备配置](docs/API_REFERENCE.md#大体积-fdk) · [精度与性能](docs/DEVELOPMENT_GUIDE.md)
 
-`ExecutionConfig` 为支持的算子选择设备、输出类型和梯度模式。`tactomo.tools` 可直接用 PyTorch 或 NumPy 数据绘图、查看体数据切片并计算误差指标。[架构](docs/ARCHITECTURE.md) · [可视化工具](docs/TOOLS.md)
+`ExecutionConfig` 为支持的算子选择设备、输出类型和梯度模式。开发版将各模态的测量预处理放在 `tactomo.<modality>.tools`，公共可视化与指标放在 `tactomo.tools`。[架构](docs/ARCHITECTURE.md) · [成像实用工具](docs/TOOLS.md)
 
 ## 开发与迁移
 
