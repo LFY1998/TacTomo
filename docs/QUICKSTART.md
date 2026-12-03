@@ -1,6 +1,6 @@
 # CT 快速上手
 
-根据运行设备完成[安装](PACKAGING.md)。[项目主页](../README.md)提供平行束训练和锥束 FDK 示例。
+根据运行设备完成[安装](PACKAGING.md)。[中文 README](../README.zh-CN.md#从扇束投影到重建)提供单张二维图像的扇束投影、FBP 重建和反传示例。
 
 ## 明确输入与输出
 
@@ -22,6 +22,35 @@ sim.to("cpu")
 ```
 
 `.to(...)` 移动算子，调用方单独移动张量。Torch 输出通常随输入张量的设备。训练时将模型和观测数据放在同一设备可减少传输。使用 `ExecutionConfig(output="numpy", device="cuda")` 可在 GPU 上计算并返回 NumPy。大体积 FDK 可用 `FDKConfig(offload_output=True)` 把结果留在 CPU。也可用 `FDKConfig(output_device="compute")`，从 CPU 分块读入投影并直接在 CUDA 上接收 Torch 体积。
+
+## 圆轨道锥束 FDK
+
+```python
+import torch
+from tactomo import ExecutionConfig
+from tactomo.ct import CTSimulator, ConeBeamGeometry, FDKConfig
+
+geometry = ConeBeamGeometry(
+    volume_size=(96, 96, 64),
+    voxel_size=(0.6, 0.6, 0.8),
+    n_angles=240,
+    detector_size=(192, 160),
+    detector_spacing=(0.6, 0.6),
+    source_distance=300.0,
+    detector_distance=150.0,
+)
+sim = CTSimulator(
+    geometry,
+    layout="XYZ",
+    reconstruction=FDKConfig(),
+    execution=ExecutionConfig(device="cuda"),
+)
+volume = torch.zeros(geometry.volume_size, device=sim.device)
+volume[30:66, 30:66, 20:44] = 1
+reconstruction = sim.reconstruct(sim.project(volume))
+```
+
+锥束体数据为 `(X, Y, Z)`，投影为 `(视角, U, V)`。FDK 支持圆轨道全扫，以及满足横向覆盖要求的短扫。大体积可启用流式分块。[显存与设备配置](API_REFERENCE.md#大体积-fdk)
 
 ## 扇形束与 OS-SART
 

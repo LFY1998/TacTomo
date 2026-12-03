@@ -1,116 +1,84 @@
 # TacTomo
 
-TacTomo 是面向 PyTorch 的成像仿真与重建框架。每种模态通过独立模块提供物理模型，共享执行配置和 `simulate()` 入口。仿真模块可以作为 `torch.nn.Module` 嵌入训练，也可以处理 NumPy 数组。
+TacTomo is a PyTorch library for imaging simulation and reconstruction across CT, MRI, SPECT, PET, ultrasound, and optical coherence tomography (OCT). Define an ideal acquisition for simulation or supply measured geometry and detector parameters for the same imaging model.
 
-## CT
+[简体中文](README.zh-CN.md) · [Documentation](docs/README.md) · [Latest release](https://github.com/LFY1998/TacTomo/releases/latest) · [Validation](docs/RELEASE_VALIDATION.md)
 
-| 几何 | 投影及离散伴随 | 解析重建 | 迭代重建 |
-| --- | --- | --- | --- |
-| 平行束 2D | Joseph | FBP | OS-SART |
-| 扇形束 2D | Joseph | FBP | OS-SART |
-| 锥束 3D | Joseph | 圆轨迹 FDK | OS-SART |
+## Install
 
-CT 的 CPU 和原生 CUDA 投影复用相同的数值实现。设置 `ExecutionConfig(differentiable=True)` 后，Torch 投影、伴随和解析重建支持自动微分。2D 默认使用 `BCHW`，锥束需要显式声明布局。Torch 投影及完整 FBP/FDK 路径支持 `torch.compile(fullgraph=True)`。
-
-平行束、扇形束和锥束都支持理想参数与逐视角射线几何。三种几何均可从射线向量导入，扇形束与锥束还支持各自维度的投影矩阵。各几何共用 `CTSimulator`，可按标定的视角做匹配伴随与 OS-SART 重建。[逐视角标定示例](docs/QUICKSTART.md#使用逐视角标定)
-
-`SpectralCT` 从材料图、X 射线能谱和探测器响应生成读数，支持多色透射、滤过、有限焦点、厚度相关的散射能量迁移、光子计数与脉冲堆积、能量积分及噪声采样。实测平场与暗场可用于线积分校正、等效材料厚度和联合材料分解。[多色 CT 仿真](docs/CT_PHYSICS.md) · [全场有限焦点标定](docs/CT_FOCAL_VALIDATION.md) · [同台设备散射与通量验证](docs/CT_PCCT_JOINT_VALIDATION.md)
-
-## 安装
-
-在 Python 3.10+ 环境中安装匹配设备的 PyTorch，再安装 [GitHub Release 的 wheel](https://github.com/LFY1998/TacTomo/releases)。从源码开发时可使用以下命令，并选择与 CUDA 环境匹配的 extra。
+Use Python 3.10+ and install a PyTorch 2.4+ build for your device. Install the release wheel directly from GitHub.
 
 ```bash
-pip install -e '.[cuda12]'   # CUDA 12
-pip install -e '.[cuda13]'   # CUDA 13
-pip install -e .              # CPU CT 和 PyTorch 模态
-pip install -e '.[viz]'       # 公共可视化工具
+python -m pip install https://github.com/LFY1998/TacTomo/releases/download/v0.1.0/tactomo-0.1.0-py3-none-any.whl
 ```
 
-CT 首次运行时会编译本地算子。CPU CT 需要 Linux 或 macOS 和 C++17 编译器，CUDA CT 需要对应的运行库、头文件和 NVRTC。MRI 使用 PyTorch FFT。详见[安装与打包](docs/PACKAGING.md)。
+For CUDA 12, install the wheel with the `cuda12` extra. Use `cuda13` for a CUDA 13 environment.
 
-## 投影与训练
+```bash
+python -m pip install 'tactomo[cuda12] @ https://github.com/LFY1998/TacTomo/releases/download/v0.1.0/tactomo-0.1.0-py3-none-any.whl'
+```
+
+Native CT operators compile on first use. CPU CT requires a C++17 compiler on Linux or macOS. CUDA CT requires NVRTC and the matching CUDA runtime and headers. [Build and install guide](docs/PACKAGING.md)
+
+## Project and reconstruct a CT image
+
+This example simulates a 2D fan-beam scan, reconstructs it with filtered backprojection (FBP), and sends a reconstruction loss back to the input image. `HW` declares a single 2D image. Use `device="cuda"` with a CUDA installation.
 
 ```python
 import torch
 from tactomo import ExecutionConfig
-from tactomo.ct import CTSimulator, FBPConfig, ParallelBeamGeometry
+from tactomo.ct import CTSimulator, FBPConfig, FanBeamGeometry
 
-geometry = ParallelBeamGeometry(
-    image_size=(128, 192), n_angles=180, n_detectors=256, detector_spacing=1.0,
+geometry = FanBeamGeometry(
+    image_size=64, n_angles=120, n_detectors=128,
+    source_distance=120.0, detector_distance=80.0,
+    detector_spacing=1.0, pixel_size=0.75,
 )
-sim = CTSimulator(
+scanner = CTSimulator(
     geometry,
-    reconstruction=FBPConfig(filter_type="hann"),
-    execution=ExecutionConfig(device="cuda", differentiable=True),
+    layout="HW",
+    reconstruction=FBPConfig(),
+    execution=ExecutionConfig(device="cpu", differentiable=True),
 )
 
-image = torch.rand(2, 1, 128, 192, device=sim.device, requires_grad=True)
-projection = sim.project(image)                  # [2, 1, 180, 256]
-reconstruction = sim.reconstruct(projection)     # FBP
-reconstruction.square().mean().backward()
+axis = torch.linspace(-1, 1, 64, device=scanner.device)
+image = (axis[:, None].square() + axis[None, :].square() < 0.4**2).float()
+image.requires_grad_()
+
+sinogram = scanner.project(image)
+reconstruction = scanner.reconstruct(sinogram)
+(reconstruction - image.detach()).square().mean().backward()
+
+print(tuple(sinogram.shape), tuple(reconstruction.shape))  # (120, 128) (64, 64)
 ```
 
-CT 入口为 `project(x)`、`adjoint(y)` 和 `reconstruct(y)`。共用入口 `simulate(x)` 与 `sim(x)` 也会生成相同投影。
+## Imaging models
 
-## 锥束 FDK
+| Modality | Simulation and reconstruction | Measured inputs |
+| --- | --- | --- |
+| [CT](docs/QUICKSTART.md) | 2D parallel and fan beam, 3D cone beam, FBP, FDK, and OS-SART | Per-view geometry, dark and flat fields, spectra and detector response |
+| [MRI](docs/MRI.md) | 2D multi-coil Cartesian and non-Cartesian encoding, NUFFT, and CG-SENSE | Sampling masks or k-space trajectories, coil sensitivities, and noise covariance |
+| [SPECT](docs/SPECT.md) | Single-slice parallel-hole acquisition with attenuation, collimator response, and ML-EM | View angles, detector offsets and distances, dwell time, and attenuation |
+| [PET](docs/PET.md) | Single-slice coincidence and time-of-flight modeling with ML-EM | Detector positions, coincidence pairs, sensitivity, and timing offsets |
+| [Ultrasound](docs/ULTRASOUND.md) | 2D pulse-echo and plane-wave RF simulation and beamforming at a fixed sound speed | Element positions, transmit angles, and receive-channel timing |
+| [OCT](docs/OCT.md) | Spectral-domain interferogram simulation, mirror calibration, and FFT depth reconstruction | Wavenumber mapping, background, dispersion, and refractive index |
 
-```python
-import torch
-from tactomo import ExecutionConfig
-from tactomo.ct import CTSimulator, ConeBeamGeometry, FDKConfig
+![Six synthetic TacTomo imaging examples showing the reference and reconstructed images for CT, MRI, SPECT, PET, ultrasound, and OCT](docs/assets/tactomo-gallery.png)
 
-geometry = ConeBeamGeometry(
-    volume_size=(96, 96, 64),
-    voxel_size=(0.6, 0.6, 0.8),
-    n_angles=240,
-    detector_size=(192, 160),
-    detector_spacing=(0.6, 0.6),
-    detector_offset=(0.0, 0.0),
-    source_distance=300.0,
-    detector_distance=150.0,
-)
-sim = CTSimulator(
-    geometry,
-    layout="XYZ",
-    reconstruction=FDKConfig(),
-    execution=ExecutionConfig(device="cuda"),
-)
-volume = torch.zeros(geometry.volume_size, device=sim.device)
-volume[30:66, 30:66, 20:44] = 1
-reconstruction = sim.reconstruct(sim.project(volume))
-```
+The gallery shows synthetic reference and reconstructed images, with RMSE in each phantom's native units. From a checkout, run `python examples/multimodal_phantoms.py --device cpu --verify` to reproduce the numerical checks. [Example source](examples/multimodal_phantoms.py)
 
-大体积可用 `FDKConfig(memory_mode="stream", offload_output=True)` 将投影和重建放在 CPU，按块在 GPU 上滤波和反投影。如果后续在 GPU 上使用重建体积，可改用 `FDKConfig(output_device="compute")`。
+Measured-data validation includes 2DeteCT raw CT data, Bonn spiral MRI, and PICMUS plane-wave RF. [Validation guide](docs/RELEASE_VALIDATION.md) · [CUDA and Taichi benchmark](benchmark_results/native_cuda.md)
 
-锥束体数据按 `(X, Y, Z)` 排列，投影按 `(角度, U, V)` 排列。几何距离、体素间距和探测器间距使用同一单位。FDK 支持平板探测器圆轨迹全扫及满足横向覆盖条件的短扫。对于圆轨迹，离中心平面越远、锥角越大，FDK 近似误差通常越明显。
+## CT with scanner calibration
 
-能量积分 CT 支持面板空间响应和相关光子噪声。联合材料重建可用完整的采集模型直接拟合多色原始读数。[面板与联合重建验证](docs/CT_DETECTOR_SPREAD.md)
+- Import **per-view ray vectors** for all three CT geometries, or projection matrices for fan beam and cone beam. OS-SART uses the calibrated projector and its matched adjoint. FBP and FDK use supported parameterized scan geometries. [Geometry and coordinate conventions](docs/API_REFERENCE.md)
+- Simulate **polyenergetic transmission**, filtration, focal-spot blur, scatter, photon-counting or energy-integrating detector response, and noise. Calibrate raw readings for material decomposition or fit them directly with a joint material model. [Spectral CT guide](docs/CT_PHYSICS.md)
+- Stream **views and volume slabs** for large cone-beam FDK reconstructions. Choose CPU output to reduce GPU memory use. [FDK memory and device settings](docs/API_REFERENCE.md#大体积-fdk) · [Accuracy and performance](docs/DEVELOPMENT_GUIDE.md)
 
-## 其他成像模态与公共工具
+`ExecutionConfig` selects the compute device, output type, and gradient mode for supported paths. `tactomo.tools` provides image and volume views and error metrics for PyTorch and NumPy arrays. [Architecture](docs/ARCHITECTURE.md) · [Visualization tools](docs/TOOLS.md)
 
-`tactomo.mri.CartesianMRI` 提供 2D Cartesian 编码、欠采样和零填充重建。`NonCartesianMRI` 支持显式 k 空间轨迹、分块直接傅里叶变换、Kaiser–Bessel NUFFT 和可微 CG-SENSE。两种系统共用多线圈标定、预白化与压缩工具。[MRI 示例](docs/MRI.md) · [实测验证](docs/MRI_VALIDATION.md)
+## Development
 
-`tactomo.spect.ParallelHoleSPECT` 提供二维平行孔发射模型、固定衰减、非圆轨道上的深度相关准直器响应、Poisson 读数和 ML-EM 重建。[SPECT 示例](docs/SPECT.md)
+Install from the repository with `python -m pip install -e '.[test,viz]'` and run `python -m pytest`. The [developer guide](docs/DEVELOPMENT_GUIDE.md) includes benchmarks and installation checks. If upgrading from the Taichi version, use the [API migration table](docs/API_REFERENCE.md#从旧版迁移).
 
-`tactomo.pet.RingPET` 提供二维探测器环、可选符合对、飞行时间（TOF）分箱、LOR 衰减、Poisson 读数和 ML-EM 重建。[PET 示例](docs/PET.md)
-
-`tactomo.ultrasound` 提供二维单阵元和多角度平面波发射、RF 仿真、匹配伴随和相干复合波束形成。[超声示例](docs/ULTRASOUND.md) · [PICMUS 实测验证](docs/ULTRASOUND_VALIDATION.md)
-
-`tactomo.oct` 提供频域干涉仿真、镜面标定和可微 FFT 重建。用探测器标定波数重采样并补偿色散，即可从实测干涉谱生成复深度剖面。[OCT 示例](docs/OCT.md) · [实测验证](docs/OCT_VALIDATION.md)
-
-`tactomo.tools` 提供并排图像、体数据切片、误差图，以及支持复数数组的 RMSE 和 PSNR。[公共工具](docs/TOOLS.md)
-
-六种模态可共用一个体模演示入口。使用 `--device cuda` 可在匹配的 CUDA 环境中运行。
-
-```bash
-pip install -e '.[viz]'
-python examples/multimodal_phantoms.py --device cpu --verify --figure multimodal-phantoms.png
-```
-
-- [快速上手及数据格式](docs/QUICKSTART.md)
-- [API 与版本迁移](docs/API_REFERENCE.md)
-- [开发与验证](docs/DEVELOPMENT_GUIDE.md)
-- [发布候选验收](docs/RELEASE_VALIDATION.md)
-- [原生算子与 Taichi 基线](benchmark_results/native_cuda.md)
-- [架构与新增模态](docs/ARCHITECTURE.md)
+TacTomo is licensed under the [MIT License](LICENSE).

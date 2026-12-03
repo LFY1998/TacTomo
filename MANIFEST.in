@@ -1,4 +1,4 @@
-include README.md
+include README.md README.zh-CN.md
 include LICENSE
 include pyproject.toml
 include benchmark_results/benchmark_fdk_scale.py benchmark_results/compare_backends.py
@@ -55,6 +55,7 @@ include benchmark_results/extract_li_ct_bowtie.py benchmark_results/extract_li_b
 include benchmark_results/validate_li_ct_bowtie.py benchmark_results/validate_bowtie_reconstruction.py
 include benchmark_results/data/li_ct_bowtie_transmission.json benchmark_results/data/li_ct_bowtie_added_al.json
 recursive-include docs *.md
+include docs/assets/tactomo-gallery.png
 include examples/multimodal_phantoms.py examples/spectral_ct_physics.py
 include examples/ct_focal_training.py
 recursive-include src/tactomo/ct/kernels *.cu *.h
