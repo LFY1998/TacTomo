@@ -1,0 +1,597 @@
+{
+  "citation": "Huang, Yang, Abbey and Boone, Medical Physics 39 (2012) 2108–2118",
+  "doi": "https://doi.org/10.1118/1.3691180",
+  "article": "https://pmc.ncbi.nlm.nih.gov/articles/PMC3326070/",
+  "detector": "Varian PaxScan 4030CB, 600 µm columnar CsI:Tl, 2×2 binning at fixed low gain",
+  "detector_pitch_mm": 0.388,
+  "paper_active_width_over_pitch": 0.7,
+  "source_to_isocenter_mm": 511,
+  "source_to_detector_mm": 1037,
+  "roi_shape_pixels": [
+    128,
+    128
+  ],
+  "nps_unit": "ADU² mm², inferred from the paper's DFT normalization equation",
+  "mtf_measurement": "Stationary contact edge, measured at three positions with 300 frames averaged. The published black average combines the horizontal and vertical presampling MTFs.",
+  "nps_measurement": "Radially averaged air-projection NPS. The measured solid trace is extracted via midpoints of its symmetric ±1σ error bars. The associated modeled dotted trace is excluded. The paper uses dark and dead-pixel correction, 128×128 ROIs and mean detrending with no windowing. The raster read bounds account for axis, line and pixel placement separately from the published ±1σ bars. These are digitized curves rather than original raw acquisition arrays.",
+  "contact_mtf": {
+    "figure": "6(a)",
+    "url": "https://cdn.ncbi.nlm.nih.gov/pmc/blobs/b0a2/3326070/cd3730a2e68c/MPHYA6-000039-002108_1-g006.jpg",
+    "sha256": "d7ea980b1a26c91d7e1436c8c16f79a7c4940741059e4e71282aa99b1f38a835",
+    "axis_calibration_px": {
+      "x_at_0": 55,
+      "x_at_2_5": 439,
+      "y_at_0": 295,
+      "y_at_1": 5
+    },
+    "frequency_per_mm": [
+      0.097656,
+      0.201823,
+      0.299479,
+      0.397135,
+      0.501302,
+      0.598958,
+      0.703125,
+      0.800781,
+      0.898438,
+      1.002604,
+      1.10026,
+      1.197917
+    ],
+    "mtf": [
+      0.965517,
+      0.92069,
+      0.858621,
+      0.8,
+      0.710345,
+      0.634483,
+      0.555172,
+      0.468966,
+      0.4,
+      0.327586,
+      0.268966,
+      0.213793
+    ],
+    "sample_x_px": [
+      70,
+      86,
+      101,
+      116,
+      132,
+      147,
+      163,
+      178,
+      193,
+      209,
+      224,
+      239
+    ],
+    "sample_y_px": [
+      15,
+      28,
+      46,
+      63,
+      89,
+      111,
+      134,
+      159,
+      179,
+      200,
+      217,
+      233
+    ],
+    "frequency_abs_read_bound_per_mm": 0.00651,
+    "mtf_abs_read_bound": 0.010345
+  },
+  "air_scan_nps": {
+    "figure": "10(a–d)",
+    "url": "https://cdn.ncbi.nlm.nih.gov/pmc/blobs/b0a2/3326070/764d8096bcff/MPHYA6-000039-002108_1-g010.jpg",
+    "sha256": "2a70557a5a4a488bac6457910fe1c88d35b7d904382fff4178e8696fd5d1acaa",
+    "profiles": [
+      {
+        "panel": "a",
+        "tube_voltage_kvp": 40,
+        "additional_filter_material": "Sn",
+        "additional_filter_thickness_mm": 0.1,
+        "reported_air_kerma_ugy": 36.45,
+        "axis_calibration_px": {
+          "x_at_0": 29,
+          "x_at_1_4": 226,
+          "y_at_0": 169,
+          "y_at_800": 3
+        },
+        "frequency_per_mm": [
+          0.142132,
+          0.255838,
+          0.369543,
+          0.483249,
+          0.596954,
+          0.71066,
+          0.824365,
+          0.938071,
+          1.051777,
+          1.165482,
+          1.279188
+        ],
+        "nps": [
+          151.807229,
+          139.759036,
+          127.710843,
+          108.433735,
+          91.566265,
+          74.698795,
+          57.831325,
+          48.192771,
+          38.554217,
+          33.73494,
+          28.915663
+        ],
+        "nps_lower_one_sigma": [
+          120.481928,
+          115.662651,
+          106.024096,
+          86.746988,
+          72.289157,
+          57.831325,
+          43.373494,
+          33.73494,
+          28.915663,
+          24.096386,
+          19.277108
+        ],
+        "nps_upper_one_sigma": [
+          183.13253,
+          163.855422,
+          149.39759,
+          130.120482,
+          110.843373,
+          91.566265,
+          72.289157,
+          62.650602,
+          48.192771,
+          43.373494,
+          38.554217
+        ],
+        "sample_x_px": [
+          49,
+          65,
+          81,
+          97,
+          113,
+          129,
+          145,
+          161,
+          177,
+          193,
+          209
+        ],
+        "sample_error_bars_y_px": [
+          [
+            131,
+            144
+          ],
+          [
+            135,
+            145
+          ],
+          [
+            138,
+            147
+          ],
+          [
+            142,
+            151
+          ],
+          [
+            146,
+            154
+          ],
+          [
+            150,
+            157
+          ],
+          [
+            154,
+            160
+          ],
+          [
+            156,
+            162
+          ],
+          [
+            159,
+            163
+          ],
+          [
+            160,
+            164
+          ],
+          [
+            161,
+            165
+          ]
+        ],
+        "frequency_abs_read_bound_per_mm": 0.007107,
+        "nps_abs_read_bound": 9.638554
+      },
+      {
+        "panel": "b",
+        "tube_voltage_kvp": 65,
+        "additional_filter_material": "Cu",
+        "additional_filter_thickness_mm": 0.2,
+        "reported_air_kerma_ugy": 9.64,
+        "axis_calibration_px": {
+          "x_at_0": 276,
+          "x_at_1_4": 473,
+          "y_at_0": 169,
+          "y_at_800": 3
+        },
+        "frequency_per_mm": [
+          0.142132,
+          0.255838,
+          0.369543,
+          0.483249,
+          0.596954,
+          0.71066,
+          0.824365,
+          0.938071,
+          1.051777,
+          1.165482,
+          1.279188
+        ],
+        "nps": [
+          363.855422,
+          332.53012,
+          293.975904,
+          253.012048,
+          209.638554,
+          168.674699,
+          137.349398,
+          108.433735,
+          89.156627,
+          74.698795,
+          67.46988
+        ],
+        "nps_lower_one_sigma": [
+          293.975904,
+          279.518072,
+          245.783133,
+          212.048193,
+          173.493976,
+          134.939759,
+          106.024096,
+          81.927711,
+          67.46988,
+          53.012048,
+          48.192771
+        ],
+        "nps_upper_one_sigma": [
+          433.73494,
+          385.542169,
+          342.168675,
+          293.975904,
+          245.783133,
+          202.409639,
+          168.674699,
+          134.939759,
+          110.843373,
+          96.385542,
+          86.746988
+        ],
+        "sample_x_px": [
+          296,
+          312,
+          328,
+          344,
+          360,
+          376,
+          392,
+          408,
+          424,
+          440,
+          456
+        ],
+        "sample_error_bars_y_px": [
+          [
+            79,
+            108
+          ],
+          [
+            89,
+            111
+          ],
+          [
+            98,
+            118
+          ],
+          [
+            108,
+            125
+          ],
+          [
+            118,
+            133
+          ],
+          [
+            127,
+            141
+          ],
+          [
+            134,
+            147
+          ],
+          [
+            141,
+            152
+          ],
+          [
+            146,
+            155
+          ],
+          [
+            149,
+            158
+          ],
+          [
+            151,
+            159
+          ]
+        ],
+        "frequency_abs_read_bound_per_mm": 0.007107,
+        "nps_abs_read_bound": 9.638554
+      },
+      {
+        "panel": "c",
+        "tube_voltage_kvp": 85,
+        "additional_filter_material": "Al",
+        "additional_filter_thickness_mm": 1.5,
+        "reported_air_kerma_ugy": 9.56,
+        "axis_calibration_px": {
+          "x_at_0": 28,
+          "x_at_1_4": 225,
+          "y_at_0": 382,
+          "y_at_800": 215
+        },
+        "frequency_per_mm": [
+          0.142132,
+          0.255838,
+          0.369543,
+          0.483249,
+          0.596954,
+          0.71066,
+          0.824365,
+          0.938071,
+          1.051777,
+          1.165482,
+          1.279188
+        ],
+        "nps": [
+          282.634731,
+          261.077844,
+          232.335329,
+          198.802395,
+          167.664671,
+          138.922156,
+          112.57485,
+          91.017964,
+          76.646707,
+          64.670659,
+          57.48503
+        ],
+        "nps_lower_one_sigma": [
+          229.94012,
+          220.359281,
+          196.407186,
+          167.664671,
+          138.922156,
+          114.97006,
+          91.017964,
+          71.856287,
+          57.48503,
+          47.904192,
+          43.113772
+        ],
+        "nps_upper_one_sigma": [
+          335.329341,
+          301.796407,
+          268.263473,
+          229.94012,
+          196.407186,
+          162.874251,
+          134.131737,
+          110.179641,
+          95.808383,
+          81.437126,
+          71.856287
+        ],
+        "sample_x_px": [
+          48,
+          64,
+          80,
+          96,
+          112,
+          128,
+          144,
+          160,
+          176,
+          192,
+          208
+        ],
+        "sample_error_bars_y_px": [
+          [
+            312,
+            334
+          ],
+          [
+            319,
+            336
+          ],
+          [
+            326,
+            341
+          ],
+          [
+            334,
+            347
+          ],
+          [
+            341,
+            353
+          ],
+          [
+            348,
+            358
+          ],
+          [
+            354,
+            363
+          ],
+          [
+            359,
+            367
+          ],
+          [
+            362,
+            370
+          ],
+          [
+            365,
+            372
+          ],
+          [
+            367,
+            373
+          ]
+        ],
+        "frequency_abs_read_bound_per_mm": 0.007107,
+        "nps_abs_read_bound": 9.580838
+      },
+      {
+        "panel": "d",
+        "tube_voltage_kvp": 95,
+        "additional_filter_material": "Ag",
+        "additional_filter_thickness_mm": 0.05,
+        "reported_air_kerma_ugy": 17.6,
+        "axis_calibration_px": {
+          "x_at_0": 276,
+          "x_at_1_4": 473,
+          "y_at_0": 382,
+          "y_at_800": 215
+        },
+        "frequency_per_mm": [
+          0.142132,
+          0.255838,
+          0.369543,
+          0.483249,
+          0.596954,
+          0.71066,
+          0.824365,
+          0.938071,
+          1.051777,
+          1.165482,
+          1.279188
+        ],
+        "nps": [
+          450.299401,
+          416.766467,
+          368.862275,
+          318.562874,
+          268.263473,
+          220.359281,
+          179.640719,
+          148.502994,
+          122.155689,
+          105.389222,
+          93.413174
+        ],
+        "nps_lower_one_sigma": [
+          368.862275,
+          354.491018,
+          316.167665,
+          268.263473,
+          225.149701,
+          182.035928,
+          143.712575,
+          119.760479,
+          95.808383,
+          81.437126,
+          71.856287
+        ],
+        "nps_upper_one_sigma": [
+          531.736527,
+          479.041916,
+          421.556886,
+          368.862275,
+          311.377246,
+          258.682635,
+          215.568862,
+          177.245509,
+          148.502994,
+          129.341317,
+          114.97006
+        ],
+        "sample_x_px": [
+          296,
+          312,
+          328,
+          344,
+          360,
+          376,
+          392,
+          408,
+          424,
+          440,
+          456
+        ],
+        "sample_error_bars_y_px": [
+          [
+            271,
+            305
+          ],
+          [
+            282,
+            308
+          ],
+          [
+            294,
+            316
+          ],
+          [
+            305,
+            326
+          ],
+          [
+            317,
+            335
+          ],
+          [
+            328,
+            344
+          ],
+          [
+            337,
+            352
+          ],
+          [
+            345,
+            357
+          ],
+          [
+            351,
+            362
+          ],
+          [
+            355,
+            365
+          ],
+          [
+            358,
+            367
+          ]
+        ],
+        "frequency_abs_read_bound_per_mm": 0.007107,
+        "nps_abs_read_bound": 9.580838
+      }
+    ]
+  }
+}

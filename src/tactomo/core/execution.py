@@ -20,14 +20,12 @@ class ExecutionConfig:
     device: torch.device | str | None = None
     output: OutputFormat = "torch"
     differentiable: bool = False
-    copy_input: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.output, str) or self.output not in ("torch", "numpy"):
             raise ValueError(f"output must be 'torch' or 'numpy', got {self.output!r}.")
-        for name in ("differentiable", "copy_input"):
-            if not isinstance(getattr(self, name), bool):
-                raise TypeError(f"{name} must be a bool.")
+        if not isinstance(self.differentiable, bool):
+            raise TypeError("differentiable must be a bool.")
         if self.differentiable and self.output == "numpy":
             raise ValueError("differentiable=True requires output='torch'.")
         if self.device is not None:

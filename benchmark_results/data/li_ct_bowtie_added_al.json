@@ -1,0 +1,108 @@
+{
+  "citation": "X. Li et al., Medical Physics 42 (2015) 6274\u20136282, Figure 2",
+  "doi": "https://doi.org/10.1118/1.4932364",
+  "figure_url": "https://cdn.ncbi.nlm.nih.gov/pmc/blobs/c10a/4600088/32ebe5e1b966/MPHYA6-000042-006274_1-g002.jpg",
+  "figure_sha256": "d07e34466fbfaa0511aba8aebfb341ed2e161b033a3eecfb4368c51337656b7a",
+  "figure_size_px": [
+    813,
+    783
+  ],
+  "scanner": "GE LightSpeed Pro 16",
+  "measurement_notes": "Radiation exposure was measured at isocenter with the tube parked at 6 o'clock and the body bow-tie installed while adding 4\u20139 mm of type-1100 alloy aluminum. Transmission is relative to the control without added aluminum. The square measurement markers are extracted separately from the calculated curves.",
+  "digitization_notes": "At each marker column the row center is the midpoint of the dark vertical run through the square. The labeled intensity values 20 and 80 are interpreted as percent of the control. The read bound of one pixel applies to graph extraction only.",
+  "axis_calibration_px": {
+    "y_at_20_pct": 699,
+    "y_at_80_pct": 10
+  },
+  "transmission_abs_read_bound": 0.000871,
+  "added_al_mm": [
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+  ],
+  "sample_x_px": [
+    176,
+    266,
+    356,
+    447,
+    538,
+    628
+  ],
+  "profiles": {
+    "80": {
+      "sample_y_px": [
+        260.5,
+        332.0,
+        399.5,
+        454.0,
+        505.5,
+        550.5
+      ],
+      "transmission": [
+        0.581858,
+        0.519594,
+        0.460813,
+        0.413353,
+        0.368505,
+        0.329318
+      ]
+    },
+    "100": {
+      "sample_y_px": [
+        197.5,
+        262.5,
+        327.0,
+        380.0,
+        430.0,
+        475.0
+      ],
+      "transmission": [
+        0.63672,
+        0.580116,
+        0.523948,
+        0.477794,
+        0.434253,
+        0.395065
+      ]
+    },
+    "120": {
+      "sample_y_px": [
+        154.0,
+        215.5,
+        276.0,
+        327.5,
+        376.0,
+        420.0
+      ],
+      "transmission": [
+        0.674601,
+        0.621045,
+        0.56836,
+        0.523512,
+        0.481277,
+        0.442961
+      ]
+    },
+    "140": {
+      "sample_y_px": [
+        122.0,
+        181.0,
+        237.0,
+        286.0,
+        334.0,
+        377.5
+      ],
+      "transmission": [
+        0.702467,
+        0.651089,
+        0.602322,
+        0.559652,
+        0.517852,
+        0.479971
+      ]
+    }
+  }
+}

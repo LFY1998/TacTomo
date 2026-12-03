@@ -17,7 +17,6 @@ from skimage.data import shepp_logan_phantom
 from skimage.transform import resize
 
 # 引入你的库
-from tactomo import ExecutionConfig
 from tactomo.ct import (
     ParallelBeamGeometry,
     FanBeamGeometry,
@@ -358,7 +357,6 @@ def run_parallel_benchmark():
             geo,
             layout="HW",
             reconstruction=FBPConfig(),
-            execution=ExecutionConfig(copy_input=True),
         )
         p_torch = torch.from_numpy(phantom).cuda()
 
@@ -546,7 +544,6 @@ def run_fan_benchmark():
             geo,
             layout="HW",
             reconstruction=FBPConfig(),
-            execution=ExecutionConfig(copy_input=True),
         )
         p_torch = torch.from_numpy(phantom).cuda()
 

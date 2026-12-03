@@ -173,18 +173,9 @@ class RedundancyWeighter:
         """Return a weight broadcastable to (B, C, A, U) or (B, C, A, U, V)."""
         if not isinstance(sinogram, torch.Tensor):
             raise TypeError("Redundancy weighting expects a PyTorch tensor.")
-        dtype, device = sinogram.dtype, sinogram.device
         if isinstance(geometry, FanBeamGeometry):
-            detectors = geometry.n_detectors
-            center, spacing, offset = (
-                geometry.detector_center, geometry.detector_spacing, geometry.detector_offset
-            )
-            detector_shape = (detectors,)
+            detector_shape = (geometry.n_detectors,)
         elif isinstance(geometry, ConeBeamGeometry):
-            detectors = geometry.detector_size[0]
-            center, spacing, offset = (
-                geometry.detector_center[0], geometry.detector_spacing[0], geometry.detector_offset[0]
-            )
             detector_shape = tuple(geometry.detector_size)
         else:
             raise TypeError("Redundancy weighting needs fan- or cone-beam geometry.")
@@ -199,31 +190,48 @@ class RedundancyWeighter:
                 f"Expected projection shape (B, C, {view_count}, {detector_shape}), "
                 f"got {tuple(sinogram.shape)}."
             )
-        scan = geometry.scan_range
-        if geometry.scan_mode == "full":
-            return torch.full((), 0.5, device=device, dtype=dtype)
-        if scan < geometry.min_short_scan_angle - 1e-4:
-            _warn_incomplete_parker_scan()
-            return torch.ones((), device=device, dtype=dtype)
+        return _parker_weights(geometry, sinogram.dtype, sinogram.device, view_start, view_count)
 
-        compute_dtype = torch.float64 if dtype == torch.float64 else torch.float32
-        direction = 1.0 if geometry.angle_range[1] > geometry.angle_range[0] else -1.0
-        source_to_detector = geometry.source_distance + geometry.detector_distance
-        u = (torch.arange(detectors, device=device, dtype=compute_dtype) - center) * spacing + offset
-        gamma = direction * torch.atan(u / source_to_detector)
-        intervals = count - 1 if geometry.includes_endpoint and count > 1 else count
-        beta = torch.arange(
-            view_start, view_start + view_count, device=device, dtype=compute_dtype
-        )[:, None] * (scan / intervals)
 
-        # The conjugate of (beta, gamma) lies at (beta + pi + 2 gamma, -gamma).
-        # The two sine-squared tapers assign conjugate rays complementary weights.
-        leading = (scan - math.pi - 2 * gamma).clamp_min(1e-6)
-        trailing = (scan - math.pi + 2 * gamma).clamp_min(1e-6)
-        rise = torch.sin((0.5 * math.pi) * (beta / leading).clamp(0.0, 1.0)).square()
-        fall = torch.sin((0.5 * math.pi) * ((scan - beta) / trailing).clamp(0.0, 1.0)).square()
-        weight = (rise * fall).to(dtype).view(1, 1, view_count, detectors)
-        return weight if sinogram.ndim == 4 else weight.unsqueeze(-1)
+def _parker_weights(geometry, dtype, device, view_start, view_count):
+    geometry._require_parametric()
+    cone = isinstance(geometry, ConeBeamGeometry)
+    if cone:
+        detectors = geometry.detector_size[0]
+        center, spacing, offset = (
+            geometry.detector_center[0], geometry.detector_spacing[0], geometry.detector_offset[0]
+        )
+    else:
+        detectors = geometry.n_detectors
+        center, spacing, offset = (
+            geometry.detector_center, geometry.detector_spacing, geometry.detector_offset
+        )
+    scan = geometry.scan_range
+    if geometry.scan_mode == "full":
+        return torch.full((), 0.5, device=device, dtype=dtype)
+    if scan < geometry.min_short_scan_angle - 1e-4:
+        _warn_incomplete_parker_scan()
+        return torch.ones((), device=device, dtype=dtype)
+
+    compute_dtype = torch.float64 if dtype == torch.float64 else torch.float32
+    direction = 1.0 if geometry.angle_range[1] > geometry.angle_range[0] else -1.0
+    source_to_detector = geometry.source_distance + geometry.detector_distance
+    u = (torch.arange(detectors, device=device, dtype=compute_dtype) - center) * spacing + offset
+    gamma = direction * torch.atan(u / source_to_detector)
+    count = geometry.n_angles
+    intervals = count - 1 if geometry.includes_endpoint and count > 1 else count
+    beta = torch.arange(
+        view_start, view_start + view_count, device=device, dtype=compute_dtype
+    )[:, None] * (scan / intervals)
+
+    # The conjugate of (beta, gamma) lies at (beta + pi + 2 gamma, -gamma).
+    # The two sine-squared tapers assign conjugate rays complementary weights.
+    leading = (scan - math.pi - 2 * gamma).clamp_min(1e-6)
+    trailing = (scan - math.pi + 2 * gamma).clamp_min(1e-6)
+    rise = torch.sin((0.5 * math.pi) * (beta / leading).clamp(0.0, 1.0)).square()
+    fall = torch.sin((0.5 * math.pi) * ((scan - beta) / trailing).clamp(0.0, 1.0)).square()
+    weight = (rise * fall).to(dtype).view(1, 1, view_count, detectors)
+    return weight.unsqueeze(-1) if cone else weight
 
 
 class FanBeamFilter(ParallelBeamFilter):
@@ -279,6 +287,7 @@ def _fdk_parameters(geometry, filter_type, dtype, device):
 
 
 def _validate_fdk_scan(geometry):
+    geometry._require_circular()
     if geometry.n_angles < 2:
         raise ValueError("FDK requires at least two views")
     if geometry.scan_mode == "insufficient":

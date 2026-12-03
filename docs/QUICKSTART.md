@@ -21,7 +21,7 @@ y_gpu = sim.project(x_cpu.to(sim.device))
 sim.to("cpu")
 ```
 
-`.to(...)` 移动算子，调用方单独移动张量。Torch 输出通常随输入张量的设备。把 CPU 张量交给 CUDA 算子会触发数据往返，训练时将模型和观测数据放在同一设备。使用 `ExecutionConfig(output="numpy", device="cuda")` 可在 GPU 上计算并返回 NumPy。大体积 FDK 可用 `offload_output=True` 强制把输出留在 CPU，每次仅传输当前块。
+`.to(...)` 移动算子，调用方单独移动张量。Torch 输出通常随输入张量的设备。训练时将模型和观测数据放在同一设备可减少传输。使用 `ExecutionConfig(output="numpy", device="cuda")` 可在 GPU 上计算并返回 NumPy。大体积 FDK 可用 `FDKConfig(offload_output=True)` 把结果留在 CPU。也可用 `FDKConfig(output_device="compute")`，从 CPU 分块读入投影并直接在 CUDA 上接收 Torch 体积。
 
 ## 扇形束与 OS-SART
 
@@ -60,3 +60,52 @@ reconstruction = simulator.reconstruct(line_integrals)
 ```
 
 按真实采集顺序设置角度范围、探测器间距及偏移。全扫默认排除重复的末端角，采集包含终点时显式指定 `angle_endpoint=True`。
+
+## 使用逐视角标定
+
+下例用每帧的世界坐标到探测器像素的 (P) 矩阵重建。文件中的矩阵和线积分须按相同顺序排列。设备导出 `(A,V,U)` 时，先把探测器两轴转成 `(A,U,V)`。探测器像素间距、体素尺寸和体积中心取自同一台设备及重建协议。
+
+```python
+import numpy as np
+
+from tactomo import ExecutionConfig
+from tactomo.ct import CTSimulator, ConeBeamGeometry, OSSARTConfig
+
+matrices = np.load("projection_matrices.npy")
+line_integrals = np.load("line_integrals_auv.npy")
+geometry = ConeBeamGeometry.from_projection_matrices(
+    (128, 128, 96), line_integrals.shape[1:], matrices,
+    detector_u_spacing=0.308, voxel_size=(0.6, 0.6, 0.8),
+)
+scanner = CTSimulator(
+    geometry, layout="XYZ", execution=ExecutionConfig(device="cuda"),
+    reconstruction=OSSARTConfig(max_iterations=12, n_subsets=8, nonnegative=True),
+)
+volume = scanner.reconstruct(line_integrals)
+```
+
+同一 `scanner.project(volume)` 可用标定几何生成匹配的仿真投影。已知内参 `K` 和外参 `[R|t]` 时可改用 `from_intrinsics()`，有逐帧源和面板向量时用 `from_vectors()`。[坐标、单位与算法约定](API_REFERENCE.md#同一锥束几何接入逐视角标定)
+
+### 扇形束与平行束标定
+
+二维扫描的投影布局为 `AU`。给定每帧的源位置、探测器中心和 U 步长，可以直接接入扇束数据。
+
+```python
+import numpy as np
+
+from tactomo import ExecutionConfig
+from tactomo.ct import CTSimulator, FanBeamGeometry, OSSARTConfig
+
+vectors = np.load("fan_views_a6.npy")
+line_integrals = np.load("line_integrals_au.npy")
+geometry = FanBeamGeometry.from_vectors(
+    (256, 256), line_integrals.shape[1], vectors, pixel_size=0.2,
+)
+scanner = CTSimulator(
+    geometry, layout="HW", execution=ExecutionConfig(device="cuda"),
+    reconstruction=OSSARTConfig(max_iterations=8, n_subsets=8, nonnegative=True),
+)
+image = scanner.reconstruct(line_integrals)
+```
+
+已有扇束的逐视角 `2×3` 投影矩阵时，使用 `FanBeamGeometry.from_projection_matrices()`。平行束用 `ParallelBeamGeometry.from_vectors()`，把每行开头的源位置换成平行射线方向。[二维坐标约定](API_REFERENCE.md#平行束与扇形束的逐视角标定)

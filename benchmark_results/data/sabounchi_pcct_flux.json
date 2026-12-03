@@ -1,0 +1,81 @@
+{
+  "citation": "Sabounchi et al., Medical Physics 53(3), e70389 (2026), Figure 7",
+  "doi": "https://doi.org/10.1002/mp.70389",
+  "figure_url": "https://cdn.ncbi.nlm.nih.gov/pmc/blobs/135c/13460071/fcc9ad8e6f9b/nihms-2201676-f0007.jpg",
+  "figure_size_px": [1920, 1113],
+  "figure_sha256": "fcb74fa8f3f36c7b678c4c82b5936c7bc50b1b56236d8eac16d93e8102ac8d14",
+  "detector": "Varex DC-TDI 350, high sensitivity mode with charge sharing correction",
+  "nominal_pixel_pitch_mm": 0.1,
+  "reported_frame_rate_hz": 200,
+  "threshold_kev": 25,
+  "tube_voltage_kv": 120,
+  "slab_to_detector_gap_mm": 450,
+  "sample_notes": "Pixel coordinates refer to the top left of the archived figure. Count-rate density axes were calibrated from labeled grid lines. The 125 mA ordinate of each dotted reference line was read by extrapolating that plotted line near the right edge. Air underestimation was read from the green marker centers in panels e/f; air observed rates use the same panels' loss and the dotted reference in panel a because the two red air curves in a overlap. Acrylic observed rates come from the colored lines in panels b-d, centered along nearby segments. Approximate vertical reading uncertainty is +/-2 px for air losses and +/-3 px for count density or dotted references. For 180 and 270 mm these errors can exceed the true fractional count loss.",
+  "reference_notes": "The authors estimated reference count rates by regressing low-current detector output, separately without/with each acrylic slab and grid. It is an effective zero-loss rate for this detector mode and threshold; absolute absorbed photon rates were not independently measured.",
+  "absolute_axis_calibration": {
+    "a": [[486.9, 0.0], [85.1, 70000000.0]],
+    "b": [[1050.0, 0.0], [660.5, 2000000.0]],
+    "c": [[486.9, 0.0], [55.8, 12000000.0]],
+    "d": [[1050.0, 0.0], [641.0, 400000.0]]
+  },
+  "loss_axis_calibration": {
+    "e": [[486.9, 0.0], [32.9, 0.6]],
+    "f": [[1050.0, 0.0], [660.0, 0.5]]
+  },
+  "air_sweep_x_pixels": {
+    "e": [1370, 1384, 1396, 1411, 1427, 1444, 1466, 1497, 1533, 1577, 1634, 1709, 1798, 1908],
+    "f": [1370, 1384, 1396, 1411, 1427, 1444, 1466, 1497, 1533, 1577, 1634, 1709, 1798, 1908]
+  },
+  "conditions": [
+    {
+      "thickness_mm": 0, "grid": false, "counts_panel": "a", "loss_panel": "e",
+      "ideal_y_at_125_ma_px": 48.75,
+      "current_ma": [3.2, 6.3, 9, 12.5, 16, 20, 25, 32, 40, 50, 63, 80, 100, 125],
+      "observed_loss_y_px": [486.5, 485.5, 475, 458.5, 439, 424.5, 402.5, 371.5, 335, 293.5, 239.5, 178.5, 113.5, 50.5]
+    },
+    {
+      "thickness_mm": 0, "grid": true, "counts_panel": "a", "loss_panel": "f",
+      "ideal_y_at_125_ma_px": 58.5,
+      "current_ma": [3.2, 6.3, 9, 12.5, 16, 20, 25, 32, 40, 50, 63, 80, 100, 125],
+      "observed_loss_y_px": [1049.5, 1048.5, 1039, 1022.5, 1003.5, 988.5, 968, 936.5, 901.5, 861, 805, 741.5, 680, 613]
+    },
+    {
+      "thickness_mm": 90, "grid": false, "counts_panel": "c", "loss_panel": "e",
+      "ideal_y_at_125_ma_px": 49.5,
+      "current_ma": [50, 63, 80, 100, 125],
+      "observed_rate_y_px": [314.6, 271.8, 218.45, 158.68, 86.73],
+      "observed_loss_y_px": [477.5, 470, 457, 442, 422]
+    },
+    {
+      "thickness_mm": 90, "grid": true, "counts_panel": "c", "loss_panel": "f",
+      "ideal_y_at_125_ma_px": 143,
+      "current_ma": [50, 63, 80, 100, 125],
+      "observed_rate_y_px": [351.53, 317.6, 274.18, 225.38, 165.78],
+      "observed_loss_y_px": [1042, 1036, 1027, 1014, 999]
+    },
+    {
+      "thickness_mm": 180, "grid": false, "counts_panel": "b",
+      "ideal_y_at_125_ma_px": 611,
+      "current_ma": [50, 63, 80, 100, 125],
+      "observed_rate_y_px": [875.06, 829.75, 770.91, 703.15, 616.01]
+    },
+    {
+      "thickness_mm": 180, "grid": true, "counts_panel": "b",
+      "ideal_y_at_125_ma_px": 794.75,
+      "current_ma": [50, 63, 80, 100, 125],
+      "observed_rate_y_px": [949.08, 922.79, 888.45, 849.58, 799.49]
+    },
+    {
+      "thickness_mm": 270, "grid": false, "counts_panel": "d",
+      "ideal_y_at_125_ma_px": 611.25,
+      "current_ma": [50, 63, 80, 100, 125],
+      "observed_rate_y_px": [875.35, 830.89, 773.08, 703.83, 617.04]
+    },
+    {
+      "thickness_mm": 270, "grid": true, "counts_panel": "d",
+      "ideal_y_at_125_ma_px": 870.75,
+      "current_ma": [50, 63, 80, 100, 125],
+      "observed_rate_y_px": [976.73, 958.93, 934.54, 905.65, 874.6]
+    }
+  ]
+}

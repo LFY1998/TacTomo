@@ -6,7 +6,13 @@ import pytest
 import torch
 
 
-@pytest.mark.parametrize("entry_point", ["tactomo", "tactomo.ct", "tactomo.mri", "tactomo.tools"])
+_MODALITY_PACKAGES = (
+    "tactomo.ct", "tactomo.mri", "tactomo.spect", "tactomo.pet",
+    "tactomo.ultrasound", "tactomo.oct", "tactomo.tools",
+)
+
+
+@pytest.mark.parametrize("entry_point", ("tactomo", *_MODALITY_PACKAGES))
 def test_import_stays_within_the_requested_modality(entry_point):
     code = dedent(
         """
@@ -22,7 +28,7 @@ def test_import_stays_within_the_requested_modality(entry_point):
             "tactomo.reconstruction", "tactomo.simulator", "tactomo.config.reconstruction",
             "tactomo.preprocessing", "cupy", "cupy_backends", "taichi", "matplotlib",
         ) + tuple(
-            name for name in ("tactomo.ct", "tactomo.mri", "tactomo.tools") if name != entry_point
+            name for name in sys.argv[2:] if name != entry_point
         )
         attempted = []
 
@@ -53,7 +59,7 @@ def test_import_stays_within_the_requested_modality(entry_point):
         """
     )
     result = subprocess.run(
-        [sys.executable, "-c", code, entry_point],
+        [sys.executable, "-c", code, entry_point, *_MODALITY_PACKAGES],
         capture_output=True,
         text=True,
         timeout=45,

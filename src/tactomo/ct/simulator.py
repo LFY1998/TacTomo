@@ -50,6 +50,8 @@ class CTSimulator(LinearImagingSystem[TensorType, TensorType]):
         else:
             raise TypeError(f"Unsupported geometry type {type(geometry).__name__}.")
 
+        if geometry.is_calibrated:
+            default_config = OSSARTConfig
         selected = reconstruction if reconstruction is not None else default_config()
         if not isinstance(selected, (FBPConfig, FDKConfig, OSSARTConfig)):
             raise TypeError("reconstruction must be an FBPConfig, FDKConfig, or OSSARTConfig.")
@@ -63,6 +65,7 @@ class CTSimulator(LinearImagingSystem[TensorType, TensorType]):
             self.reconstructor = FDKReconstructor(
                 projector, settings.filter_type, workspace_bytes=settings.workspace_bytes,
                 memory_mode=settings.memory_mode, offload_output=settings.offload_output,
+                output_device=settings.output_device,
             )
         else:
             self.reconstructor = iterative_type(projector, settings)

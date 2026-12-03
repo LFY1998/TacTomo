@@ -18,10 +18,12 @@ from typing import Any
 import numpy as np
 import torch
 
+from ...core._cuda_launch import launch_raw
+
 
 _SOURCE_DIR = Path(__file__).resolve().parent
 
-# Every kernel takes input, output, cosine and sine pointers first. The
+# Every kernel takes input, output, and two geometry pointers first. The
 # signatures below specify the remaining scalars in native declaration order.
 _PROJECTION_ARGS = (np.int32,) * 7 + (np.float32,) * 9
 _FDK_ARGS = (np.int32,) * 7 + (np.float32,) * 12
@@ -30,13 +32,18 @@ _SCALAR_ABI = {
     "cone.cu": {
         "cone_project": _PROJECTION_ARGS,
         "cone_project_transpose": _PROJECTION_ARGS,
+        "cone_focal_rays": _PROJECTION_ARGS + (np.float32,) * 3 + (np.int32,),
+        "cone_calibrated_rays": (np.int32,) * 7 + (np.float32,) * 3 + (np.int32,),
         "cone_fdk": _FDK_ARGS,
         "cone_fdk_transpose": _FDK_ARGS,
         "cone_fdk_slab": _FDK_ARGS + (np.int32,) * 3,
         "cone_fdk_slab_transpose": _FDK_ARGS + (np.int32,) * 2,
+        "cone_fdk_cropped_slab": _FDK_ARGS + (np.int32,) * 5,
     },
     "planar.cu": {
         "planar_rays": _PLANAR_DIMS + (np.float32,) * 6 + (np.int32,),
+        "planar_calibrated_rays": _PLANAR_DIMS + (np.float32, np.int32, np.int32),
+        "planar_focal_rays": _PLANAR_DIMS + (np.float32,) * 8 + (np.int32,),
         "planar_pixels": _PLANAR_DIMS + (np.float32,) * 8 + (np.int32, np.float32, np.int32),
     },
 }
@@ -86,34 +93,14 @@ def _cuda_functions(filename: str, device_id: int):
     return functions
 
 
-class _StreamRef:
-    def __init__(self, pointer: int):
-        self.pointer = pointer
-
-    def __cuda_stream__(self):
-        return 0, self.pointer
-
-
 def _launch_cuda(filename, name, count, tensors, scalars, block_size, device):
     cp = _cupy()
     stream = torch.cuda.current_stream(device)
     device_id = stream.device_index
     with cp.cuda.Device(device_id):
         kernel = _cuda_functions(filename, device_id)[name]
-        # Keep geometry buffers live if their owner releases them before the stream finishes.
-        tensors[2].record_stream(stream)
-        tensors[3].record_stream(stream)
-        # RawModule packs scalar bytes into CUDA's kernel argument array. A
-        # device pointer is 64 bits, so the tensor needs no CuPy ndarray wrapper.
-        packed = tuple(np.uint64(arg.data_ptr()) for arg in tensors) + scalars
         blocks = min((count + block_size - 1) // block_size, 65535)
-        if stream.cuda_stream == 0:
-            launch_stream = cp.cuda.Stream.null
-        elif hasattr(cp.cuda.Stream, "from_external"):
-            launch_stream = cp.cuda.Stream.from_external(_StreamRef(stream.cuda_stream))
-        else:
-            launch_stream = cp.cuda.ExternalStream(stream.cuda_stream, device_id)
-        kernel((blocks,), (block_size,), packed, stream=launch_stream)
+        launch_raw(cp, kernel, stream, (blocks,), (block_size,), tensors, scalars)
 
 
 def _cpu_library(filename: str):

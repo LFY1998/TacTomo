@@ -10,12 +10,20 @@ Notes:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Tuple
 
 import numpy as np
 
 from ..types import GeometryType, PhysicalUnit, ReconstructionMethod
+from ._cone_views import (
+    camera_array,
+    common_detector_spacing,
+    source_poses,
+    validate_vectors,
+    vector_array,
+    vectors_from_matrices,
+)
 from .base import (
     CTGeometry,
     finite_real,
@@ -29,41 +37,155 @@ from .validator import SamplingValidator
 
 @dataclass(frozen=True)
 class ConeBeamGeometry(CTGeometry):
-    """锥束几何参数（向后兼容的物理单位支持）"""
+    """Flat-panel cone-beam acquisition with ideal or measured view poses.
+
+    The direct constructor defines a circular scan around the volume center.
+    Use a calibration constructor for an explicit pose at each view. Both
+    forms expose physical rays as ``view_vectors`` in acquisition order.
+    """
 
     volume_size: Tuple[int, int, int]
     n_angles: int
     detector_size: Tuple[int, int]
-    detector_spacing: Tuple[float, float]
-    source_distance: float
-    detector_distance: float
-    angle_range: Tuple[float, float] = (0.0, 2 * np.pi)
-    detector_offset: Tuple[float, float] = (0.0, 0.0)  # (u_offset, v_offset)，与 spacing 同单位
+    detector_spacing: Tuple[float, float] | None = None
+    source_distance: float | None = None
+    detector_distance: float | None = None
+    angle_range: Tuple[float, float] | None = (0.0, 2 * np.pi)
+    detector_offset: Tuple[float, float] | None = (0.0, 0.0)
     voxel_size: Tuple[float, float, float] = (1.0, 1.0, 1.0)
     unit: PhysicalUnit = "mm"
     auto_validate_sampling: bool = False  # ✅ 新增
 
     angle_endpoint: bool | None = None
+    volume_center: Tuple[float, float, float] = field(default=(0.0, 0.0, 0.0), kw_only=True)
+    _calibrated_vectors: tuple[tuple[float, ...], ...] | None = field(default=None, kw_only=True, repr=False)
 
     def __post_init__(self):
         object.__setattr__(self, "volume_size", fixed_tuple("volume_size", self.volume_size, 3))
         object.__setattr__(self, "detector_size", fixed_tuple("detector_size", self.detector_size, 2))
-        object.__setattr__(self, "detector_spacing", fixed_tuple("detector_spacing", self.detector_spacing, 2))
         object.__setattr__(self, "voxel_size", fixed_tuple("voxel_size", self.voxel_size, 3))
-        object.__setattr__(self, "detector_offset", fixed_tuple("detector_offset", self.detector_offset, 2))
-        object.__setattr__(self, "angle_range", fixed_tuple("angle_range", self.angle_range, 2))
+        object.__setattr__(self, "volume_center", fixed_tuple("volume_center", self.volume_center, 3))
+        circular_fields = ("detector_spacing", "detector_offset", "angle_range")
+        if not self.is_calibrated:
+            for name in circular_fields:
+                object.__setattr__(self, name, fixed_tuple(name, getattr(self, name), 2))
         self.validate()
         object.__setattr__(self, "n_angles", int(self.n_angles))
-        object.__setattr__(self, "source_distance", float(self.source_distance))
-        object.__setattr__(self, "detector_distance", float(self.detector_distance))
         object.__setattr__(self, "volume_size", tuple(map(int, self.volume_size)))
         object.__setattr__(self, "detector_size", tuple(map(int, self.detector_size)))
-        object.__setattr__(self, "detector_spacing", tuple(map(float, self.detector_spacing)))
         object.__setattr__(self, "voxel_size", tuple(map(float, self.voxel_size)))
-        object.__setattr__(self, "detector_offset", tuple(map(float, self.detector_offset)))
-        object.__setattr__(self, "angle_range", tuple(map(float, self.angle_range)))
+        object.__setattr__(self, "volume_center", tuple(map(float, self.volume_center)))
+        if self.is_calibrated:
+            vectors = np.asarray(self._calibrated_vectors, dtype=np.float64)
+            object.__setattr__(self, "_calibrated_vectors", tuple(map(tuple, vectors.tolist())))
+            object.__setattr__(self, "detector_spacing", common_detector_spacing(vectors))
+        else:
+            object.__setattr__(self, "source_distance", float(self.source_distance))
+            object.__setattr__(self, "detector_distance", float(self.detector_distance))
+            for name in circular_fields:
+                object.__setattr__(self, name, tuple(map(float, getattr(self, name))))
         if self.auto_validate_sampling:
             self._validate_sampling()
+
+    @classmethod
+    def from_vectors(
+        cls, volume_size, detector_size, vectors, *, voxel_size=(1.0, 1.0, 1.0),
+        volume_center=(0.0, 0.0, 0.0), unit: PhysicalUnit = "mm",
+    ) -> ConeBeamGeometry:
+        """Use rows ``(source, detector_center, step_u, step_v)`` as in ASTRA cone_vec.
+
+        Each item is a world XYZ vector in the same unit as the volume. The
+        center is the midpoint of the pixel centers, and the steps point
+        toward increasing indices in the respective detector directions.
+        """
+        vectors = vector_array(vectors)
+        return cls(
+            volume_size, len(vectors), detector_size, angle_range=None, detector_offset=None,
+            voxel_size=voxel_size, unit=unit, volume_center=volume_center, _calibrated_vectors=vectors,
+        )
+
+    @classmethod
+    def from_intrinsics(
+        cls, volume_size, detector_size, *, intrinsics, world_to_source,
+        source_to_detector=None, detector_u_spacing=None,
+        voxel_size=(1.0, 1.0, 1.0), volume_center=(0.0, 0.0, 0.0), unit: PhysicalUnit = "mm",
+    ) -> ConeBeamGeometry:
+        """Use pinhole intrinsics K and extrinsics [R|t] for every measured view.
+
+        ``world_to_source`` maps a world point to source-camera coordinates.
+        Positive camera Z points toward the detector. K is in zero-based
+        pixel-center coordinates and can be shared or per-view. The detector
+        plane is set by its normal distance or its U pixel pitch, in world units.
+        """
+        detector_size = fixed_tuple("detector_size", detector_size, 2)
+        k = camera_array("intrinsics", intrinsics, (3, 3))
+        poses = source_poses(world_to_source)
+        if len(k) not in (1, len(poses)):
+            raise ValueError("intrinsics must be shared or match the number of world_to_source views.")
+        lower = k[:, (1, 2, 2, 2), (0, 0, 1, 2)]
+        focal_lengths = np.diagonal(k, axis1=1, axis2=2)[:, :2]
+        if not np.allclose(lower, (0, 0, 0, 1), atol=1e-8, rtol=0) or (focal_lengths <= 0).any():
+            raise ValueError("intrinsics must be upper triangular with positive focal lengths and K[2, 2] = 1.")
+        rotation = poses[:, :, :3]
+        if not np.allclose(rotation @ rotation.transpose(0, 2, 1), np.eye(3), rtol=0, atol=1e-5) or (
+            np.linalg.det(rotation) <= 0
+        ).any():
+            raise ValueError("world_to_source must contain proper rotations R and translations t.")
+        vectors = vectors_from_matrices(
+            k @ poses, detector_size, source_to_detector=source_to_detector, detector_u_spacing=detector_u_spacing,
+        )
+        return cls.from_vectors(
+            volume_size, detector_size, vectors, voxel_size=voxel_size, volume_center=volume_center, unit=unit,
+        )
+
+    @classmethod
+    def from_projection_matrices(
+        cls, volume_size, detector_size, projection_matrices, *, source_to_detector=None, detector_u_spacing=None,
+        voxel_size=(1.0, 1.0, 1.0), volume_center=(0.0, 0.0, 0.0), unit: PhysicalUnit = "mm",
+    ) -> ConeBeamGeometry:
+        """Use a projective 3×4 matrix from world XYZ to zero-based detector pixels.
+
+        Each matrix may be scaled by any nonzero factor. Its forward half
+        space is oriented toward the volume center. Supply the physical
+        ``source_to_detector`` normal distance or ``detector_u_spacing``.
+        """
+        detector_size = fixed_tuple("detector_size", detector_size, 2)
+        volume_center = fixed_tuple("volume_center", volume_center, 3)
+        for component in volume_center:
+            finite_real("volume_center", component)
+        matrices = camera_array("projection_matrices", projection_matrices, (3, 4))
+        vectors = vectors_from_matrices(
+            matrices, detector_size, source_to_detector=source_to_detector, detector_u_spacing=detector_u_spacing,
+            facing=np.asarray(volume_center, dtype=np.float64),
+        )
+        return cls.from_vectors(
+            volume_size, detector_size, vectors, voxel_size=voxel_size, volume_center=volume_center, unit=unit,
+        )
+
+    @property
+    def is_calibrated(self) -> bool:
+        return self._calibrated_vectors is not None
+
+    @property
+    def view_vectors(self) -> np.ndarray:
+        """World-coordinate rows ``(source, detector_center, step_u, step_v)``."""
+        if self.is_calibrated:
+            return np.asarray(self._calibrated_vectors, dtype=np.float64)
+        angles = self.angles.astype(np.float64)
+        zeros = np.zeros_like(angles)
+        radial = np.column_stack((np.cos(angles), np.sin(angles), zeros))
+        tangent = np.column_stack((-radial[:, 1], radial[:, 0], zeros))
+        axial = np.column_stack((zeros, zeros, np.ones_like(angles)))
+        origin = np.asarray(self.volume_center)
+        source = origin - self.source_distance * radial
+        offset_u, offset_v = self.detector_offset
+        detector = origin + self.detector_distance * radial + offset_u * tangent + offset_v * axial
+        spacing_u, spacing_v = self.detector_spacing
+        return np.concatenate((source, detector, spacing_u * tangent, spacing_v * axial), axis=-1)
+
+    def _require_circular(self) -> None:
+        if self.is_calibrated:
+            raise ValueError("A circular scan model is required. Per-view poses are available in view_vectors.")
 
     def _validate_sampling(self) -> None:
         SamplingValidator._report_if_invalid(
@@ -74,15 +196,30 @@ class ConeBeamGeometry(CTGeometry):
         return GeometryType.CONEBEAM
 
     def validate(self) -> None:
-        validate_acquisition(self)
         for size in self.volume_size:
             positive_count("volume_size", size)
         for size in self.detector_size:
             positive_count("detector_size", size)
-        for spacing in self.detector_spacing:
-            finite_real("detector_spacing", spacing, positive=True)
         for size in self.voxel_size:
             finite_real("voxel_size", size, positive=True)
+        for component in self.volume_center:
+            finite_real("volume_center", component)
+        if self.is_calibrated:
+            positive_count("n_views", self.n_views)
+            if self.unit not in ("mm", "cm", "normalized"):
+                raise ValueError("unit must be 'mm', 'cm' or 'normalized'")
+            vectors = vector_array(self._calibrated_vectors)
+            if len(vectors) != self.n_views:
+                raise ValueError("The number of views must match the calibration vectors.")
+            if any(value is not None for value in (
+                self.angle_range, self.angle_endpoint, self.source_distance, self.detector_distance, self.detector_offset,
+            )):
+                raise ValueError("Use either the circular scan parameters or the per-view calibration constructors.")
+            validate_vectors(vectors, self.detector_size, self.volume_center)
+            return
+        validate_acquisition(self)
+        for spacing in self.detector_spacing:
+            finite_real("detector_spacing", spacing, positive=True)
         for offset in self.detector_offset:
             finite_real("detector_offset", offset)
         finite_real("source_distance", self.source_distance, positive=True)
@@ -90,6 +227,8 @@ class ConeBeamGeometry(CTGeometry):
         finite_real("source-to-detector distance", self.source_distance + self.detector_distance, positive=True)
 
     def get_compatible_methods(self) -> List[ReconstructionMethod]:
+        if self.is_calibrated:
+            return [ReconstructionMethod.SART]
         return [ReconstructionMethod.FDK, ReconstructionMethod.SART]
 
     @property
@@ -99,6 +238,7 @@ class ConeBeamGeometry(CTGeometry):
     @property
     def fan_angle_max(self) -> float:
         """横向最大扇角 γ_max（弧度）"""
+        self._require_circular()
         sid = self.source_distance + self.detector_distance
         half_detector = 0.5 * self.detector_size[0] * self.detector_spacing[0]
         return math.atan((half_detector + abs(self.detector_offset[0])) / sid)
@@ -123,6 +263,7 @@ class ConeBeamGeometry(CTGeometry):
 
     @property
     def magnification(self) -> float:
+        self._require_circular()
         return (self.source_distance + self.detector_distance) / self.source_distance
 
     @property
@@ -137,6 +278,7 @@ class ConeBeamGeometry(CTGeometry):
     @property
     def cone_angle(self) -> Tuple[float, float]:
         """锥角 (u, v) 弧度"""
+        self._require_circular()
         angle_u = 2 * np.arctan(
             (self.detector_size[0] * self.detector_spacing[0] / 2)
             / (self.source_distance + self.detector_distance)
@@ -150,14 +292,18 @@ class ConeBeamGeometry(CTGeometry):
     @property
     def physical_info(self) -> Dict[str, Any]:
         fov = self.fov
-        cone_u, cone_v = self.cone_angle
-        return {
+        info = {
             "unit": self.unit,
             "voxel_size": f"{self.voxel_size[0]}x{self.voxel_size[1]}x{self.voxel_size[2]} {self.unit}^3",
             "fov": f"{fov[0]:.1f}x{fov[1]:.1f}x{fov[2]:.1f} {self.unit}^3",
-            "cone_angle": f"{np.rad2deg(cone_u):.2f} deg x {np.rad2deg(cone_v):.2f} deg",
-            "sid": f"{self.source_distance + self.detector_distance} {self.unit}",
         }
+        if self.is_calibrated:
+            info["views"] = self.n_views
+        else:
+            cone_u, cone_v = self.cone_angle
+            info["cone_angle"] = f"{np.rad2deg(cone_u):.2f} deg x {np.rad2deg(cone_v):.2f} deg"
+            info["sid"] = f"{self.source_distance + self.detector_distance} {self.unit}"
+        return info
 
     def print_physical_info(self) -> None:
         info = self.physical_info
@@ -170,10 +316,12 @@ class ConeBeamGeometry(CTGeometry):
         )
         print(f"Voxel Size          : {info['voxel_size']}")
         print(f"Field of View       : {info['fov']}")
-        print(f"SID                 : {info['sid']}")
-        print(f"Cone Angle          : {info['cone_angle']}")
+        if self.is_calibrated:
+            print(f"Calibrated Views    : {info['views']}")
+        else:
+            print(f"SID                 : {info['sid']}")
+            print(f"Cone Angle          : {info['cone_angle']}")
         print(f"Detector Size       : {self.detector_size[0]}x{self.detector_size[1]}")
-        print(
-            f"Detector Spacing    : {self.detector_spacing[0]}x{self.detector_spacing[1]} {self.unit}^2"
-        )
+        if self.detector_spacing is not None:
+            print(f"Detector Spacing    : {self.detector_spacing[0]}x{self.detector_spacing[1]} {self.unit}")
         print("=" * 70)

@@ -6,6 +6,7 @@ from tactomo import ExecutionConfig
 from tactomo.ct import (
     ConeBeamGeometry,
     ConeBeamProjector,
+    FDKReconstructor,
     ParallelBeamGeometry,
     ParallelBeamProjector,
     TensorLayout,
@@ -100,7 +101,7 @@ def test_projection_can_be_validated_without_eager_storage_preparation():
     projector = ConeBeamProjector(
         ConeBeamGeometry((4, 5, 3), 6, (7, 5), (1.0, 1.0), 20.0, 15.0),
         layout="BXYZ",
-        execution=ExecutionConfig(device="cpu", differentiable=True, copy_input=True),
+        execution=ExecutionConfig(device="cpu", differentiable=True),
     )
     source = torch.ones((2, 6, 5, 7), dtype=torch.float64).transpose(-2, -1).requires_grad_()
     view, _ = projector._prepare_sinogram_input(source, prepare_storage=False)
@@ -109,3 +110,17 @@ def test_projection_can_be_validated_without_eager_storage_preparation():
     assert not view.is_contiguous()
     assert view.dtype == source.dtype
     assert view.requires_grad
+
+
+def test_fdk_preserves_contiguous_projection_when_reusing_storage():
+    geometry = ConeBeamGeometry((4, 5, 3), 6, (7, 5), (1.0, 1.0), 20.0, 15.0)
+    projector = ConeBeamProjector(geometry, layout="XYZ", execution=CPU)
+    projections = torch.arange(6 * 7 * 5, dtype=torch.float32).reshape(projector.projection_shape)
+    original = projections.clone()
+
+    prepared, _ = projector._prepare_sinogram_input(projections)
+    assert prepared.data_ptr() == projections.data_ptr()
+    with torch.inference_mode():
+        FDKReconstructor(projector).reconstruct(projections)
+
+    torch.testing.assert_close(projections, original, rtol=0, atol=0)

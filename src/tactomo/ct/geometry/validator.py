@@ -20,6 +20,7 @@ class SamplingValidator:
     @staticmethod
     def validate_parallel_beam(geometry: "ParallelBeamGeometry") -> Dict[str, Any]:
         """验证平行束几何参数"""
+        geometry._require_parametric()
         coverage_check, coverage_recommendations = detector_coverage(geometry)
         coverage_ok = coverage_check["passed"]
 
@@ -74,6 +75,7 @@ class SamplingValidator:
     @staticmethod
     def validate_fanbeam(geometry: "FanBeamGeometry") -> Dict[str, Any]:
         """验证扇形束几何参数"""
+        geometry._require_parametric()
         SID = geometry.source_distance + geometry.detector_distance
         SOD = geometry.source_distance  # 假设物体在旋转中心
         magnification = SID / SOD
@@ -155,6 +157,7 @@ class SamplingValidator:
     @staticmethod
     def validate_conebeam(geometry: "ConeBeamGeometry") -> Dict[str, Any]:
         """验证锥束几何参数"""
+        geometry._require_circular()
         SID = geometry.source_distance + geometry.detector_distance
         SOD = geometry.source_distance
         magnification = SID / SOD

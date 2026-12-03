@@ -1,6 +1,7 @@
 """Geometry plans and native entry points for cone beam."""
 
 import numpy as np
+import torch
 
 from ..geometry import ConeBeamGeometry
 from ._cuda import launch
@@ -8,6 +9,8 @@ from ._operators import OperatorPlan, register_linear
 
 
 def make_plan(geometry: ConeBeamGeometry) -> OperatorPlan:
+    if geometry.is_calibrated:
+        return OperatorPlan(geometry.volume_size, geometry.detector_size, geometry.voxel_size, ())
     du, dv = geometry.detector_spacing
     cu, cv = geometry.detector_center
     ou, ov = geometry.detector_offset
@@ -26,11 +29,37 @@ def make_plan(geometry: ConeBeamGeometry) -> OperatorPlan:
     )
 
 
+def calibrated_view_tables(geometry, device):
+    vectors = geometry.view_vectors
+    source = vectors[:, :3]
+    # Center in float64 before native conversion to preserve local precision.
+    positions = np.concatenate((source - geometry.volume_center, vectors[:, 3:6] - source), axis=1)
+    steps = vectors[:, 6:]
+    return tuple(
+        torch.from_numpy(np.ascontiguousarray(values, dtype=np.float32)).to(device)
+        for values in (positions, steps)
+    )
+
+
 def _launch_rays(data, output, cos, sin, image_shape, detector_shape, parameters, transpose):
     symbol = "cone_project_transpose" if transpose else "cone_project"
     count = data.numel() if transpose else output.numel()
     dimensions = (data.shape[0], cos.numel(), *detector_shape, *image_shape)
     launch("cone.cu", symbol, count, (data, output, cos, sin, *dimensions, *parameters))
+
+
+def _launch_calibrated_rays(data, output, positions, steps, image_shape, detector_shape, parameters, transpose):
+    count = data.numel() if transpose else output.numel()
+    dimensions = (data.shape[0], positions.shape[0], *detector_shape, *image_shape)
+    launch("cone.cu", "cone_calibrated_rays", count,
+           (data, output, positions, steps, *dimensions, *parameters, int(transpose)))
+
+
+def _launch_focal_rays(data, output, cos, sin, image_shape, detector_shape, parameters, transpose):
+    count = data.numel() if transpose else output.numel()
+    dimensions = (data.shape[0], cos.numel(), *detector_shape, *image_shape)
+    launch("cone.cu", "cone_focal_rays", count,
+           (data, output, cos, sin, *dimensions, *parameters, int(transpose)))
 
 
 def _launch_pixels(data, output, cos, sin, image_shape, detector_shape, parameters, transpose):
@@ -44,7 +73,7 @@ def _launch_pixels(data, output, cos, sin, image_shape, detector_shape, paramete
 
 def launch_fdk_slab(
     projections, volume, cosine, sine, plan, a_start, n_angles, z_start, *,
-    transpose=False,
+    transpose=False, detector_v_start=None,
 ):
     """Gather into a z-slab, or scatter its transpose into a detector view block."""
     views = cosine.numel()
@@ -64,12 +93,22 @@ def launch_fdk_slab(
             "cone.cu", "cone_fdk_slab_transpose", volume.numel(),
             (volume, projections, cosine, sine, *dimensions, *parameters),
         )
-    else:
+    elif detector_v_start is None:
         launch(
             "cone.cu", "cone_fdk_slab", volume.numel(),
             (projections, volume, cosine, sine, *dimensions, *parameters, int(a_start > 0)),
         )
+    else:
+        launch(
+            "cone.cu", "cone_fdk_cropped_slab", volume.numel(),
+            (projections, volume, cosine, sine, *dimensions, *parameters, int(a_start > 0),
+             detector_v_start, projections.shape[-1]),
+        )
 
 
 RAYS = register_linear("cone_rays", _launch_rays, image_rank=3, parameter_count=9, projects=True)
+CALIBRATED_RAYS = register_linear(
+    "cone_calibrated_rays", _launch_calibrated_rays, image_rank=3, parameter_count=3, projects=True, view_shape=(6,),
+)
+FOCAL_RAYS = register_linear("cone_focal_rays", _launch_focal_rays, image_rank=3, parameter_count=12, projects=True)
 PIXELS = register_linear("cone_pixels", _launch_pixels, image_rank=3, parameter_count=12, projects=False)

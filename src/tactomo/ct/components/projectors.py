@@ -49,7 +49,7 @@ class ProjectionOperator(nn.Module):
 
         self._geometry = geometry
         self._plan = self.kernels.make_plan(geometry)
-        self._ray_operation = self.kernels.RAYS
+        self._ray_operation = self._ray_kernel()
         self._pixel_operation = self.kernels.PIXELS
         spatial_rank = len(self._plan.image_shape)
         if layout is None and spatial_rank == 2:
@@ -67,11 +67,13 @@ class ProjectionOperator(nn.Module):
         # DDP synchronizes registered buffers, including nonpersistent ones.
         # The placement scalar can be synchronized; the acquisition is rank-local.
         self.register_buffer("_placement", torch.zeros((), device=device, dtype=torch.uint8), persistent=False)
-        self._views = self._geometry_angles(self.device)
+        self._views = self._build_view_tables(self.device)
         self._execution = replace(execution, device=self.device)
 
     @torch.inference_mode(False)
-    def _geometry_angles(self, device: torch.device):
+    def _build_view_tables(self, device: torch.device):
+        if self.geometry.is_calibrated:
+            return self.kernels.calibrated_view_tables(self.geometry, device)
         angles = np.array(self.geometry.angles, dtype=np.float64, copy=True)
         return tuple(
             torch.from_numpy(values.astype(np.float32)).to(device)
@@ -82,23 +84,27 @@ class ProjectionOperator(nn.Module):
     def device(self) -> torch.device:
         return self._placement.device
 
-    def _view_tables(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _view_tables(self) -> tuple[torch.Tensor, ...]:
         # DataParallel replicas replace the placement buffer after copying attributes.
         if self._views[0].device != self.device:
-            self._views = self._geometry_angles(self.device)
+            self._views = self._build_view_tables(self.device)
         return self._views
+
+    def _angle_tables(self) -> tuple[torch.Tensor, ...]:
+        self.geometry._require_parametric()
+        return self._view_tables()
 
     @property
     def angles(self) -> torch.Tensor:
-        return self._view_tables()[0]
+        return self._angle_tables()[0]
 
     @property
     def angles_cos(self) -> torch.Tensor:
-        return self._view_tables()[1]
+        return self._angle_tables()[1]
 
     @property
     def angles_sin(self) -> torch.Tensor:
-        return self._view_tables()[2]
+        return self._angle_tables()[2]
 
     @property
     def geometry(self) -> CTGeometry:
@@ -122,7 +128,7 @@ class ProjectionOperator(nn.Module):
 
     @property
     def projection_shape(self) -> tuple[int, ...]:
-        return (self.geometry.n_angles, *self._plan.detector_shape)
+        return (self.geometry.n_views, *self._plan.detector_shape)
 
     @torch.inference_mode(False)
     def _apply(self, fn, recurse=True):
@@ -139,7 +145,7 @@ class ProjectionOperator(nn.Module):
 
     def __setstate__(self, state):
         super().__setstate__(state)
-        self._ray_operation = self.kernels.RAYS
+        self._ray_operation = self._ray_kernel()
         self._pixel_operation = self.kernels.PIXELS
         self._execution = replace(self._execution, device=self.device)
 
@@ -210,27 +216,36 @@ class ProjectionOperator(nn.Module):
         )
 
     def _angle_tensors(self) -> tuple[torch.Tensor, torch.Tensor]:
-        _, cosine, sine = self._view_tables()
+        _, cosine, sine = self._angle_tables()
         return cosine, sine
 
-    def _run_norm(self, data, operator, parameters, *, transpose=False, angles=None):
-        cos_angles, sin_angles = self._angle_tensors() if angles is None else angles
+    def _ray_kernel(self):
+        return self.kernels.CALIBRATED_RAYS if self.geometry.is_calibrated else self.kernels.RAYS
+
+    def _ray_view_tensors(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.geometry.is_calibrated:
+            return self._view_tables()
+        return self._angle_tensors()
+
+    def _run_norm(self, data, operator, parameters, *, transpose=False, views=None):
+        views = self._ray_view_tensors() if views is None else views
         result = apply_linear(
             operator, data.flatten(0, 1).contiguous(),
             (self._plan.image_shape, self._plan.detector_shape, parameters), transpose,
-            cos_angles, sin_angles,
+            *views,
         )
         return result.reshape(*data.shape[:2], *result.shape[1:])
 
-    def _project_norm(self, image, angles=None):
-        return self._run_norm(image, self._ray_operation, self._plan.ray_parameters, angles=angles)
+    def _project_norm(self, image, views=None):
+        return self._run_norm(image, self._ray_operation, self._plan.ray_parameters, views=views)
 
-    def _adjoint_norm(self, sinogram, angles=None):
+    def _adjoint_norm(self, sinogram, views=None):
         return self._run_norm(
-            sinogram, self._ray_operation, self._plan.ray_parameters, transpose=True, angles=angles
+            sinogram, self._ray_operation, self._plan.ray_parameters, transpose=True, views=views
         )
 
     def _filtered_backproject_norm(self, sinogram):
+        self.geometry._require_parametric()
         return self._run_norm(sinogram, self._pixel_operation, self._plan.pixel_parameters)
 
     def project(self, image: TensorType) -> TensorType:

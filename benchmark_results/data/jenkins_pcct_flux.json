@@ -1,0 +1,26 @@
+{
+  "citation": "Jenkins and Schmidt, Journal of Medical Imaging 8(1), 013502 (2021), Figure 2",
+  "doi": "https://doi.org/10.1117/1.JMI.8.1.013502",
+  "figure_archive_url": "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC7797008/supplementaryFiles",
+  "figure_member": "JMI-008-013502-g002.jpg",
+  "figure_size_px": [789, 320],
+  "figure_sha256": "6cb5cfdaa90424725b4e69a8d25b79713d17919f6d896a0bba289b78eb42dc9d",
+  "notes": "Marker centers from the two panels, excluding the dashed extrapolations and legends. Coordinates start at the top left of the archived figure. A pixel corresponds to about 2,400 cps/pixel on the right and 1,200 cps/pixel on the left. Total counts and the sum of digitized channel counts may differ by more than rounding because the centers are read independently.",
+  "detector": "DxRay CdTe detector, 1.4 mm x 1.0 mm detector element, one example element",
+  "tube_voltage_kv": 90,
+  "tube_current_ma": [0.02, 0.03, 0.06, 0.09, 0.12],
+  "tube_current_time_product_mas": 0.456,
+  "nominal_energy_bin_edges_kev": [20, 45, 55, 65, 90],
+  "incident_rate_axis_x": [[457.5, 0], [783.0, 600000]],
+  "total_rate_axis_y": [[275.5, 0], [27.1, 600000]],
+  "energy_bin_rate_axis_y": [[275.5, 0], [27.1, 300000]],
+  "total_marker_x_px": [505.9, 530.33, 604.26, 678.16, 751.67],
+  "total_marker_y_px": [237.93, 220.55, 172.84, 133.74, 102.35],
+  "channel_marker_y_px": [
+    [238.6, 254.5, 259.34, 266.3],
+    [220.16, 245.23, 252.31, 262.47],
+    [164.94, 219.26, 240.5, 254.11],
+    [112.14, 202.75, 235.96, 246.5],
+    [69.61, 194.71, 233.3, 239.2]
+  ]
+}

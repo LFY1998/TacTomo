@@ -40,8 +40,28 @@ class CTGeometry(ABC):
         pass
 
     @property
+    def n_views(self) -> int:
+        """Number of measurements in acquisition order."""
+        return self.n_angles
+
+    @property
+    def is_calibrated(self) -> bool:
+        """Whether view poses were supplied explicitly."""
+        return False
+
+    def _require_parametric(self) -> None:
+        if self.is_calibrated:
+            raise ValueError("A parameterized scan is required. Per-view poses are available in view_vectors.")
+
+    def _angular_interval(self) -> tuple[float, float]:
+        if self.angle_range is None:
+            raise ValueError("This geometry uses explicit views and has no generated angular interval.")
+        return self.angle_range
+
+    @property
     def scan_range(self) -> float:
-        return abs(float(self.angle_range[1]) - float(self.angle_range[0]))
+        start, stop = self._angular_interval()
+        return abs(float(stop) - float(start))
 
     @property
     def includes_endpoint(self) -> bool:
@@ -52,7 +72,7 @@ class CTGeometry(ABC):
     @property
     def angles(self) -> np.ndarray:
         return np.linspace(
-            *self.angle_range,
+            *self._angular_interval(),
             num=self.n_angles,
             endpoint=self.includes_endpoint,
             dtype=np.float32,

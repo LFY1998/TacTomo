@@ -15,7 +15,7 @@ def test_execution_config_normalizes_device_and_is_immutable():
     assert config.device == torch.device("cuda:2")
     assert config.output == "torch"
     with pytest.raises(FrozenInstanceError):
-        config.copy_input = True
+        config.differentiable = False
 
 
 @pytest.mark.parametrize(
@@ -26,7 +26,8 @@ def test_execution_config_normalizes_device_and_is_immutable():
         ({"device": 0}, TypeError, "device must be"),
         ({"output": "list"}, ValueError, "output must be"),
         ({"differentiable": True, "output": "numpy"}, ValueError, "requires output"),
-        ({"copy_input": "false"}, TypeError, "copy_input must be a bool"),
+        ({"differentiable": "false"}, TypeError, "differentiable must be a bool"),
+        ({"copy_input": True}, TypeError, "unexpected keyword argument 'copy_input'"),
     ],
 )
 def test_execution_config_rejects_invalid_settings(settings, error, match):

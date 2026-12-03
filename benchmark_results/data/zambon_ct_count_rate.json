@@ -1,0 +1,617 @@
+{
+  "citation": "P. Zambon et al., Nuclear Instruments and Methods in Physics Research A 892 (2018), 106\u2013113",
+  "doi": "https://doi.org/10.1016/j.nima.2018.03.006",
+  "figure": 7,
+  "table": 2,
+  "image_url": "https://ars.els-cdn.com/content/image/1-s2.0-S0168900218303231-gr7_lrg.jpg",
+  "image_sha256": "f45f878a0cb8f77a8acc1aefc343d5e3d5ddbd20134af6f5a4f4971ad83b0512",
+  "image_size_px": [
+    1639,
+    1303
+  ],
+  "x_axis_anchors_px_photons_s_pixel": [
+    [
+      120,
+      0
+    ],
+    [
+      1606.5,
+      25000000
+    ]
+  ],
+  "y_axis_anchors_px_counts_s_pixel": [
+    [
+      1177.5,
+      0
+    ],
+    [
+      26.5,
+      6000000
+    ]
+  ],
+  "resolved_marker_approximate_read_bound_px": 2,
+  "incident_energy_kev": 60,
+  "threshold_kev": 30,
+  "detector": "CdTe/IBEX",
+  "sensor_thickness_mm": 1.0,
+  "counting_mode": "paralyzable",
+  "gain_setting": "low",
+  "measurement_notes": "BAMLine at BESSY-II; calibrated Si-PIN reference for the incident photon flux. The high-flux study used only the double-multilayer monochromator, with energy dispersion on the keV scale, and irradiated each setting for seconds to reduce polarization. Input is incident photons, before detector losses or the 30 keV threshold. Figures 1\u20133 of the same paper used high gain and are separate low-rate spectral measurements.",
+  "digitization_notes": "Only resolved circles from the original measurements are transcribed. The continuous lines are the authors' smoothing and the gray dashed line is ideal throughput. Very low flux markers overlap. Gray bar endpoints are supplied when both are visible; null means omitted. The approximate reading bound is 34,000 incident photons/s/pixel and 11,000 recorded counts/s/pixel. It is a graphical resolution estimate independent of the plotted error bars.",
+  "series": [
+    {
+      "pixel_pitch_um": 150,
+      "reported_incident_photons_s_pixel_at_maximum": 12800000,
+      "reported_incident_photons_s_pixel_at_50_percent_loss": 9800000,
+      "measurements": [
+        {
+          "incident_photons_s_pixel": 2236798,
+          "recorded_counts_s_pixel": 1967854,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 2539522,
+          "recorded_counts_s_pixel": 2145091,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 2707703,
+          "recorded_counts_s_pixel": 2207646,
+          "plotted_recorded_interval_counts_s_pixel": [
+            2072111,
+            2332754
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 2892701,
+          "recorded_counts_s_pixel": 2280626,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 3077699,
+          "recorded_counts_s_pixel": 2379670,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 3279516,
+          "recorded_counts_s_pixel": 2504778,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 3498150,
+          "recorded_counts_s_pixel": 2624674,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 3699966,
+          "recorded_counts_s_pixel": 2801911,
+          "plotted_recorded_interval_counts_s_pixel": [
+            2658558,
+            2937446
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 3952237,
+          "recorded_counts_s_pixel": 2921807,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 4221325,
+          "recorded_counts_s_pixel": 3000000,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 4473596,
+          "recorded_counts_s_pixel": 3166811,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3031277,
+            3297133
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 4776320,
+          "recorded_counts_s_pixel": 3250217,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3143354,
+            3364900
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 5079045,
+          "recorded_counts_s_pixel": 3359687,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3216334,
+            3503041
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 5415405,
+          "recorded_counts_s_pixel": 3516073,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3435274,
+            3607298
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 5768584,
+          "recorded_counts_s_pixel": 3625543,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3482189,
+            3768897
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 6138581,
+          "recorded_counts_s_pixel": 3750652,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3583840,
+            3914857
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 6542213,
+          "recorded_counts_s_pixel": 3995656,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3781929,
+            4211990
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 6962664,
+          "recorded_counts_s_pixel": 4110339,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3899218,
+            4321460
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 7416751,
+          "recorded_counts_s_pixel": 4157255,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3995656,
+            4316247
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 7887656,
+          "recorded_counts_s_pixel": 4266725,
+          "plotted_recorded_interval_counts_s_pixel": [
+            4097307,
+            4441355
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 8409014,
+          "recorded_counts_s_pixel": 4355343,
+          "plotted_recorded_interval_counts_s_pixel": [
+            4191138,
+            4514335
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 8947191,
+          "recorded_counts_s_pixel": 4548219,
+          "plotted_recorded_interval_counts_s_pixel": [
+            4363162,
+            4733275
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 9535822,
+          "recorded_counts_s_pixel": 4824500,
+          "plotted_recorded_interval_counts_s_pixel": [
+            4615986,
+            5038228
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 10141271,
+          "recorded_counts_s_pixel": 4975673,
+          "plotted_recorded_interval_counts_s_pixel": [
+            4790617,
+            5160730
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 10813993,
+          "recorded_counts_s_pixel": 5001738,
+          "plotted_recorded_interval_counts_s_pixel": [
+            4871416,
+            5134666
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 11503532,
+          "recorded_counts_s_pixel": 5116421,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 12243525,
+          "recorded_counts_s_pixel": 5147698,
+          "plotted_recorded_interval_counts_s_pixel": [
+            5043440,
+            5251955
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 13050790,
+          "recorded_counts_s_pixel": 5173762,
+          "plotted_recorded_interval_counts_s_pixel": [
+            5077324,
+            5264987
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 13891692,
+          "recorded_counts_s_pixel": 5304083,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 14783047,
+          "recorded_counts_s_pixel": 4944396,
+          "plotted_recorded_interval_counts_s_pixel": [
+            4884448,
+            5012163
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 15741675,
+          "recorded_counts_s_pixel": 4970460,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 16767575,
+          "recorded_counts_s_pixel": 4850565,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 17860747,
+          "recorded_counts_s_pixel": 4720243,
+          "plotted_recorded_interval_counts_s_pixel": [
+            4493484,
+            4947003
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 19021191,
+          "recorded_counts_s_pixel": 4438749,
+          "plotted_recorded_interval_counts_s_pixel": [
+            4063423,
+            4816681
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 20248907,
+          "recorded_counts_s_pixel": 4344917,
+          "plotted_recorded_interval_counts_s_pixel": [
+            4037359,
+            4655083
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 21560713,
+          "recorded_counts_s_pixel": 4251086,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3956560,
+            4550825
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 22956609,
+          "recorded_counts_s_pixel": 3974805,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3638575,
+            4316247
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 24436596,
+          "recorded_counts_s_pixel": 3781929,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3430061,
+            4133797
+          ]
+        }
+      ]
+    },
+    {
+      "pixel_pitch_um": 300,
+      "reported_incident_photons_s_pixel_at_maximum": 14500000,
+      "reported_incident_photons_s_pixel_at_50_percent_loss": 6650000,
+      "measurements": [
+        {
+          "incident_photons_s_pixel": 1345442,
+          "recorded_counts_s_pixel": 1139010,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 1765893,
+          "recorded_counts_s_pixel": 1493484,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 1866801,
+          "recorded_counts_s_pixel": 1561251,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 1950891,
+          "recorded_counts_s_pixel": 1608167,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 2034982,
+          "recorded_counts_s_pixel": 1675934,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 2119072,
+          "recorded_counts_s_pixel": 1759340,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 2203162,
+          "recorded_counts_s_pixel": 1816681,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 2421796,
+          "recorded_counts_s_pixel": 1863597,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 2539522,
+          "recorded_counts_s_pixel": 1931364,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 2657249,
+          "recorded_counts_s_pixel": 1973067,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 2774975,
+          "recorded_counts_s_pixel": 2019983,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 3464514,
+          "recorded_counts_s_pixel": 2431798,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 3632694,
+          "recorded_counts_s_pixel": 2520417,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 3800875,
+          "recorded_counts_s_pixel": 2588184,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 3969055,
+          "recorded_counts_s_pixel": 2635100,
+          "plotted_recorded_interval_counts_s_pixel": [
+            2523023,
+            2747176
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 4154053,
+          "recorded_counts_s_pixel": 2822763,
+          "plotted_recorded_interval_counts_s_pixel": [
+            2723719,
+            2919201
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 4355869,
+          "recorded_counts_s_pixel": 2854040,
+          "plotted_recorded_interval_counts_s_pixel": [
+            2757602,
+            2950478
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 4540868,
+          "recorded_counts_s_pixel": 2906169,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 4759502,
+          "recorded_counts_s_pixel": 2947871,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 4978137,
+          "recorded_counts_s_pixel": 2984361,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 5213589,
+          "recorded_counts_s_pixel": 3031277,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 5449041,
+          "recorded_counts_s_pixel": 3078193,
+          "plotted_recorded_interval_counts_s_pixel": null
+        },
+        {
+          "incident_photons_s_pixel": 7820383,
+          "recorded_counts_s_pixel": 3646394,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3570808,
+            3729800
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 8190380,
+          "recorded_counts_s_pixel": 3776716,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3643788,
+            3909644
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 8560377,
+          "recorded_counts_s_pixel": 3807993,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3633362,
+            3982624
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 8947191,
+          "recorded_counts_s_pixel": 3969592,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3802780,
+            4133797
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 9367642,
+          "recorded_counts_s_pixel": 4016507,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3917463,
+            4123371
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 9804911,
+          "recorded_counts_s_pixel": 4042572,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3982624,
+            4102520
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 10258998,
+          "recorded_counts_s_pixel": 4032146,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3956560,
+            4105126
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 10713084,
+          "recorded_counts_s_pixel": 4084275,
+          "plotted_recorded_interval_counts_s_pixel": [
+            4024327,
+            4141616
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 11217625,
+          "recorded_counts_s_pixel": 4099913,
+          "plotted_recorded_interval_counts_s_pixel": [
+            4063423,
+            4125977
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 11738984,
+          "recorded_counts_s_pixel": 4073849,
+          "plotted_recorded_interval_counts_s_pixel": [
+            4024327,
+            4128584
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 12277161,
+          "recorded_counts_s_pixel": 4089487,
+          "plotted_recorded_interval_counts_s_pixel": [
+            4058210,
+            4115552
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 15388496,
+          "recorded_counts_s_pixel": 4277150,
+          "plotted_recorded_interval_counts_s_pixel": [
+            4222415,
+            4331885
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 16094854,
+          "recorded_counts_s_pixel": 4256299,
+          "plotted_recorded_interval_counts_s_pixel": [
+            4154648,
+            4352737
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 16834847,
+          "recorded_counts_s_pixel": 4225022,
+          "plotted_recorded_interval_counts_s_pixel": [
+            4165074,
+            4279757
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 17608476,
+          "recorded_counts_s_pixel": 4198957,
+          "plotted_recorded_interval_counts_s_pixel": [
+            4107732,
+            4290182
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 18432560,
+          "recorded_counts_s_pixel": 4120765,
+          "plotted_recorded_interval_counts_s_pixel": [
+            4008688,
+            4227628
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 19273461,
+          "recorded_counts_s_pixel": 4000869,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3899218,
+            4105126
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 20147999,
+          "recorded_counts_s_pixel": 3969592,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3894005,
+            4037359
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 21089808,
+          "recorded_counts_s_pixel": 3995656,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3849696,
+            4144222
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 22065254,
+          "recorded_counts_s_pixel": 3912250,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3802780,
+            4026933
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 23091154,
+          "recorded_counts_s_pixel": 3823632,
+          "plotted_recorded_interval_counts_s_pixel": [
+            3748045,
+            3899218
+          ]
+        },
+        {
+          "incident_photons_s_pixel": 24133872,
+          "recorded_counts_s_pixel": 3688097,
+          "plotted_recorded_interval_counts_s_pixel": null
+        }
+      ]
+    }
+  ]
+}

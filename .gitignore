@@ -33,6 +33,7 @@ ENV/
 /legacy/Simulator_legacy_single_file.py
 !/benchmark_results/*.png
 !/unit_test/test_phantom.npy
+/benchmark_results/data/li_ct_bowtie_spectral_reference.json
 /docs/TAICHI_DEV_MANUAL.md
 /docs/TROUBLESHOOTING.md
 /docs/PROJECT_MANUAL.md

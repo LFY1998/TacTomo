@@ -62,8 +62,16 @@ jobs:
           assert torch.__version__ == os.environ["TORCH_VERSION"], torch.__version__
           assert numpy.__version__ == os.environ["NUMPY_VERSION"], numpy.__version__
           kernels = files("tactomo.ct.kernels")
-          for name in ("cone.cu", "planar.cu", "_portability.h"):
+          for name in ("cone.cu", "planar.cu", "sart_masks.cu", "_portability.h"):
               assert kernels.joinpath(name).is_file(), name
+          assert files("tactomo.oct").joinpath("_fft_regridding.cu").is_file()
+          assert files("tactomo.ultrasound").joinpath("_plane_wave.cu").is_file()
           print(f"TacTomo {version('tactomo')}, Torch {torch.__version__}, NumPy {numpy.__version__}")
           PY
+          mkdir -p "$RUNNER_TEMP/tactomo-sdist"
+          for archive in dist/*.tar.gz; do
+            tar -xzf "$archive" -C "$RUNNER_TEMP/tactomo-sdist"
+          done
+          cd "$RUNNER_TEMP"/tactomo-sdist/tactomo-*/
           python -m pytest -q
+          python examples/multimodal_phantoms.py --device cpu --verify

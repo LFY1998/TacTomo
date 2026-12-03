@@ -44,20 +44,27 @@ class FBPConfig(ReconstructionConfig):
 class FDKConfig(ReconstructionConfig):
     """Filtering, memory mode, and workspace target for cone-beam FDK.
 
-    Auto selects streaming when full reconstruction is unlikely to fit on
-    CUDA. Stream bounds the temporary working set independently of the
-    input and final output size. Set offload_output to retain output on CPU.
+    Auto selects between full and streamed reconstruction based on CUDA
+    memory and projection placement. Stream bounds the temporary working set
+    independently of the input and final output size. The result follows
+    the input by default. Use output_device="compute" to keep a Torch result
+    on the compute device, or offload_output=True to keep it on CPU.
     """
 
     filter_type: FilterType | str = FilterType.RAMP
     workspace_bytes: int = DEFAULT_FDK_WORKSPACE_BYTES
     memory_mode: Literal["auto", "full", "stream"] = "auto"
     offload_output: bool = False
+    output_device: Literal["input", "compute"] = "input"
 
     def __post_init__(self) -> None:
         self.filter_type = _filter_type(self.filter_type)
         self.workspace_bytes = validate_fdk_workspace(self.workspace_bytes)
         validate_fdk_memory_mode(self.memory_mode, self.offload_output)
+        if not isinstance(self.output_device, str) or self.output_device not in ("input", "compute"):
+            raise ValueError("FDK output_device must be 'input' or 'compute'.")
+        if self.offload_output and self.output_device == "compute":
+            raise ValueError("FDK cannot combine offload_output=True and output_device='compute'.")
 
 
 def validate_fdk_workspace(value: int) -> int:
@@ -83,6 +90,8 @@ class OSSARTConfig(ReconstructionConfig):
     much per-subset column normalization is retained within a reconstruction
     call. OS-SART recomputes weights when they exceed this budget. Set
     nonnegative=True to project each subset update onto nonnegative values.
+    activity_cache_bytes limits the CUDA storage for clamp decisions.
+    Packed masks beyond this budget are stored on CPU.
     """
 
     max_iterations: int = 75
@@ -102,6 +111,7 @@ class OSSARTConfig(ReconstructionConfig):
     shuffle_seed: int | None = 1
     sensitivity_cache_bytes: int = 128 * 1024**2
     nonnegative: bool = False
+    activity_cache_bytes: int = 32 * 1024**2
 
     def __post_init__(self) -> None:
         for name in ("max_iterations", "n_subsets", "target_subset_size"):
@@ -128,16 +138,11 @@ class OSSARTConfig(ReconstructionConfig):
             if not isinstance(self.shuffle_seed, Integral) or isinstance(self.shuffle_seed, bool):
                 raise ValueError(f"shuffle_seed must be an integer or None, got {self.shuffle_seed!r}.")
             self.shuffle_seed = int(self.shuffle_seed)
-        if (
-            not isinstance(self.sensitivity_cache_bytes, Integral)
-            or isinstance(self.sensitivity_cache_bytes, bool)
-            or self.sensitivity_cache_bytes < 0
-        ):
-            raise ValueError(
-                "sensitivity_cache_bytes must be a non-negative integer, "
-                f"got {self.sensitivity_cache_bytes!r}."
-            )
-        self.sensitivity_cache_bytes = int(self.sensitivity_cache_bytes)
+        for name in ("sensitivity_cache_bytes", "activity_cache_bytes"):
+            value = getattr(self, name)
+            if not isinstance(value, Integral) or isinstance(value, bool) or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer, got {value!r}.")
+            setattr(self, name, int(value))
 
 
 def _is_finite_real(value: object) -> bool:

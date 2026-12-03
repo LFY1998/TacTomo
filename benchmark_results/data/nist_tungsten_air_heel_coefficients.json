@@ -1,0 +1,15 @@
+{
+  "tungsten": {
+    "source": "https://physics.nist.gov/PhysRefData/XrayMassCoef/ElemTab/z74.html",
+    "density_source": "https://physics.nist.gov/PhysRefData/XrayMassCoef/tab1.html",
+    "density_g_cm3": 19.30,
+    "energy_kev": [6, 8, 10, 10.2068, 10.2068, 10.8548, 11.544, 11.544, 11.8186, 12.0998, 12.0998, 15, 20, 30, 40, 50],
+    "mass_attenuation_cm2_g": [351.4, 170.5, 96.91, 92.01, 233.4, 198.3, 168.9, 231.2, 226.8, 206.5, 238.2, 138.9, 65.73, 22.73, 10.67, 5.949]
+  },
+  "dry_air": {
+    "source": "https://physics.nist.gov/PhysRefData/XrayMassCoef/ComTab/air.html",
+    "energy_kev": [6, 8, 10, 15, 20, 30, 40, 50],
+    "mass_energy_absorption_cm2_g": [22.70, 9.446, 4.742, 1.334, 0.5389, 0.1537, 0.06833, 0.04098]
+  },
+  "notes": "Tungsten L-edge pairs retain both sides of each discontinuity. Energies in the NIST tables are converted from MeV to keV. The table excerpts cover all digitized spectral bin centers."
+}

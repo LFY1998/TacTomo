@@ -87,14 +87,14 @@ def check_scatter_determinism(operation: str) -> None:
     warnings.warn(message, UserWarning, stacklevel=2)
 
 
-def register_linear(name, kernel, *, image_rank, parameter_count, projects):
+def register_linear(name, kernel, *, image_rank, parameter_count, projects, view_shape=()):
     """Register a functional native transform and its exact transpose."""
     schema = (
-        "(Tensor data, Tensor cosine, Tensor sine, int[] image_shape, int[] detector_shape, "
+        "(Tensor data, Tensor view_a, Tensor view_b, int[] image_shape, int[] detector_shape, "
         "float[] parameters, bool transpose) -> Tensor"
     )
 
-    def check_shape(data, cosine, sine, image_shape, detector_shape, parameters, transpose):
+    def check_shape(data, view_a, view_b, image_shape, detector_shape, parameters, transpose):
         if (
             len(image_shape) != image_rank
             or len(detector_shape) != image_rank - 1
@@ -102,11 +102,14 @@ def register_linear(name, kernel, *, image_rank, parameter_count, projects):
             or len(parameters) != parameter_count
         ):
             raise ValueError(f"Invalid geometry parameters for tactomo_ct::{name}")
-        if cosine.ndim != 1 or sine.shape != cosine.shape or cosine.numel() == 0:
-            raise ValueError("Sine and cosine must describe the same nonempty vector of views")
-        if cosine.device != data.device or sine.device != data.device:
+        if (
+            view_a.ndim != len(view_shape) + 1 or view_a.shape[1:] != view_shape
+            or view_a.shape != view_b.shape or view_a.numel() == 0
+        ):
+            raise ValueError(f"Acquisition tensors must both have shape (views, ...), with trailing shape {view_shape}.")
+        if view_a.device != data.device or view_b.device != data.device:
             raise ValueError("Input and view tensors must be on the same device")
-        projection_shape = (cosine.shape[0], *detector_shape)
+        projection_shape = (view_a.shape[0], *detector_shape)
         forward_shape, backward_shape = (
             (image_shape, projection_shape) if projects else (projection_shape, image_shape)
         )
@@ -117,12 +120,12 @@ def register_linear(name, kernel, *, image_rank, parameter_count, projects):
             raise ValueError(f"tactomo_ct::{name} expects (batch, {tuple(input_shape)}), got {tuple(data.shape)}")
         return (data.shape[0], *output_shape)
 
-    def run(data, cosine, sine, image_shape, detector_shape, parameters, transpose):
-        shape = check_shape(data, cosine, sine, image_shape, detector_shape, parameters, transpose)
+    def run(data, view_a, view_b, image_shape, detector_shape, parameters, transpose):
+        shape = check_shape(data, view_a, view_b, image_shape, detector_shape, parameters, transpose)
         if transpose and data.is_cuda and data.numel():
             check_scatter_determinism(f"tactomo_ct::{name} transpose")
         output = data.new_zeros(shape) if transpose else data.new_empty(shape)
-        kernel(data, output, cosine, sine, image_shape, detector_shape, parameters, transpose)
+        kernel(data, output, view_a, view_b, image_shape, detector_shape, parameters, transpose)
         return output
 
     op = torch.library.custom_op(
@@ -130,20 +133,20 @@ def register_linear(name, kernel, *, image_rank, parameter_count, projects):
     )
 
     @op.register_fake
-    def fake(data, cosine, sine, image_shape, detector_shape, parameters, transpose):
-        shape = check_shape(data, cosine, sine, image_shape, detector_shape, parameters, transpose)
+    def fake(data, view_a, view_b, image_shape, detector_shape, parameters, transpose):
+        shape = check_shape(data, view_a, view_b, image_shape, detector_shape, parameters, transpose)
         return data.new_empty(shape)
 
     def setup_context(ctx, inputs, output):
-        _, cosine, sine, *settings = inputs
-        ctx.save_for_backward(cosine, sine)
+        _, view_a, view_b, *settings = inputs
+        ctx.save_for_backward(view_a, view_b)
         ctx.settings = settings
 
     def backward(ctx, grad_output):
-        cosine, sine = ctx.saved_tensors
+        view_a, view_b = ctx.saved_tensors
         image_shape, detector_shape, parameters, transpose = ctx.settings
         grad = op(
-            grad_output.contiguous(), cosine, sine, image_shape, detector_shape, parameters, not transpose
+            grad_output.contiguous(), view_a, view_b, image_shape, detector_shape, parameters, not transpose
         )
         return grad, None, None, None, None, None, None
 

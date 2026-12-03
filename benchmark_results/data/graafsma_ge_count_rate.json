@@ -1,0 +1,109 @@
+{
+  "citation": "H. Graafsma et al., Journal of Synchrotron Radiation 3 (1996), 156\u2013159",
+  "doi": "https://doi.org/10.1107/S0909049596005109",
+  "figure": 2,
+  "image_source_citation": "G. W. J. C. Heunen, New Experimental Methods for Perturbation Crystallography (2000)",
+  "image_source_url": "https://pure.uva.nl/ws/files/3281096/13631_UBA002000169_08.pdf",
+  "image_source_pdf_page": 7,
+  "image_source_figure": "4-3",
+  "image_sha256": "c2868106b5b0a5add98e1ad83213e1395b6b9a4fcf3da29e058cd5c52bc11623",
+  "image_size_px": [
+    1934,
+    2858
+  ],
+  "figure_corners_px": {
+    "top_left": [
+      592,
+      342
+    ],
+    "top_right": [
+      1481,
+      342
+    ],
+    "bottom_left": [
+      585,
+      1265
+    ],
+    "bottom_right": [
+      1475,
+      1264.5
+    ]
+  },
+  "resolved_marker_approximate_read_bound_px": 2,
+  "incident_energy_kev": 17.45,
+  "detector": "403HS high-purity germanium, one counting channel",
+  "counting_mode": "nonparalyzable",
+  "reported_dead_time_s": 1.9e-06,
+  "measurement_notes": "Count rates were measured at a Mo rotating-anode source, with the source current varied. A separate NaI scintillator with pre-calibrated dead time supplied the incident photon rate. The ORTEC 550A discriminator supplied the recorded Ge counts after ORTEC 575A amplification. The reported 1.9 \u00b5s characterizes the model shown in the study.",
+  "digitization_notes": "Read resolved asterisk centers, omitting the solid fitted curve and overlaps. The approximate graphical read bound is 560 incident photons/s and 440 recorded counts/s. The plot supplies no acquisition error bars.",
+  "measurements": [
+    {
+      "incident_photons_s": 6815,
+      "recorded_counts_s": 6823
+    },
+    {
+      "incident_photons_s": 9231,
+      "recorded_counts_s": 9682
+    },
+    {
+      "incident_photons_s": 12318,
+      "recorded_counts_s": 12844
+    },
+    {
+      "incident_photons_s": 15778,
+      "recorded_counts_s": 15270
+    },
+    {
+      "incident_photons_s": 19539,
+      "recorded_counts_s": 18519
+    },
+    {
+      "incident_photons_s": 20925,
+      "recorded_counts_s": 20469
+    },
+    {
+      "incident_photons_s": 23457,
+      "recorded_counts_s": 23003
+    },
+    {
+      "incident_photons_s": 26023,
+      "recorded_counts_s": 24909
+    },
+    {
+      "incident_photons_s": 29420,
+      "recorded_counts_s": 27985
+    },
+    {
+      "incident_photons_s": 39957,
+      "recorded_counts_s": 36649
+    },
+    {
+      "incident_photons_s": 69079,
+      "recorded_counts_s": 61843
+    },
+    {
+      "incident_photons_s": 101726,
+      "recorded_counts_s": 86541
+    },
+    {
+      "incident_photons_s": 130213,
+      "recorded_counts_s": 106257
+    },
+    {
+      "incident_photons_s": 163361,
+      "recorded_counts_s": 123917
+    },
+    {
+      "incident_photons_s": 191340,
+      "recorded_counts_s": 138870
+    },
+    {
+      "incident_photons_s": 207532,
+      "recorded_counts_s": 151874
+    },
+    {
+      "incident_photons_s": 230779,
+      "recorded_counts_s": 162170
+    }
+  ]
+}

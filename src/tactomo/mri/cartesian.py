@@ -3,29 +3,28 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from numbers import Integral
 from typing import Literal
 
 import torch
 
 from ..core import ExecutionConfig, LinearImagingSystem, TensorType
 from ..core.tensors import as_tensor, prepare_tensor, restore_tensor
+from ._common import coil_components, complex_coils, image_grid_shape
 
 
 _SPATIAL_AXES = (-2, -1)
 
 
 class CartesianMRI(LinearImagingSystem[TensorType, TensorType]):
-    """Ideal single-coil 2D Fourier encoding and zero-filled reconstruction.
+    """Ideal 2D Fourier encoding and zero-filled reconstruction.
 
-    Images and k-space share an HW or BCHW layout. Batches and channels are
-    independent. Each uses the same optional binary sampling mask in centered
-    k-space order. Unsampled locations are zero and the DC coefficient lies at
-    `(height // 2, width // 2)`.
+    Images use HW or BCHW layout. With fixed coil sensitivities (K,H,W),
+    k-space uses KHW or BCKHW. Batches and image channels are independent.
+    A binary sampling mask has shape (H,W), or (K,H,W) for multi-coil data.
+    Unsampled locations are zero and DC is at (height // 2, width // 2).
 
-    Computation uses complex64, or complex128 for float64 and complex128
-    inputs. The orthonormal Fourier transform maps image values to complex
-    k-space. Its Hermitian adjoint is the masked inverse transform.
+    Computation uses complex64, or complex128 when data or sensitivities
+    are float64 or complex128.
     """
 
     def __init__(
@@ -34,18 +33,11 @@ class CartesianMRI(LinearImagingSystem[TensorType, TensorType]):
         *,
         layout: Literal["BCHW", "HW"] = "BCHW",
         sampling_mask: TensorType | None = None,
+        coil_sensitivities: TensorType | None = None,
         execution: ExecutionConfig | None = None,
     ) -> None:
         super().__init__()
-        try:
-            shape = tuple(image_shape)
-        except TypeError as exc:
-            raise ValueError("image_shape must contain two positive integers (H, W).") from exc
-        if len(shape) != 2 or any(
-            isinstance(size, bool) or not isinstance(size, Integral) or size <= 0
-            for size in shape
-        ):
-            raise ValueError("image_shape must contain two positive integers (H, W).")
+        shape = image_grid_shape(image_shape)
         if not isinstance(layout, str) or layout not in ("BCHW", "HW"):
             raise ValueError("CartesianMRI layout must be 'BCHW' or 'HW'.")
         if execution is None:
@@ -53,11 +45,12 @@ class CartesianMRI(LinearImagingSystem[TensorType, TensorType]):
         if not isinstance(execution, ExecutionConfig):
             raise TypeError("execution must be an ExecutionConfig.")
 
-        self._image_shape = tuple(map(int, shape))
+        self._image_shape = shape
         self._layout = layout
         self._execution = execution
         device = execution.resolve_device()
         self.register_buffer("_device_reference", torch.empty(0, dtype=torch.bool, device=device), persistent=False)
+        self.register_buffer("_coil_components", coil_components(coil_sensitivities, shape, device))
         mask = self._prepare_mask(sampling_mask)
         self.register_buffer("sampling_mask", mask)
 
@@ -66,12 +59,25 @@ class CartesianMRI(LinearImagingSystem[TensorType, TensorType]):
         return self._image_shape
 
     @property
-    def measurement_shape(self) -> tuple[int, int]:
-        return self.image_shape
+    def measurement_shape(self) -> tuple[int, ...]:
+        """Trailing k-space dimensions, including the coil axis when configured."""
+        if self._coil_components is None:
+            return self.image_shape
+        return (self._coil_components.shape[0], *self.image_shape)
 
     @property
     def layout(self) -> str:
         return self._layout
+
+    @property
+    def measurement_layout(self) -> str:
+        if self._coil_components is None:
+            return self.layout
+        return self.layout[:-2] + "KHW"
+
+    @property
+    def coil_sensitivities(self) -> torch.Tensor | None:
+        return complex_coils(self._coil_components)
 
     @property
     def device(self) -> torch.device:
@@ -85,28 +91,43 @@ class CartesianMRI(LinearImagingSystem[TensorType, TensorType]):
         if mask is None:
             return None
         mask = as_tensor(mask).detach()
+        shapes = (self.image_shape, self.measurement_shape)
         if (
             mask.layout != torch.strided or mask.is_nested or mask.is_quantized
-            or mask.is_complex() or tuple(mask.shape) != self.image_shape
+            or mask.is_complex() or tuple(mask.shape) not in shapes
         ):
-            raise ValueError(f"sampling_mask must be a real binary array with shape {self.image_shape}.")
+            expected = (
+                str(self.image_shape) if self._coil_components is None
+                else f"{self.image_shape} or {self.measurement_shape}"
+            )
+            raise ValueError(f"sampling_mask must be a real binary array with shape {expected}.")
         if mask.dtype != torch.bool and not torch.all((mask == 0) | (mask == 1)).item():
             raise ValueError("sampling_mask must contain only zeros and ones.")
         return mask.to(device=self.device, dtype=torch.bool, copy=True)
 
-    def _transform(self, data: TensorType, *, inverse: bool) -> TensorType:
+    def _transform(self, data: TensorType, *, inverse: bool, normalize: bool = False) -> TensorType:
         tensor = as_tensor(data)
         name = "K-space" if inverse else "Image"
+        layout = self.measurement_layout if inverse else self.layout
+        shape = self.measurement_shape if inverse else self.image_shape
         if tensor.layout != torch.strided or tensor.is_nested or tensor.is_quantized:
             raise TypeError(f"{name} must be a dense, unquantized array.")
-        if tensor.ndim != len(self.layout) or tuple(tensor.shape[-2:]) != self.image_shape:
+        if tensor.ndim != len(layout) or tuple(tensor.shape[-len(shape):]) != shape:
             raise ValueError(
-                f"{name} in {self.layout} layout requires spatial shape {self.image_shape}, "
+                f"{name} in {layout} layout requires trailing shape {shape}, "
                 f"got {tuple(tensor.shape)}."
             )
         output_device = tensor.device if isinstance(data, torch.Tensor) else self.device
-        dtype = torch.complex128 if tensor.dtype in (torch.float64, torch.complex128) else torch.complex64
+        sensitivities = self.coil_sensitivities
+        high_precision = tensor.dtype in (torch.float64, torch.complex128) or (
+            sensitivities is not None and sensitivities.dtype == torch.complex128
+        )
+        dtype = torch.complex128 if high_precision else torch.complex64
         tensor = prepare_tensor(tensor, self._execution, device=self.device, dtype=dtype)
+        if sensitivities is not None:
+            sensitivities = sensitivities.to(dtype=dtype)
+            if not inverse:
+                tensor = tensor.unsqueeze(-3) * sensitivities
         mask = self.sampling_mask
         if not tensor.numel():
             result = tensor.clone()
@@ -124,6 +145,12 @@ class CartesianMRI(LinearImagingSystem[TensorType, TensorType]):
             )
             if mask is not None:
                 result = result.masked_fill(~mask, 0)
+        if inverse and sensitivities is not None:
+            result = (result * sensitivities.conj()).sum(dim=-3)
+            if normalize:
+                coil_power = (sensitivities.real.square() + sensitivities.imag.square()).sum(dim=0)
+                uncovered = coil_power == 0
+                result = (result / coil_power.masked_fill(uncovered, 1)).masked_fill(uncovered, 0)
         return restore_tensor(result, self._execution, device=output_device)
 
     def simulate(self, image: TensorType) -> TensorType:
@@ -135,5 +162,5 @@ class CartesianMRI(LinearImagingSystem[TensorType, TensorType]):
         return self._transform(measurements, inverse=True)
 
     def reconstruct(self, measurements: TensorType) -> TensorType:
-        """Reconstruct the complex image by zero-filling and inverse Fourier transform."""
-        return self.adjoint(measurements)
+        """Zero-fill k-space and combine coil images with sensitivity normalization."""
+        return self._transform(measurements, inverse=True, normalize=True)

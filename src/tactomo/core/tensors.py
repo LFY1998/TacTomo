@@ -32,7 +32,7 @@ def prepare_tensor(
     """Apply execution policy; the caller specifies physical precision."""
     if not execution.differentiable:
         tensor = tensor.detach()
-    return tensor.to(device=device, dtype=dtype, copy=execution.copy_input)
+    return tensor.to(device=device, dtype=dtype)
 
 
 def restore_tensor(

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tactomo"
 dynamic = ["version"]
-description = "PyTorch imaging simulation framework with independent CT and MRI systems"
+description = "PyTorch framework for multimodal imaging simulation and reconstruction"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -28,6 +28,11 @@ dependencies = [
   "torch>=2.4",
 ]
 
+[project.urls]
+Source = "https://github.com/LFY1998/TacTomo"
+Documentation = "https://github.com/LFY1998/TacTomo/tree/master/docs"
+Issues = "https://github.com/LFY1998/TacTomo/issues"
+
 [project.optional-dependencies]
 cuda12 = ["cupy-cuda12x>=13.4,<15"]
 cuda13 = ["cupy-cuda13x>=14,<15"]
@@ -43,6 +48,8 @@ include-package-data = false
 
 [tool.setuptools.package-data]
 "tactomo.ct.kernels" = ["*.cu", "*.h"]
+"tactomo.oct" = ["*.cu"]
+"tactomo.ultrasound" = ["*.cu"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

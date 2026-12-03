@@ -11,9 +11,9 @@ from tactomo.core import TensorType
 from ..components.filters import FDKFilter, FanBeamFilter, ParallelBeamFilter, _validate_fdk_scan
 from ..components.projectors import ConeBeamProjector, ProjectionOperator
 from ..config.reconstruction import FDKConfig, DEFAULT_FDK_WORKSPACE_BYTES
-from ..geometry import FanBeamGeometry
+from ..geometry import ConeBeamGeometry, FanBeamGeometry, ParallelBeamGeometry
 from ..types import FilterType, ReconstructionMethod
-from ._fdk_streaming import StreamedFDK, StreamingFDKPlan, full_fdk_fits
+from ._fdk_streaming import StreamedFDK, StreamingFDKPlan, full_fdk_fits, host_fdk_prefers_stream
 from .base import ReconstructionAlgorithm
 
 
@@ -34,6 +34,8 @@ class FBPReconstructor(AnalyticalReconstruction):
         self, projector: ProjectionOperator, filter_type: FilterType = FilterType.RAMP
     ):
         super().__init__(projector, filter_type)
+        if isinstance(self.geometry, (ParallelBeamGeometry, FanBeamGeometry)) and self.geometry.is_calibrated:
+            raise ValueError("FBP requires a parameterized scan. Use OSSARTConfig with per-view calibrations.")
         self.validate_compatibility(ReconstructionMethod.FBP)
         if isinstance(self.geometry, FanBeamGeometry):
             self.filter = FanBeamFilter(filter_type, projector.execution.output)
@@ -60,21 +62,28 @@ class FDKReconstructor(AnalyticalReconstruction):
         workspace_bytes: int = DEFAULT_FDK_WORKSPACE_BYTES,
         memory_mode: Literal["auto", "full", "stream"] = "auto",
         offload_output: bool = False,
+        output_device: Literal["input", "compute"] = "input",
     ):
-        config = FDKConfig(filter_type, workspace_bytes, memory_mode, offload_output)
+        config = FDKConfig(filter_type, workspace_bytes, memory_mode, offload_output, output_device)
         super().__init__(projector, config.filter_type)
+        if config.output_device == "compute" and projector.execution.output != "torch":
+            raise ValueError("FDK output_device='compute' requires Torch output.")
+        if isinstance(self.geometry, ConeBeamGeometry) and self.geometry.is_calibrated:
+            raise ValueError("FDK requires a circular scan model. Use OSSARTConfig with per-view calibrations.")
         self.validate_compatibility(ReconstructionMethod.FDK)
         self.filter = FDKFilter(
             config.filter_type, projector.execution.output, workspace_bytes=config.workspace_bytes
         )
         self.memory_mode = config.memory_mode
         self.offload_output = config.offload_output
+        self.output_device = config.output_device
 
     def _reconstruct_full(self, projection: TensorType) -> TensorType:
         projections, meta = self.projector._prepare_sinogram_input(projection)
         filtered = self.filter(projections, self.geometry, return_torch=True)
         reconstruction = self.projector._filtered_backproject_norm(filtered)
-        return self.projector._restore_output(reconstruction, meta)
+        output_device = self.projector.device if self.output_device == "compute" else None
+        return self.projector._restore_output(reconstruction, meta, output_device=output_device)
 
     def reconstruct(self, projection: TensorType) -> TensorType:
         _validate_fdk_scan(self.geometry)
@@ -87,21 +96,25 @@ class FDKReconstructor(AnalyticalReconstruction):
             raise RuntimeError("Streamed FDK uses eager execution. Use memory_mode='full' when compiling.")
 
         projections, meta = self.projector._prepare_sinogram_input(projection, prepare_storage=False)
-        if use_auto and full_fdk_fits(projections, self.projector, self.filter.workspace_bytes):
+        output_device = meta.device
+        if self.offload_output or self.projector.execution.output == "numpy":
+            output_device = torch.device("cpu")
+        elif self.output_device == "compute":
+            output_device = self.projector.device
+        plan = StreamingFDKPlan(
+            self.geometry, self.projector._plan, self.filter.filter_type,
+            self.filter.workspace_bytes,
+        )
+        if (
+            use_auto
+            and not host_fdk_prefers_stream(projections, plan, self.projector.device, output_device)
+            and full_fdk_fits(projections, self.projector, self.filter.workspace_bytes)
+        ):
             try:
                 return self._reconstruct_full(projection)
             except torch.OutOfMemoryError:
                 # Stream after releasing temporaries from the failed full call.
                 pass
-
-        output_device = (
-            torch.device("cpu")
-            if self.offload_output or self.projector.execution.output == "numpy" else meta.device
-        )
-        plan = StreamingFDKPlan(
-            self.geometry, self.projector._plan, self.filter.filter_type,
-            self.filter.workspace_bytes, self.projector.execution.copy_input,
-        )
         cosine, sine = self.projector._angle_tensors()
         result = StreamedFDK.apply(projections, cosine, sine, plan, output_device)
         return self.projector._restore_output(result, meta, output_device=output_device)

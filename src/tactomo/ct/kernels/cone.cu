@@ -2,6 +2,8 @@
 
 namespace {
 
+constexpr float max_float = 3.402823466e38f;
+
 struct Axis {
     float origin;
     float direction;
@@ -75,42 +77,17 @@ TACTOMO_DEVICE bool clip(Axis axis, float& enter, float& exit)
 }
 
 template <bool Adjoint>
-TACTOMO_DEVICE void trace_ray(
-    const float* input, float* output, long long index,
-    const float* cosine, const float* sine, int views, int nu, int nv,
-    int nx, int ny, int nz, float du, float dv, float u0, float v0,
-    float source, float detector, float dx, float dy, float dz)
+TACTOMO_DEVICE void integrate_joseph(
+    const float* input, float* output, long long index, long long volume_offset,
+    Axis x, Axis y, Axis z, float enter, float exit, float distance_scale)
 {
-    const long long pixels = static_cast<long long>(nu) * nv;
-    const long long ray = index % pixels;
-    const long long frame = index / pixels;
-    const int angle = frame % views;
-    const long long batch = frame / views;
-    const long long yz = static_cast<long long>(ny) * nz;
-    const long long volume_offset = batch * nx * yz;
-    const float cos_a = cosine[angle];
-    const float sin_a = sine[angle];
-    const float inverse_sdd = 1.f / (source + detector);
-    const float u = fmaf(float(ray / nv), du, u0) * inverse_sdd;
-    const float v = fmaf(float(ray % nv), dv, v0) * inverse_sdd;
-    const float inv_x = 1.f / dx;
-    const float inv_y = 1.f / dy;
-    const float inv_z = 1.f / dz;
-
-    // Parameterize t around the isocenter plane to avoid cancellation near the volume.
-    Axis x{-source * u * sin_a * inv_x, fmaf(-u, sin_a, cos_a) * inv_x, nx, yz};
-    Axis y{source * u * cos_a * inv_y, fmaf(u, cos_a, sin_a) * inv_y, ny, nz};
-    Axis z{source * v * inv_z, v * inv_z, nz, 1};
-    float enter = -source;
-    float exit = detector;
     if (!clip(x, enter, exit) || !clip(y, enter, exit) || !clip(z, enter, exit)) {
         if (!Adjoint)
             output[index] = 0.f;
         return;
     }
 
-    // Joseph integration advances from cell to cell on the fastest-changing index.
-    // The other two axes are bilinearly interpolated at each segment midpoint.
+    // Advance along the fastest-changing index and interpolate the other two axes.
     if (fabsf(y.direction) > fabsf(x.direction)) {
         const Axis tmp = x;
         x = y;
@@ -129,7 +106,6 @@ TACTOMO_DEVICE void trace_ray(
     const int first = int(fmaxf(0.f, fminf(position, float(x.size - 1))));
     const float end_position = fmaf(exit, direction, first_boundary);
     const int last = int(fmaxf(0.f, fminf(ceilf(end_position), float(x.size))));
-    const float distance_scale = sqrtf(fmaf(u, u, fmaf(v, v, 1.f)));
     const float y_origin = y.origin + .5f * (y.size - 1);
     const float z_origin = z.origin + .5f * (z.size - 1);
 
@@ -157,20 +133,120 @@ TACTOMO_DEVICE void trace_ray(
         output[index] = value;
 }
 
+template <bool Adjoint, bool Shifted = false>
+TACTOMO_DEVICE void trace_ray(
+    const float* input, float* output, long long index,
+    const float* cosine, const float* sine, int views, int nu, int nv,
+    int nx, int ny, int nz, float du, float dv, float u0, float v0,
+    float source, float detector, float dx, float dy, float dz,
+    float focus_u = 0.f, float focus_v = 0.f, float focus_radial = 0.f)
+{
+    const long long pixels = static_cast<long long>(nu) * nv;
+    const long long ray = index % pixels;
+    const long long frame = index / pixels;
+    const int angle = frame % views;
+    const long long batch = frame / views;
+    const long long yz = static_cast<long long>(ny) * nz;
+    const long long volume_offset = batch * nx * yz;
+    const float cos_a = cosine[angle];
+    const float sin_a = sine[angle];
+    const float source_radius = Shifted ? source - focus_radial : source;
+    const float separation = source_radius + detector;
+    const float inverse_sdd = 1.f / separation;
+    const float u_detector = fmaf(float(ray / nv), du, u0);
+    const float v_detector = fmaf(float(ray % nv), dv, v0);
+    const float delta_u = Shifted ? u_detector - focus_u : u_detector;
+    const float delta_v = Shifted ? v_detector - focus_v : v_detector;
+    const float u = delta_u * inverse_sdd;
+    const float v = delta_v * inverse_sdd;
+    const float inv_x = 1.f / dx;
+    const float inv_y = 1.f / dy;
+    const float inv_z = 1.f / dz;
+
+    // Parameterize t around the isocenter plane to avoid cancellation near the volume.
+    const float u_center = Shifted ? fmaf(source_radius, u, focus_u) : source * u;
+    const float v_center = Shifted ? fmaf(source_radius, v, focus_v) : source * v;
+    Axis x{-u_center * sin_a * inv_x, fmaf(-u, sin_a, cos_a) * inv_x, nx, yz};
+    Axis y{u_center * cos_a * inv_y, fmaf(u, cos_a, sin_a) * inv_y, ny, nz};
+    Axis z{v_center * inv_z, v * inv_z, nz, 1};
+    float enter = -source_radius;
+    float exit = detector;
+    float distance_scale = sqrtf(fmaf(u, u, fmaf(v, v, 1.f)));
+    if (Shifted && !(distance_scale <= max_float)) {
+        // Near the detector plane, squared lateral slopes can overflow. Measure t
+        // from the source and scale by the largest displacement component.
+        const float scale = fmaxf(separation, fmaxf(fabsf(delta_u), fabsf(delta_v)));
+        const float radial = separation / scale;
+        const float tangent = delta_u / scale;
+        const float axial = delta_v / scale;
+        x.origin = fmaf(-focus_u, sin_a, -source_radius * cos_a) * inv_x;
+        y.origin = fmaf(focus_u, cos_a, -source_radius * sin_a) * inv_y;
+        z.origin = focus_v * inv_z;
+        x.direction = fmaf(-tangent, sin_a, radial * cos_a) * inv_x;
+        y.direction = fmaf(tangent, cos_a, radial * sin_a) * inv_y;
+        z.direction = axial * inv_z;
+        enter = 0.f;
+        exit = scale;
+        distance_scale = sqrtf(fmaf(radial, radial, fmaf(tangent, tangent, axial * axial)));
+    }
+    integrate_joseph<Adjoint>(input, output, index, volume_offset, x, y, z, enter, exit, distance_scale);
+}
+
 template <bool Adjoint>
+TACTOMO_DEVICE void trace_calibrated_ray(
+    const float* input, float* output, long long index,
+    const float* positions, const float* detector_steps, int views, int nu, int nv,
+    int nx, int ny, int nz, float dx, float dy, float dz)
+{
+    const long long pixels = static_cast<long long>(nu) * nv;
+    const long long ray = index % pixels;
+    const long long frame = index / pixels;
+    const long long view_offset = (frame % views) * 6;
+    const float* source = positions + view_offset;
+    const float* center_ray = source + 3;
+    const float* step_u = detector_steps + view_offset;
+    const float* step_v = step_u + 3;
+    const float u = float(ray / nv) - .5f * (nu - 1);
+    const float v = float(ray % nv) - .5f * (nv - 1);
+    const float delta_x = fmaf(u, step_u[0], fmaf(v, step_v[0], center_ray[0]));
+    const float delta_y = fmaf(u, step_u[1], fmaf(v, step_v[1], center_ray[1]));
+    const float delta_z = fmaf(u, step_u[2], fmaf(v, step_v[2], center_ray[2]));
+    const float scale = fmaxf(fabsf(delta_x), fmaxf(fabsf(delta_y), fabsf(delta_z)));
+    const float sx = delta_x / scale;
+    const float sy = delta_y / scale;
+    const float sz = delta_z / scale;
+    const float norm = sqrtf(fmaf(sx, sx, fmaf(sy, sy, sz * sz)));
+    const float inverse_norm = 1.f / norm;
+    const float rx = sx * inverse_norm;
+    const float ry = sy * inverse_norm;
+    const float rz = sz * inverse_norm;
+
+    // Use the closest point to the volume center as the parameter origin.
+    const float shift = -fmaf(source[0], rx, fmaf(source[1], ry, source[2] * rz));
+    const long long yz = static_cast<long long>(ny) * nz;
+    Axis x{fmaf(shift, rx, source[0]) / dx, rx / dx, nx, yz};
+    Axis y{fmaf(shift, ry, source[1]) / dy, ry / dy, ny, nz};
+    Axis z{fmaf(shift, rz, source[2]) / dz, rz / dz, nz, 1};
+    const long long volume_offset = (frame / views) * nx * yz;
+    integrate_joseph<Adjoint>(
+        input, output, index, volume_offset, x, y, z, -shift, fmaf(scale, norm, -shift), 1.f);
+}
+
+template <bool Adjoint, bool CropDetectorV = false>
 TACTOMO_DEVICE void fdk_voxel(
     const float* input, float* output, long long index,
     const float* cosine, const float* sine, int views, int nu, int nv,
     int nx, int ny, int nz, float inv_du, float inv_dv, float u_center, float v_center,
     float source, float sdd, float dx, float dy, float dz,
     float first_weight, float inner_weight, float last_weight,
-    int z_start, int total_z, bool accumulate)
+    int z_start, int total_z, bool accumulate, int v_start = 0, int cropped_nv = 0)
 {
     const long long yz = static_cast<long long>(ny) * nz;
     const long long xyz = nx * yz;
     const long long local = index % xyz;
     const long long batch = index / xyz;
-    const long long pixels = static_cast<long long>(nu) * nv;
+    const int stored_nv = CropDetectorV ? cropped_nv : nv;
+    const long long pixels = static_cast<long long>(nu) * stored_nv;
     const float x = (float(local / yz) - .5f * (nx - 1)) * dx;
     const float y = (float(local / nz % ny) - .5f * (ny - 1)) * dy;
     const float z = (float(local % nz + z_start) - .5f * (total_z - 1)) * dz;
@@ -193,16 +269,23 @@ TACTOMO_DEVICE void fdk_voxel(
             continue;
 
         const Interpolation iu = neighbors(u, nu);
-        const Interpolation iv = neighbors(v, nv);
+        Interpolation iv = neighbors(v, nv);
+        if (CropDetectorV) {
+            // Keep the interpolation fractions in original detector coordinates.
+            iv.lower -= v_start;
+            iv.upper -= v_start;
+            if (iv.lower < 0 || iv.upper >= stored_nv)
+                continue;
+        }
         const float angular_weight =
             angle == 0 ? first_weight : (angle == views - 1 ? last_weight : inner_weight);
         const float distance_weight = source * inv_axial;
         const float weight = angular_weight * distance_weight * distance_weight;
         const long long offset = (batch * views + angle) * pixels;
         if (Adjoint) {
-            scatter_bilinear(output + offset, nv, 1, iu, iv, weight * voxel_value);
+            scatter_bilinear(output + offset, stored_nv, 1, iu, iv, weight * voxel_value);
         } else {
-            sum = fmaf(weight, gather_bilinear(input + offset, nv, 1, iu, iv), sum);
+            sum = fmaf(weight, gather_bilinear(input + offset, stored_nv, 1, iu, iv), sum);
         }
     }
     if (!Adjoint)
@@ -234,6 +317,44 @@ extern "C" TACTOMO_GLOBAL void cone_project_transpose(
     TACTOMO_LOOP(index, count) {
         trace_ray<true>(projections, volume, index, cosine, sine, views, nu, nv,
                        nx, ny, nz, du, dv, u0, v0, source, detector, dx, dy, dz);
+    }
+}
+
+extern "C" TACTOMO_GLOBAL void cone_focal_rays(
+    const float* input, float* output, const float* cosine, const float* sine,
+    int batch, int views, int nu, int nv, int nx, int ny, int nz,
+    float du, float dv, float u0, float v0, float source, float detector,
+    float dx, float dy, float dz, float focus_u, float focus_v, float focus_radial,
+    int transpose)
+{
+    const long long count = static_cast<long long>(batch) * views * nu * nv;
+    TACTOMO_LOOP(index, count) {
+        if (transpose) {
+            trace_ray<true, true>(input, output, index, cosine, sine, views, nu, nv,
+                                  nx, ny, nz, du, dv, u0, v0, source, detector,
+                                  dx, dy, dz, focus_u, focus_v, focus_radial);
+        } else {
+            trace_ray<false, true>(input, output, index, cosine, sine, views, nu, nv,
+                                   nx, ny, nz, du, dv, u0, v0, source, detector,
+                                   dx, dy, dz, focus_u, focus_v, focus_radial);
+        }
+    }
+}
+
+extern "C" TACTOMO_GLOBAL void cone_calibrated_rays(
+    const float* input, float* output, const float* positions, const float* detector_steps,
+    int batch, int views, int nu, int nv, int nx, int ny, int nz,
+    float dx, float dy, float dz, int transpose)
+{
+    const long long count = static_cast<long long>(batch) * views * nu * nv;
+    TACTOMO_LOOP(index, count) {
+        if (transpose) {
+            trace_calibrated_ray<true>(
+                input, output, index, positions, detector_steps, views, nu, nv, nx, ny, nz, dx, dy, dz);
+        } else {
+            trace_calibrated_ray<false>(
+                input, output, index, positions, detector_steps, views, nu, nv, nx, ny, nz, dx, dy, dz);
+        }
     }
 }
 
@@ -292,5 +413,21 @@ extern "C" TACTOMO_GLOBAL void cone_fdk_slab_transpose(
         fdk_voxel<true>(volume, projections, index, cosine, sine, views, nu, nv, nx, ny, nz,
                         inv_du, inv_dv, u_center, v_center, source, sdd, dx, dy, dz,
                         first_weight, inner_weight, last_weight, z_start, total_z, false);
+    }
+}
+
+extern "C" TACTOMO_GLOBAL void cone_fdk_cropped_slab(
+    const float* projections, float* volume, const float* cosine, const float* sine,
+    int batch, int views, int nu, int nv, int nx, int ny, int nz,
+    float inv_du, float inv_dv, float u_center, float v_center, float source, float sdd,
+    float dx, float dy, float dz, float first_weight, float inner_weight, float last_weight,
+    int z_start, int total_z, int accumulate, int v_start, int cropped_nv)
+{
+    const long long count = static_cast<long long>(batch) * nx * ny * nz;
+    TACTOMO_LOOP(index, count) {
+        fdk_voxel<false, true>(projections, volume, index, cosine, sine, views, nu, nv, nx, ny, nz,
+                               inv_du, inv_dv, u_center, v_center, source, sdd, dx, dy, dz,
+                               first_weight, inner_weight, last_weight, z_start, total_z,
+                               accumulate != 0, v_start, cropped_nv);
     }
 }
