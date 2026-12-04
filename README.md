@@ -9,13 +9,13 @@ TacTomo is a PyTorch library for imaging simulation and reconstruction across CT
 Use Python 3.10+ and install a PyTorch 2.4+ build for your device. Install the release wheel directly from GitHub.
 
 ```bash
-python -m pip install https://github.com/LFY1998/TacTomo/releases/download/v0.1.0/tactomo-0.1.0-py3-none-any.whl
+python -m pip install https://github.com/LFY1998/TacTomo/releases/download/v0.2.0/tactomo-0.2.0-py3-none-any.whl
 ```
 
 For CUDA 12, install the wheel with the `cuda12` extra. Use `cuda13` for a CUDA 13 environment.
 
 ```bash
-python -m pip install 'tactomo[cuda12] @ https://github.com/LFY1998/TacTomo/releases/download/v0.1.0/tactomo-0.1.0-py3-none-any.whl'
+python -m pip install 'tactomo[cuda12] @ https://github.com/LFY1998/TacTomo/releases/download/v0.2.0/tactomo-0.2.0-py3-none-any.whl'
 ```
 
 Native CT operators compile on first use. CPU CT requires a C++17 compiler on Linux or macOS. CUDA CT requires NVRTC and the matching CUDA runtime and headers. [Build and install guide](docs/PACKAGING.md)
@@ -72,11 +72,11 @@ Measured-data validation includes 2DeteCT raw CT data, Bonn spiral MRI, and PICM
 ## CT with scanner calibration
 
 - Import **per-view ray vectors** for all three CT geometries, or projection matrices for fan beam and cone beam. OS-SART uses the calibrated projector and its matched adjoint. FBP and FDK use supported parameterized scan geometries. [Geometry and coordinate conventions](docs/API_REFERENCE.md)
-- Reconstruct **multi-turn helical CT** with 3D OS-SART from an ideal trajectory or measured per-view poses. This feature is available from a development checkout. [Helical CT example](docs/QUICKSTART.md#螺旋-ct-重建)
+- Reconstruct **multi-turn helical CT** with 3D OS-SART from an ideal trajectory or measured per-view poses. [Helical CT example](docs/QUICKSTART.md#螺旋-ct-重建)
 - Simulate **polyenergetic transmission**, filtration, focal-spot blur, scatter, photon-counting or energy-integrating detector response, and noise. Calibrate raw readings for material decomposition or fit them directly with a joint material model. [Spectral CT guide](docs/CT_PHYSICS.md)
 - Stream **views and volume slabs** for large cone-beam FDK reconstructions. Choose CPU output to reduce GPU memory use. [FDK memory and device settings](docs/API_REFERENCE.md#大体积-fdk) · [Accuracy and performance](docs/DEVELOPMENT_GUIDE.md)
 
-`ExecutionConfig` selects the compute device, output type, and gradient mode for supported paths. The development checkout provides modality-specific measurement preparation under `tactomo.<modality>.tools`. Shared visualization and metrics live in `tactomo.tools`. [Architecture](docs/ARCHITECTURE.md) · [Imaging tools](docs/TOOLS.md)
+`ExecutionConfig` selects the compute device, output type, and gradient mode for supported paths. Modality-specific measurement preparation is available under `tactomo.<modality>.tools`. Shared visualization and metrics live in `tactomo.tools`. [Architecture](docs/ARCHITECTURE.md) · [Imaging tools](docs/TOOLS.md)
 
 ## Development
 

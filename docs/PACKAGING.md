@@ -10,7 +10,7 @@ CT CPU 路径在 Linux 或 macOS 上使用本地 C++17 编译器。默认命令�
 
 ## 安装发布版
 
-从 [GitHub Releases](https://github.com/LFY1998/TacTomo/releases) 下载 wheel 和 `SHA256SUMS`。验证所下载文件的 SHA-256 后，用 `python -m pip install ./tactomo-0.1.0-py3-none-any.whl` 安装 v0.1.0。需要 CT CUDA 时，将本地 wheel 路径加上对应 extra，例如 `python -m pip install './tactomo-0.1.0-py3-none-any.whl[cuda12]'`。
+从 [GitHub Releases](https://github.com/LFY1998/TacTomo/releases) 下载 wheel 和 `SHA256SUMS`。验证所下载文件的 SHA-256 后，用 `python -m pip install ./tactomo-0.2.0-py3-none-any.whl` 安装 v0.2.0。需要 CT CUDA 时，将本地 wheel 路径加上对应 extra，例如 `python -m pip install './tactomo-0.2.0-py3-none-any.whl[cuda12]'`。
 
 ## 构建
 

@@ -54,7 +54,7 @@ reconstruction = sim.reconstruct(sim.project(volume))
 
 ## 螺旋 CT 重建
 
-用开发版源码安装后，可通过 `ConeBeamGeometry.from_helix()` 定义理想平板螺旋轨迹。下例以每圈 7 mm 的轴向进给采集四圈。投影布局是 `(视角, U, V)`，单体积布局是 `XYZ`。重建采用三维 OS-SART。
+从 v0.2.0 起，可通过 `ConeBeamGeometry.from_helix()` 定义理想平板螺旋轨迹。下例以每圈 7 mm 的轴向进给采集四圈。投影布局是 `(视角, U, V)`，单体积布局是 `XYZ`。重建采用三维 OS-SART。
 
 ```python
 import math
@@ -172,4 +172,4 @@ image = scanner.reconstruct(line_integrals)
 
 ## 投影转换
 
-开发版的 `tactomo.ct.tools` 提供扇束与平行束线积分重排、共面锥束的扇束切片提取，以及基于三维重建的圆轨道、螺旋和指定轴向切片再投影。[转换条件、覆盖掩膜与示例](TOOLS.md#ct-投影转换)
+`tactomo.ct.tools` 提供扇束与平行束线积分重排、共面锥束的扇束切片提取，以及基于三维重建的圆轨道、螺旋和指定轴向切片再投影。[转换条件、覆盖掩膜与示例](TOOLS.md#ct-投影转换)

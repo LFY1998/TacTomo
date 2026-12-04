@@ -9,13 +9,13 @@ TacTomo 是面向 PyTorch 的成像仿真与重建库，涵盖 CT、MRI、SPECT�
 使用 Python 3.10 或更新版本，先安装与设备匹配的 PyTorch 2.4 或更新版本，再从 GitHub 安装发布的 wheel。
 
 ```bash
-python -m pip install https://github.com/LFY1998/TacTomo/releases/download/v0.1.0/tactomo-0.1.0-py3-none-any.whl
+python -m pip install https://github.com/LFY1998/TacTomo/releases/download/v0.2.0/tactomo-0.2.0-py3-none-any.whl
 ```
 
 CUDA 12 环境安装时选择 `cuda12`。CUDA 13 环境使用 `cuda13`。
 
 ```bash
-python -m pip install 'tactomo[cuda12] @ https://github.com/LFY1998/TacTomo/releases/download/v0.1.0/tactomo-0.1.0-py3-none-any.whl'
+python -m pip install 'tactomo[cuda12] @ https://github.com/LFY1998/TacTomo/releases/download/v0.2.0/tactomo-0.2.0-py3-none-any.whl'
 ```
 
 原生 CT 算子在首次使用时编译。Linux 和 macOS 上的 CPU CT 需要 C++17 编译器。CUDA CT 需要 NVRTC 以及匹配的 CUDA 运行库和头文件。[安装与构建说明](docs/PACKAGING.md)
@@ -72,11 +72,11 @@ print(tuple(sinogram.shape), tuple(reconstruction.shape))  # (120, 128) (64, 64)
 ## CT 设备几何与物理
 
 - 三种 CT 几何都能导入**逐视角射线向量**，扇束和锥束也可导入投影矩阵。OS-SART 使用标定后的投影与匹配伴随。FBP 和 FDK 使用相应的参数化扫描几何。[几何与坐标约定](docs/API_REFERENCE.md)
-- 开发版支持**多圈螺旋 CT**。三维 OS-SART 可直接使用理想螺旋轨迹或实测逐视角几何。[螺旋重建示例](docs/QUICKSTART.md#螺旋-ct-重建)
+- **多圈螺旋 CT** 的三维 OS-SART 可直接使用理想螺旋轨迹或实测逐视角几何。[螺旋重建示例](docs/QUICKSTART.md#螺旋-ct-重建)
 - 可模拟**多色透射**、滤过、有限焦点、散射、光子计数或能量积分探测器响应及噪声。支持校正原始读数后分解材料，也支持直接拟合原始读数进行联合材料重建。[多色 CT 指南](docs/CT_PHYSICS.md)
 - 大体积锥束 FDK 可按**视角和体积切片**分块计算，并可将重建输出放在 CPU 以降低 GPU 显存占用。[FDK 显存与设备配置](docs/API_REFERENCE.md#大体积-fdk) · [精度与性能](docs/DEVELOPMENT_GUIDE.md)
 
-`ExecutionConfig` 为支持的算子选择设备、输出类型和梯度模式。开发版将各模态的测量预处理放在 `tactomo.<modality>.tools`，公共可视化与指标放在 `tactomo.tools`。[架构](docs/ARCHITECTURE.md) · [成像实用工具](docs/TOOLS.md)
+`ExecutionConfig` 为支持的算子选择设备、输出类型和梯度模式。各模态的测量预处理位于 `tactomo.<modality>.tools`，公共可视化与指标位于 `tactomo.tools`。[架构](docs/ARCHITECTURE.md) · [成像实用工具](docs/TOOLS.md)
 
 ## 开发与迁移
 
