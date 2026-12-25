@@ -2,7 +2,7 @@
 
 | 模块 | 工具 | 用途 |
 | --- | --- | --- |
-| `tactomo.ct.tools` | `fan_to_parallel`、`parallel_to_fan`、`PlanarRebinPlan`、`cone_to_fan_slice`、`reproject` | 重排二维投影、复用重排计划、提取共面探测器行、在另一采集几何上生成投影 |
+| `tactomo.ct.tools` | `fan_to_parallel`、`parallel_to_fan`、`PlanarRebinPlan`、`cone_to_fan_slice`、`helical_to_fan_slice`、`helical_to_parallel_slice`、`reproject` | 重排二维和螺旋投影、复用二维重排计划、提取共面探测器行、在另一采集几何上生成投影 |
 | `tactomo.ct.tools` | `simulate_metal_artifacts`、`simulate_low_dose` | 生成配对的金属伪影数据、在投影域仿真低剂量噪声 |
 | `tactomo.mri.tools` | `trajectory_to_cycles_per_pixel`、`extract_cartesian_acs`、`estimate_density_compensation` | 转换设备轨迹的坐标顺序和单位，截取中心 ACS，估计非笛卡尔密度权重 |
 | `tactomo.spect.tools` | `triple_energy_window_scatter` | 用两侧能窗估计光峰窗散射计数及泊松方差 |
@@ -19,6 +19,8 @@
 | 平板扇束 → 平行束 | `fan_to_parallel(data, fan, parallel)` | 参数化二维几何，同一世界坐标系与长度单位，输入为 `(..., A, U)` 线积分 |
 | 平行束 → 平板扇束 | `parallel_to_fan(data, parallel, fan)` | 同上 |
 | 共面锥束 → 单层扇束 | `cone_to_fan_slice(data, cone)` | `(..., A, U, V)` 线积分。所有源共处一个 XY 平面，U 方向平行于该面，X/Y 体素间距相等 |
+| 螺旋锥束 → 单层扇束 | `helical_to_fan_slice(data, cone, fan, z=z_mm)` | 在投影域重排 `(..., A, U, V)` 线积分，输出目标扇束的 `(..., A, U)` |
+| 螺旋锥束 → 单层平行束 | `helical_to_parallel_slice(data, cone, parallel, z=z_mm)` | 直接重排到目标平行束射线，输出 `(..., A, U)` |
 | 圆轨道锥束 ↔ 螺旋锥束 | `reproject(data, source_scanner, target_scanner)` | 两个 `CTSimulator` 使用相同体积网格、物理单位和布局。先按源配置重建，再对目标几何投影 |
 | 锥束或螺旋 → 单层扇束或平行束 | `reproject(data, source_scanner, target_scanner, axial_slice=z)` | 先完成三维重建，再取零基 Z 索引上的切片投影。二维目标与切片的物理网格及批次、通道布局一致 |
 
@@ -45,6 +47,33 @@ synthetic_helix = reproject(circular_data, circular_scanner, helical_scanner)
 synthetic_circular = reproject(helical_data, helical_scanner, circular_scanner)
 synthetic_parallel_slice = reproject(helical_data, helical_scanner, parallel_scanner, axial_slice=8)
 ```
+
+### 螺旋投影域重排
+
+`z` 是扫描世界坐标中的物理高度，单位取自几何。输入使用校正后的线积分。源支持 `ConeBeamGeometry.from_helix()`，也支持满足同一几何条件的 `from_vectors()` 标定结果。源位置的 XY 投影须落在同一圆上，旋转和 Z 位移按采集顺序单调推进，相邻视角的间隔须小于 180°，面板 U 水平、V 竖直。支持探测器偏移、反向采集以及非均匀视角。二维目标使用其世界坐标中的实际射线，源与目标几何使用同一坐标系及长度单位。
+
+默认 `method="180li"` 同时使用同向和共轭射线，`method="360li"` 使用同向射线。多排面板还利用探测器行来夹住目标 Z。重排在射线与旋转轴最近的横向位置计算有效高度，并用锥角余弦换算横向路径长度。平行束入口直接匹配目标平行射线，避免再经过一次扇束插值。精度受锥角、每圈轴向进给、视角采样及物体轴向变化影响。源与目标扇束的源到面板线段应覆盖成像物体。 [多排 CT 螺旋插值](https://pubmed.ncbi.nlm.nih.gov/15833981/)
+
+`method="cone-linear"` 先把候选射线移到目标 Z，再在零有符号锥斜率两侧做线性插值，抵消一阶倾斜误差。两侧覆盖不足时，该射线使用 `180li`。
+
+`method="cone-consistency"` 进一步处理只有单侧锥斜率的射线。它用邻近两个轴位的辅助正弦图估计一阶锥角误差。校正依赖完整的积分路径和至少一侧近空气边界，截断或缺测导致条件不足时保留 `cone-linear` 的结果。相邻轴位的差分会受噪声和物体沿 Z 的急剧变化影响。两种方法都返回原始的几何覆盖掩膜。 [投影一致性原理](https://pmc.ncbi.nlm.nih.gov/articles/PMC2886312/)
+
+```python
+from tactomo.ct.tools import helical_to_fan_slice, helical_to_parallel_slice
+
+z_mm = 12.5  # 仅当几何的 unit="mm" 时用毫米
+fan_sinogram, fan_covered = helical_to_fan_slice(
+    line_integrals, helical_geometry, fan_geometry,
+    z=z_mm, method="cone-linear", fill_value=float("nan"), return_mask=True,
+)
+parallel_sinogram, parallel_covered = helical_to_parallel_slice(
+    line_integrals, helical_geometry, parallel_geometry,
+    z=z_mm, method="cone-consistency", fill_value=float("nan"),
+    return_mask=True, ray_chunk_size=32768,
+)
+```
+
+覆盖不足的射线默认报错，提供 `fill_value` 时可用 `return_mask=True` 识别缺测位置。掩膜表示几何覆盖。NumPy 输入走 CPU，Torch 张量按其设备执行，在 CUDA 上执行重排计算并保留对输入线积分的梯度。`ray_chunk_size` 控制单批目标射线数，可降低临时显存占用。 [可复现的速度和精度对比](../benchmark_results/helical_rebin_report.md)
 
 ## CT 金属伪影和低剂量噪声
 
