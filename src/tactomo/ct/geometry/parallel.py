@@ -126,10 +126,11 @@ class ParallelBeamGeometry(CTGeometry):
 
     def get_compatible_methods(self) -> List[ReconstructionMethod]:
         if self.is_calibrated:
-            return [ReconstructionMethod.SART]
+            return [ReconstructionMethod.SART, ReconstructionMethod.CGLS]
         return [
             ReconstructionMethod.FBP,
             ReconstructionMethod.SART,
+            ReconstructionMethod.CGLS,
         ]
 
     @property

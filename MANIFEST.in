@@ -4,10 +4,12 @@ include pyproject.toml
 include benchmark_results/benchmark_fdk_scale.py benchmark_results/compare_backends.py
 include benchmark_results/compare_fdk_astra.py benchmark_results/native_cuda.md
 include benchmark_results/validate_calibrated_cone.py benchmark_results/validate_calibrated_planar.py
+include benchmark_results/benchmark_ct_rebin.py
 include benchmark_results/compare_ossart.py
 include benchmark_results/benchmark_mri_noncartesian.py benchmark_results/benchmark_spectral_ct.py
 include benchmark_results/benchmark_mri_cg_sense.py benchmark_results/validate_mri_rrsg.py
 include benchmark_results/validate_mri_bonn_spiral.py
+include benchmark_results/validate_mri_bonn_density.py
 include benchmark_results/benchmark_other_modalities.py
 include benchmark_results/benchmark_oct_calibrated_fft.py
 include benchmark_results/validate_oct_thorlabs.py benchmark_results/validate_oct_uribe_mirror.py
@@ -25,6 +27,7 @@ include benchmark_results/validate_adaptive_scatter.py
 include benchmark_results/extract_dtu_pcct.py benchmark_results/validate_dtu_pcct.py
 include benchmark_results/validate_dtu_detector_noise.py benchmark_results/compare_dtu_astra.py
 include benchmark_results/validate_2detect_raw.py benchmark_results/benchmark_ct_count_covariance.py
+include benchmark_results/validate_2detect_masked_cgls.py
 include benchmark_results/validate_2detect_beam_hardening.py
 include benchmark_results/train_ossart_2detect.py
 include benchmark_results/validate_walnut_transmission.py
@@ -59,9 +62,13 @@ include docs/assets/tactomo-gallery.png
 include examples/multimodal_phantoms.py examples/spectral_ct_physics.py
 include examples/ct_focal_training.py
 include examples/helical_ct.py
+include examples/masked_ct_rebin.py
+include examples/ct_artifact_simulation.py examples/data/tungsten_120kvp_rqr9.json
+include examples/ct_continuous_field.py
 recursive-include src/tactomo/ct/kernels *.cu *.h
 recursive-include src/tactomo/oct *.cu
 recursive-include src/tactomo/ultrasound *.cu
+recursive-include tests *.py
 
 prune unit_test
 

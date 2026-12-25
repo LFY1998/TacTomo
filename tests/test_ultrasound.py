@@ -91,8 +91,8 @@ def test_forward_and_matched_adjoint_against_independent_rf_reference(device):
     pulse_start = -0.38e-6
     model = PulseEchoUltrasound(
         geometry, pulse, pulse_start=pulse_start,
-        execution=ExecutionConfig(device="cpu", differentiable=True),
-    ).to(device)
+        execution=ExecutionConfig(device=device, differentiable=True),
+    )
     assert isinstance(model, LinearImagingSystem)
     assert model.measurement_layout == "BCTRS"
     reference = _reference_matrix(geometry, pulse, pulse_start).to(device)

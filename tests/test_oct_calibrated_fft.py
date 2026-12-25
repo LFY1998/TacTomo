@@ -263,7 +263,7 @@ def _mirror_fixture():
 
 
 @pytest.mark.parametrize("sides, descending", [((1, 1), False), ((1, -1), False), ((1, -1), True)])
-def test_mirror_fit_separates_k_chirp_and_dispersion_on_independent_depth(sides, descending):
+def test_mirror_fit_separates_k_chirp_and_dispersion_on_independent_depth(sides, descending, device):
     from tactomo.oct import fit_mirror_calibration
 
     wave, optical, dispersion, background, envelope = _mirror_fixture()
@@ -279,8 +279,11 @@ def test_mirror_fit_separates_k_chirp_and_dispersion_on_independent_depth(sides,
     _, second = frame(192.6, sides[1], -1.11)
     order = slice(None, None, -1) if descending else slice(None)
     bounds = tuple(wave[order][[0, -1]])
+    measured = np.stack((first[order], second[order]))
+    if device.type == "cuda":
+        measured = torch.tensor(measured, device=device)
     calibration = fit_mirror_calibration(
-        np.stack((first[order], second[order])), wavenumber_bounds=bounds, background=background[order],
+        measured, wavenumber_bounds=bounds, background=background[order],
         mirror_sides=sides, refractive_index=index, wavenumber_degree=3, dispersion_degree=4, edge_fraction=0.12,
     )
     calibrated_wave = np.asarray(calibration.wavenumbers)[order]
@@ -295,7 +298,7 @@ def test_mirror_fit_separates_k_chirp_and_dispersion_on_independent_depth(sides,
 
     true_depth, heldout = frame(156.4, 1, -0.39)
     fft_size = 4096
-    execution = ExecutionConfig(device="cpu")
+    execution = ExecutionConfig(device=device)
     system = OCTFFTReconstructor(calibration, fft_size=fft_size, layout="Z", execution=execution)
     uniform = OCTCalibration(np.linspace(*bounds, len(wave)), background=background[order], refractive_index=index)
     baseline = OCTFFTReconstructor(uniform, fft_size=fft_size, layout="Z", execution=execution)
@@ -306,6 +309,34 @@ def test_mirror_fit_separates_k_chirp_and_dispersion_on_independent_depth(sides,
     gauge_shifted_depth = true_depth + gauge[1] / (index * bandwidth)
     assert abs(system.depths_mm[peak] - gauge_shifted_depth) <= 2 * resolution
     assert estimate[peak] > 1.4 * baseline(heldout[order]).abs().max()
+
+
+def test_mirror_fit_runs_fft_and_linear_algebra_on_the_requested_device(device, monkeypatch):
+    from tactomo.oct import fit_mirror_calibration
+
+    wave, _, dispersion, background, envelope = _mirror_fixture()
+    carrier = 2 * np.pi * np.array([72.2, 192.6])[:, None] * (wave - wave[0]) / (wave[-1] - wave[0])
+    interferograms = background + envelope * np.cos(carrier + dispersion)
+    options = dict(wavenumber_bounds=(wave[0], wave[-1]), background=background)
+    expected = fit_mirror_calibration(interferograms, **options)
+
+    calls = set()
+
+    def check_device(operation, name):
+        def checked(data, *args, **kwargs):
+            assert data.device.type == device.type
+            calls.add(name)
+            return operation(data, *args, **kwargs)
+        return checked
+
+    monkeypatch.setattr(torch.fft, "fft", check_device(torch.fft.fft, "fft"))
+    monkeypatch.setattr(torch.linalg, "svd", check_device(torch.linalg.svd, "svd"))
+    monkeypatch.setattr(torch.linalg, "pinv", check_device(torch.linalg.pinv, "pinv"))
+    actual = fit_mirror_calibration(interferograms, **options, device=device)
+    assert calls == {"fft", "svd", "pinv"}
+    assert actual.background == expected.background
+    np.testing.assert_allclose(actual.wavenumbers, expected.wavenumbers, rtol=0, atol=1e-8)
+    np.testing.assert_allclose(actual.dispersion_phase_rad, expected.dispersion_phase_rad, rtol=0, atol=1e-8)
 
 
 def test_mirror_fit_rejects_duplicate_carriers():

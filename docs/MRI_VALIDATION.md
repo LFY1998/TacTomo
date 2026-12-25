@@ -43,6 +43,19 @@ python benchmark_results/validate_mri_bonn_spiral.py /tmp/tactomo-bonn --downloa
     --device cuda --figure /tmp/bonn.png
 ```
 
+### Bonn 螺旋的密度补偿
+
+使用上述 GIRF 轨迹和同一 ACS 标定的 8 个虚拟线圈。12 个螺旋臂用于 NUFFT 伴随，另外 3 臂用于留出评估。密度加权用输入的 12 臂估计 10 轮。预测留出复数信号用一个仅从输入臂拟合的全局复尺度。BART 参考图仍使用完整采集。[可复现脚本](../benchmark_results/validate_mri_bonn_density.py)
+
+| NUFFT 伴随 | BART 幅度图相对 L2 | 留出复 k 空间相对 L2 |
+| --- | ---: | ---: |
+| 均匀权重 | 40.16% | 61.62% |
+| 密度补偿 | 24.19% | 30.55% |
+
+```bash
+python benchmark_results/validate_mri_bonn_density.py /tmp/tactomo-bonn --download --device cpu
+```
+
 ## 实测 k 空间上的 PyTorch 训练
 
 同一原始采集按零基径向线索引模 4 切分。余数 0 和 2 用于线圈标定、压缩和 CG 数据一致性，余数 1 用于优化损失，余数 3 用于留出评估。用 `Conv2d` 生成复图像先验，经过 24 次 CG-SENSE 后将输出重新编码到监督角度。160² 网格和 8 个虚拟线圈的 L40 实验中，14 步 Adam 更新将监督 NMSE 从 **0.1835 降到 0.1671**，留出 NMSE 从 **0.1823 降到 0.1662**。这是单次扫描内的留出测量验证。[可复现的训练流程](../benchmark_results/benchmark_mri_cg_sense.py)

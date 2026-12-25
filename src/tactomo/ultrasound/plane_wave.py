@@ -81,9 +81,9 @@ class PlaneWaveUltrasound(LinearImagingSystem[TensorType, TensorType]):
         self._geometry = geometry
         self._layout = layout
         self._execution = execution
-        self._pulse = fixed_pulse(pulse)
         self._pulse_start = _finite("pulse_start", pulse_start)
         device = execution.resolve_device()
+        self._pulse = fixed_pulse(pulse, device)
         self.register_buffer("_placement", torch.empty(0, dtype=torch.bool, device=device), persistent=False)
         self._place_operators()
 
@@ -117,6 +117,7 @@ class PlaneWaveUltrasound(LinearImagingSystem[TensorType, TensorType]):
 
     def _place_operators(self):
         self.execution.resolve_device()
+        self._pulse = self._pulse.to(self.device)
         self._coordinates = PlaneWaveCoordinates(self.geometry, self.device)
         self._operator = _PlaneWaveRF(self._coordinates, self._pulse, self._pulse_start)
         self._energy = None
@@ -134,7 +135,7 @@ class PlaneWaveUltrasound(LinearImagingSystem[TensorType, TensorType]):
     def _response_energy(self):
         energy = self._energy
         if energy is None:
-            coefficients = pulse_energy_coefficients(self._pulse, self.geometry.n_samples, self.device)
+            coefficients = pulse_energy_coefficients(self._pulse, self.geometry.n_samples)
             full_precision = self._operator.delay.echo_energy(coefficients)
             energy = full_precision.float()
             # The scalar range check also waits for conversion before caching.

@@ -25,7 +25,7 @@ def test_planar_circular_vectors_follow_native_world_coordinates(beam):
     )
     assert measured.n_views == 2
     assert measured.detector_spacing == pytest.approx(ideal.detector_spacing)
-    assert measured.get_compatible_methods() == [ReconstructionMethod.SART]
+    assert measured.get_compatible_methods() == [ReconstructionMethod.SART, ReconstructionMethod.CGLS]
     assert measured.is_calibrated
     assert not ideal.is_calibrated
     with pytest.raises(ValueError):

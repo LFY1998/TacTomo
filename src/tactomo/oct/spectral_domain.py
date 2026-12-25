@@ -6,7 +6,6 @@ from dataclasses import replace
 from numbers import Complex
 from typing import Literal, NamedTuple, Sequence
 
-import numpy as np
 import torch
 
 from ..core import ExecutionConfig, LinearImagingSystem, TensorType
@@ -21,11 +20,11 @@ def _dense_tensor(value, name):
     return tensor
 
 
-def _spectral_field(values, spectral_size, name):
+def _spectral_field(values, spectral_size, name, *, device):
     if isinstance(values, Complex):
-        field = torch.full((spectral_size,), complex(values), dtype=torch.complex128, device="cpu")
+        field = torch.full((spectral_size,), complex(values), dtype=torch.complex128, device=device)
     else:
-        field = _dense_tensor(values, name).detach().to(device="cpu", dtype=torch.complex128)
+        field = _dense_tensor(values, name).detach().to(device=device, dtype=torch.complex128)
         if field.ndim == 0:
             field = field.expand(spectral_size)
         elif tuple(field.shape) != (spectral_size,):
@@ -40,8 +39,8 @@ def _power(field):
     return field.real.square() + field.imag.square()
 
 
-def _amplitude_spectrum(values, spectral_size, name):
-    field = _spectral_field(values, spectral_size, name)
+def _amplitude_spectrum(values, spectral_size, name, *, device):
+    field = _spectral_field(values, spectral_size, name, device=device)
     if not bool(((field.imag == 0) & (field.real >= 0)).all()):
         raise ValueError(f"{name} must contain real, nonnegative amplitudes.")
     return field.real
@@ -91,18 +90,17 @@ class SpectralDomainOCT(LinearImagingSystem[TensorType, TensorType]):
         self._geometry, self._layout, self._execution = geometry, layout, execution
         device = execution.resolve_device()
         self.register_buffer("_placement", torch.empty(0, device=device, dtype=torch.bool), persistent=False)
-        round_trip_wavenumbers = (2 * geometry.refractive_index) * np.asarray(geometry.wavenumbers)
-        phase = np.multiply.outer(round_trip_wavenumbers, geometry.depths)
-        basis = torch.from_numpy(np.exp(1j * phase))
-        reference = _spectral_field(reference, geometry.n_wavenumbers, "Reference field")
-        transfer = _spectral_field(sample_transfer, geometry.n_wavenumbers, "Sample transfer")
+        wavenumbers = torch.tensor(geometry.wavenumbers, dtype=torch.float64, device=device)
+        depths = torch.tensor(geometry.depths, dtype=torch.float64, device=device)
+        round_trip = 2 * geometry.refractive_index * wavenumbers
+        basis = torch.polar(wavenumbers.new_ones(()), round_trip[:, None] * depths)
+        reference = _spectral_field(reference, geometry.n_wavenumbers, "Reference field", device=device)
+        transfer = _spectral_field(sample_transfer, geometry.n_wavenumbers, "Sample transfer", device=device)
         basis.mul_(transfer[:, None])
         # Preserve complex constants when the surrounding module moves devices
         # or requests an unrelated real parameter dtype.
-        self._basis = tuple(basis.to(device=device, dtype=dtype) for dtype in (torch.complex64, torch.complex128))
-        self._reference = tuple(
-            reference.to(device=device, dtype=dtype) for dtype in (torch.complex64, torch.complex128)
-        )
+        self._basis = basis.to(torch.complex64), basis
+        self._reference = reference.to(torch.complex64), reference
         self._background = None
         if background is not None:
             values = _spectral_vector("background", background, geometry.n_wavenumbers)
@@ -134,12 +132,16 @@ class SpectralDomainOCT(LinearImagingSystem[TensorType, TensorType]):
         if not isinstance(calibration, OCTCalibration):
             raise TypeError("calibration must be an OCTCalibration.")
         geometry = SpectralGeometry(calibration.wavenumbers, depths, refractive_index=calibration.refractive_index)
+        execution = ExecutionConfig() if execution is None else execution
+        if not isinstance(execution, ExecutionConfig):
+            raise TypeError("execution must be an ExecutionConfig.")
+        device = execution.resolve_device()
         count = geometry.n_wavenumbers
-        reference = _amplitude_spectrum(reference_amplitude, count, "Reference amplitude")
-        transfer = _amplitude_spectrum(sample_amplitude, count, "Sample amplitude")
+        reference = _amplitude_spectrum(reference_amplitude, count, "Reference amplitude", device=device)
+        transfer = _amplitude_spectrum(sample_amplitude, count, "Sample amplitude", device=device)
         phase = calibration.dispersion_phase_rad
         if phase is not None:
-            transfer = torch.polar(transfer, torch.tensor(phase, dtype=torch.float64, device="cpu"))
+            transfer = torch.polar(transfer, transfer.new_tensor(phase))
         return cls(
             geometry,
             layout=layout,

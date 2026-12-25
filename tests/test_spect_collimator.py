@@ -191,6 +191,30 @@ def test_depth_dependent_response_has_a_matched_adjoint_under_autocast(device):
     torch.testing.assert_close(gradient, adjoint, atol=3e-6, rtol=3e-5)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
+def test_direct_cuda_calibration_matches_cpu_with_attenuation_and_depth_response():
+    geometry = ParallelHoleGeometry(
+        (9, 7), 13, 0.8, (0.0, 0.37, math.pi / 2, 2.7, 4.2), pixel_spacing=(0.9, 1.15),
+        detector_offset=(-0.5, 0.2, 0.6, -0.3, 1.1), orbit_radius_mm=(16, 19, 3, 17, 20), rays_per_bin=3,
+    )
+    pixels = math.prod(geometry.image_shape)
+    attenuation = torch.linspace(0, 0.25, steps=pixels).reshape(geometry.image_shape)
+    response = torch.tensor([0.15, 0.4, 0.45])
+    activity = torch.linspace(1 / pixels, 1, steps=pixels).reshape(geometry.image_shape)
+    probe = torch.linspace(-1, 1, steps=math.prod(geometry.measurement_shape)).reshape(geometry.measurement_shape)
+    options = dict(layout="HW", collimator=_collimator())
+    cpu = ParallelHoleSPECT(
+        geometry, **options, attenuation=attenuation, detector_response=response,
+        execution=ExecutionConfig(device="cpu"),
+    )
+    cuda = ParallelHoleSPECT(
+        geometry, **options, attenuation=attenuation.cuda(), detector_response=response.cuda(),
+        execution=ExecutionConfig(device="cuda"),
+    )
+    torch.testing.assert_close(cuda.simulate(activity.cuda()).cpu(), cpu.simulate(activity), rtol=2e-6, atol=5e-7)
+    torch.testing.assert_close(cuda.adjoint(probe.cuda()).cpu(), cpu.adjoint(probe), rtol=2e-6, atol=5e-7)
+
+
 @pytest.mark.parametrize("radius", [0.0, -2.0, math.inf, math.nan, True, (10.0,), (10.0, -0.5)])
 def test_rejects_invalid_orbit_radii(radius):
     with pytest.raises(ValueError, match="orbit_radius_mm"):

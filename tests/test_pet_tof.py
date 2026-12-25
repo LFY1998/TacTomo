@@ -111,9 +111,10 @@ def test_tof_forward_adjoint_and_autograd_match_independent_integrals(device):
     sensitivity = np.array([0.65, 1.1, 0.7, 0.0, 0.32, 1.0, 0.58])
     reference = _independent_tof_matrix(geometry, tof, attenuation=attenuation, sensitivity=sensitivity).to(device)
     model = RingPET(
-        geometry, tof=tof, attenuation=attenuation, sensitivity=sensitivity,
-        execution=ExecutionConfig(device="cpu", differentiable=True),
-    ).to(device)
+        geometry, tof=tof, attenuation=torch.as_tensor(attenuation, device=device),
+        sensitivity=torch.as_tensor(sensitivity, device=device),
+        execution=ExecutionConfig(device=device, differentiable=True),
+    )
     generator = torch.Generator(device=device).manual_seed(182)
     source = torch.randn((2, 3, 4, 3), generator=generator, device=device).transpose(-2, -1).requires_grad_()
     target = torch.randn((2, 3, 3, geometry.n_lors), generator=generator, device=device).transpose(-2, -1)

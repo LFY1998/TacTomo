@@ -116,6 +116,19 @@ reconstruction = mri.reconstruct(measurements, iterations=12, regularization=1e-
 
 两种后端都把轨迹和灵敏度图作为固定标定量。启用 `differentiable=True` 后可对输入图像、测量和 `prior_image` 求导。训练时可设置 `checkpoint_interval=4` 等选项，在反传时重新计算每组 CG 迭代，保存分段边界。该选项适用于普通 PyTorch eager 反传。省略时保留展开的迭代图。[实测留出与训练基准](MRI_VALIDATION.md)
 
+### 非笛卡尔密度补偿
+
+`estimate_density_compensation(trajectory, image_shape, iterations=10)` 使用现有 NUFFT 的 Kaiser–Bessel 插值与散射算子执行 Pipe–Menon 型迭代。输入与 `NonCartesianMRI` 相同，为 `(N,2)` 的 `(ky,kx)` cycles/pixel 坐标。输出为与样本一一对应的正权重张量，保留轨迹所在设备，权重和归一化为 `H * W`。固定轨迹的多次重建可复用权重。`workspace_bytes` 控制插值迭代的分块大小，固定插值表和网格另占内存。[Pipe 与 Menon](https://pubmed.ncbi.nlm.nih.gov/10025627/)
+
+```python
+from tactomo.mri.tools import estimate_density_compensation
+
+weights = estimate_density_compensation(trajectory, image_shape, iterations=10)
+preview = mri.adjoint(kspace * weights)
+```
+
+上例中的 `mri` 采用 `backend="nufft"`，`kspace` 的最后一轴按同一轨迹排序。也可把权重传给 `estimate_coil_sensitivities(..., sample_weights=weights)`。传给 `reconstruct(..., sample_weights=weights)` 时，权重进入 CG-SENSE 的数据拟合目标。独立采集之间比较时应记录所用轨迹、权重与正则化。[Bonn 实测对照](MRI_VALIDATION.md#bonn-螺旋的密度补偿)
+
 ### 从原始通道标定
 
 - `estimate_noise_covariance(noise, coil_axis=0)` 从噪声专用采集估计复协方差。其余轴作为快照轴，估计前减去各线圈均值。

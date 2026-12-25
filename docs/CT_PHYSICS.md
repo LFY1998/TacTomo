@@ -66,6 +66,8 @@ water_fraction = CTSimulator(geometry, execution=execution).reconstruct(water_mm
 
 [双曝光体模示例](../examples/spectral_ct_physics.py) 使用水和皮质骨衰减数据，从含散射、Poisson 噪声和电子读出噪声的原始计数重建材料分数。示例用仿真中已知的体模估计散射，便于量化散射校正对材料偏差的影响。[NIST 水衰减表](https://physics.nist.gov/PhysRefData/XrayMassCoef/ComTab/water.html) · [NIST 皮质骨衰减表](https://physics.nist.gov/PhysRefData/XrayMassCoef/ComTab/bone.html)
 
+配对金属伪影及投影域低剂量噪声可使用 [CT 仿真工具](TOOLS.md#ct-金属伪影和低剂量噪声)。
+
 ```bash
 python examples/spectral_ct_physics.py --device cuda --figure /tmp/tactomo-spectral-ct.png
 ```
@@ -123,7 +125,7 @@ scatter = RedistributionScatter(
 )
 ```
 
-示例的比例和宽度用于演示接口。实际参数依赖能量、几何和材料厚度，需要按目标设备或实验标定。`tactomo.ct.scatter_reference` 和 `tactomo.ct.scatter_transport` 提供均匀材料中的独立数值积分和 Monte Carlo 参照，可比较能窗计数、能量下移、几何接受度及不同碰撞阶数随厚度的变化。[Compton 散射验证](CT_SCATTER_VALIDATION.md)
+示例的比例和宽度用于演示接口。实际参数依赖能量、几何和材料厚度，需要按目标设备或实验标定。`tactomo.ct.scatter_reference` 和 `tactomo.ct.scatter_transport` 提供均匀材料中的独立数值积分和 Monte Carlo 参照，可用 `device="cuda"` 比较能窗计数、能量下移、几何接受度及不同碰撞阶数随厚度的变化。[Compton 散射验证](CT_SCATTER_VALIDATION.md)
 
 `AdaptiveScatter(primary_loss=(...), kernels=(...))` 支持按局部衰减选择散射核。每个标定点配置一个 `RedistributionScatter`。对每条射线和源能量，按 `1 - transmission` 在相邻标定点间线性混合光子贡献，再在探测器面板上卷积。超出标定范围时使用最接近的端点核。用于拟合的厚度可按对应材料的主射线透射换算为 `primary_loss`。空气间距改变时应单独验证散射核。[厚度相关散射核的实验方法](https://doi.org/10.1088/0031-9155/55/22/007) · [留出厚度和几何验证](CT_SCATTER_VALIDATION.md)
 

@@ -2,7 +2,6 @@
 
 import math
 
-import numpy as np
 import torch
 
 from .tof import _MM_PER_PS
@@ -13,15 +12,15 @@ _SQRT_TWO_PI = (2 * math.pi)**0.5
 _CANDIDATE_BATCH = 262144
 
 
-def spatial_timing(config, n_lors):
+def spatial_timing(config, n_lors, *, device):
     scale = _MM_PER_PS / 2
     offsets = config.timing_offset_ps
     if isinstance(offsets, tuple) and len(offsets) != n_lors:
         raise ValueError("timing_offset_ps must contain one offset per detector pair.")
-    edges = np.asarray(config.bin_edges_ps) * scale
-    if not np.all(np.diff(edges) > 0):
+    edges = torch.tensor(config.bin_edges_ps, dtype=torch.float64, device=device) * scale
+    if not bool((torch.diff(edges) > 0).all()):
         raise ValueError("TOF bin edges are too close to distinguish on the spatial timing axis.")
-    bias = np.broadcast_to(np.asarray(offsets) * scale, (n_lors,))
+    bias = (torch.tensor(offsets, dtype=torch.float64, device=device) * scale).expand(n_lors)
     return edges, config.coincidence_fwhm_ps * (scale / math.sqrt(8 * math.log(2))), bias
 
 
@@ -78,14 +77,14 @@ def timed_segments(center, length, edges, sigma):
     # Beyond 20 sigma the integrated tail cannot survive float32 storage
     # even when multiplied by the largest representable count weight.
     reach = 20 * sigma
-    starts = (np.searchsorted(edges, center - length / 2 - reach, side="right") - 1).clip(0, bins)
-    stops = np.searchsorted(edges, center + length / 2 + reach, side="left").clip(0, bins)
+    starts = (torch.searchsorted(edges, center - length / 2 - reach, right=True) - 1).clamp_(0, bins)
+    stops = torch.searchsorted(edges, center + length / 2 + reach).clamp_(0, bins)
     widths = stops - starts
-    entries = np.cumsum(widths, dtype=np.int64)
-    for first in range(0, int(entries[-1]), _CANDIDATE_BATCH):
-        linear = np.arange(first, min(first + _CANDIDATE_BATCH, entries[-1]))
-        segment = np.searchsorted(entries, linear, side="right")
+    entries = torch.cumsum(widths, dim=0)
+    total = int(entries[-1])
+    for first in range(0, total, _CANDIDATE_BATCH):
+        linear = torch.arange(first, min(first + _CANDIDATE_BATCH, total), device=center.device)
+        segment = torch.searchsorted(entries, linear, right=True)
         timed_bin = stops[segment] + linear - entries[segment]
-        arguments = (center[segment], length[segment], edges[timed_bin], edges[timed_bin + 1])
-        mass = _bin_fraction(*(torch.from_numpy(value) for value in arguments), sigma)
-        yield segment, timed_bin, mass.numpy()
+        mass = _bin_fraction(center[segment], length[segment], edges[timed_bin], edges[timed_bin + 1], sigma)
+        yield segment, timed_bin, mass

@@ -25,6 +25,33 @@ def _matched_grid():
     return SpectralGeometry(wavenumbers, depths, refractive_index=index)
 
 
+def test_oct_constructors_generate_dense_phase_on_the_execution_device(device, monkeypatch):
+    geometry = _matched_grid()
+    execution = ExecutionConfig(device=device)
+    original = torch.polar
+    calls = []
+
+    def check_polar(amplitude, phase):
+        assert amplitude.device.type == phase.device.type == device.type
+        assert phase.dtype == torch.float64
+        calls.append(tuple(phase.shape))
+        return original(amplitude, phase)
+
+    monkeypatch.setattr(torch, "polar", check_polar)
+    direct = SpectralDomainOCT(geometry, layout="Z", execution=execution)
+    calibration = OCTCalibration(
+        geometry.wavenumbers, dispersion_phase_rad=0.0, refractive_index=geometry.refractive_index,
+    )
+    calibrated = SpectralDomainOCT.from_calibration(calibration, geometry.depths, layout="Z", execution=execution)
+    field_shape = geometry.n_wavenumbers, geometry.n_depths
+    assert calls == [field_shape, (geometry.n_wavenumbers,), field_shape]
+    for dtype in (torch.complex64, torch.complex128):
+        scene = torch.ones(geometry.n_depths, dtype=dtype, device=device)
+        result = direct.simulate(scene)
+        assert result.dtype == dtype and result.device == scene.device
+        torch.testing.assert_close(result, calibrated.simulate(scene))
+
+
 def test_point_reflector_fringe_and_recovery(device):
     geometry = _matched_grid()
     reference = 0.93 + 0.25j

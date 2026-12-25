@@ -61,15 +61,20 @@ def sample_depths(geometry, collimator):
     return DepthSampling(near, intervals, span / intervals, first, last - first + 1, depth_bins)
 
 
-def detector_bin_response(geometry, collimator, sampling):
+def detector_bin_response(geometry, collimator, sampling, *, device):
     """Bin-integrated Gaussian kernels and the origin of their linear convolution."""
     views, bins, rays = geometry.n_angles, geometry.n_detectors, geometry.rays_per_bin
     pitch = geometry.detector_spacing
-    grid = np.minimum(np.arange(sampling.depth_bins), sampling.intervals[:, None])
-    distance = np.asarray(geometry.orbit_radius_mm)[:, None] - sampling.near[:, None]
-    distance = distance + grid * sampling.depth_pitch[:, None]
-    sigma = np.hypot(collimator._geometric_fwhm(distance), collimator.intrinsic_fwhm_mm) / math.sqrt(8 * math.log(2))
-    if not np.all(np.isfinite(sigma) & (sigma > 0)):
+    intervals = torch.as_tensor(sampling.intervals, device=device)
+    near = torch.as_tensor(sampling.near, device=device)
+    depth_pitch = torch.as_tensor(sampling.depth_pitch, device=device)
+    radius_mm = torch.tensor(geometry.orbit_radius_mm, dtype=torch.float64, device=device)
+    grid = torch.minimum(torch.arange(sampling.depth_bins, device=device), intervals[:, None])
+    distance = (radius_mm - near)[:, None] + grid * depth_pitch[:, None]
+    fwhm = collimator._geometric_fwhm(distance)
+    intrinsic = torch.as_tensor(collimator.intrinsic_fwhm_mm, device=device, dtype=fwhm.dtype)
+    sigma = torch.hypot(fwhm, intrinsic).flatten() / math.sqrt(8 * math.log(2))
+    if not bool((torch.isfinite(sigma) & (sigma > 0)).all()):
         raise ValueError("Modeled collimator resolution must be positive and finite.")
 
     near_lag = 1 - sampling.ideal_bins - sampling.first_bin
@@ -80,20 +85,20 @@ def detector_bin_response(geometry, collimator, sampling):
     radius = math.ceil(min(panel_support, 6.5 * (float(sigma.max()) / pitch) + 1))
     first_lag, last_lag = max(near_lag, -radius), min(far_lag, radius)
     if first_lag > last_lag:
-        return torch.zeros((views * sampling.depth_bins * rays, 1, 1), dtype=torch.float32, device="cpu"), 1 - sampling.ideal_bins
+        return torch.zeros((views * sampling.depth_bins * rays, 1, 1), dtype=torch.float32, device=device), 1 - sampling.ideal_bins
 
-    subbin = (torch.arange(rays, dtype=torch.float64, device="cpu") + 0.5) / rays - 0.5
-    lags = torch.arange(first_lag, last_lag + 1, dtype=torch.float64, device="cpu")
+    subbin = (torch.arange(rays, dtype=torch.float64, device=device) + 0.5) / rays - 0.5
+    lags = torch.arange(first_lag, last_lag + 1, dtype=torch.float64, device=device)
     separation = (lags - subbin[:, None]).abs() * pitch
-    response = torch.empty((views, sampling.depth_bins, rays, len(lags)), dtype=torch.float32, device="cpu")
-    view_chunk = max(1, 2**20 // (sampling.depth_bins * rays * len(lags)))
-    for first in range(0, views, view_chunk):
-        selected = slice(first, first + view_chunk)
-        denominator = torch.from_numpy(sigma[selected])[:, :, None, None] * math.sqrt(2)
+    response = torch.empty((sigma.numel(), rays, len(lags)), dtype=torch.float32, device=device)
+    bands_per_chunk = max(1, 2**20 // (rays * len(lags)))
+    for first in range(0, sigma.numel(), bands_per_chunk):
+        selected = slice(first, first + bands_per_chunk)
+        denominator = sigma[selected, None, None] * math.sqrt(2)
         tail_left = torch.special.erfc((separation - pitch / 2) / denominator)
         tail_right = torch.special.erfc((separation + pitch / 2) / denominator)
         response[selected] = 0.5 * (tail_left - tail_right)
-    return response.flatten(0, 2).unsqueeze(1), sampling.first_bin + first_lag
+    return response.flatten(0, 1).unsqueeze(1), sampling.first_bin + first_lag
 
 
 @dataclass(frozen=True)

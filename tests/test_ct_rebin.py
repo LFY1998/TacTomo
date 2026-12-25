@@ -1,6 +1,7 @@
 """Check rebinning against physical ray integrals and angular coverage."""
 
 import math
+import pickle
 from dataclasses import replace
 
 import numpy as np
@@ -8,7 +9,7 @@ import pytest
 import torch
 
 from tactomo.ct import FanBeamGeometry, ParallelBeamGeometry
-from tactomo.ct.tools import fan_to_parallel, parallel_to_fan
+from tactomo.ct.tools import PlanarRebinPlan, fan_to_parallel, parallel_to_fan
 
 
 _CUDA = pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"))
@@ -136,3 +137,130 @@ def test_rebinning_does_not_silently_interpret_units_or_axis_order():
     calibrated = ParallelBeamGeometry.from_vectors((4, 4), parallel.n_detectors, parallel.view_vectors)
     with pytest.raises(ValueError, match="parameterized"):
         fan_to_parallel(np.zeros((7, 9)), fan, calibrated)
+
+
+@pytest.mark.parametrize("device", ["cpu", _CUDA])
+@pytest.mark.parametrize("direction", ["fan", "parallel"])
+def test_reused_plan_preserves_outputs_and_gradients_across_precisions(device, direction):
+    fan = FanBeamGeometry(5, 16, 9, 30.0, 20.0)
+    parallel = ParallelBeamGeometry(5, 13, 11, detector_spacing=0.5)
+    if direction == "fan":
+        source, target, rebin = fan, parallel, fan_to_parallel
+    else:
+        source, target, rebin = parallel, fan, parallel_to_fan
+    plan = PlanarRebinPlan(source, target)
+    generator = torch.Generator(device=device).manual_seed(27)
+    for dtype in (torch.float64, torch.float32, torch.float16, torch.float64):
+        data = torch.randn((2, source.n_detectors, source.n_views), generator=generator, device=device, dtype=dtype)
+        data = data.movedim(-1, -2).requires_grad_()
+        expected, expected_mask = rebin(data, source, target, fill_value=-2.0, return_mask=True)
+        actual, mask = plan(data, fill_value=-2.0, return_mask=True)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(mask, expected_mask)
+        probe = torch.linspace(0.5, 1.5, actual.numel(), dtype=dtype, device=device).reshape(actual.shape)
+        tolerance = 0.002 if dtype == torch.float16 else 2e-6 if dtype == torch.float32 else 1e-12
+        expected_gradient, = torch.autograd.grad(expected, data, probe)
+        actual_gradient, = torch.autograd.grad(actual, data, probe)
+        torch.testing.assert_close(actual_gradient, expected_gradient, rtol=tolerance, atol=tolerance)
+
+
+def test_plan_serialization_and_returned_mask_are_independent():
+    fan = FanBeamGeometry(4, 19, 7, 30.0, 20.0)
+    parallel = ParallelBeamGeometry(4, 11, 17)
+    data = np.ones((19, 7), dtype=np.float64)
+    plan = PlanarRebinPlan(fan, parallel)
+    with pytest.raises(ValueError, match="outside the measured sampling grid"):
+        plan(data)
+    expected, mask = plan(data, fill_value=np.nan, return_mask=True)
+    expected_mask = mask.copy()
+    mask[:] = False
+    restored = pickle.loads(pickle.dumps(plan))
+    for saved_plan in (plan, restored):
+        actual, mask = saved_plan(data, fill_value=-3.0, return_mask=True)
+        np.testing.assert_array_equal(mask, expected_mask)
+        np.testing.assert_array_equal(actual, np.where(expected_mask, expected, -3.0))
+    with pytest.raises(TypeError, match="as target"):
+        PlanarRebinPlan(fan, fan)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("direction", ["fan", "parallel"])
+def test_stencil_can_be_prepared_on_cuda_with_same_coverage_and_gradients(direction, monkeypatch):
+    fan = FanBeamGeometry(
+        16, 53, 31, 38.0, 24.0, detector_spacing=0.51, detector_offset=0.83,
+        image_center=(2.6, -1.7), angle_range=(0.37, 0.37 - 1.55 * math.pi), angle_endpoint=True,
+    )
+    parallel = ParallelBeamGeometry(
+        16, 49, 39, detector_spacing=0.39, detector_offset=-0.4,
+        image_center=(0.5, -0.6), angle_range=(-0.4, -0.4 + math.pi),
+    )
+    source, target = (fan, parallel) if direction == "fan" else (parallel, fan)
+    reference = PlanarRebinPlan(source, target)
+    calls = []
+    original = torch.remainder
+
+    def check_angle_wrapping(angles, divisor):
+        assert angles.is_cuda and angles.dtype == torch.float64
+        calls.append(angles.numel())
+        return original(angles, divisor)
+
+    monkeypatch.setattr(torch, "remainder", check_angle_wrapping)
+    plan = PlanarRebinPlan(source, target, device="cuda")
+    assert calls
+    data = torch.randn(
+        (2, source.n_angles, source.n_detectors), dtype=torch.float64,
+        generator=torch.Generator().manual_seed(61),
+    )
+    options = dict(fill_value=-10.0, return_mask=True)
+    for dtype in (torch.float32, torch.float64):
+        cuda_data = data.to(device="cuda", dtype=dtype).requires_grad_()
+        expected, expected_mask = reference(cuda_data, **options)
+        actual, actual_mask = plan(cuda_data, **options)
+        tolerance = 2e-6 if dtype == torch.float32 else 1e-12
+        torch.testing.assert_close(actual_mask, expected_mask)
+        assert actual_mask.any() and not actual_mask.all()
+        torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+        gradient, = torch.autograd.grad(actual.sum(), cuda_data)
+        expected_gradient, = torch.autograd.grad(expected.sum(), cuda_data)
+        torch.testing.assert_close(gradient, expected_gradient, rtol=tolerance, atol=tolerance)
+
+    last_result, last_mask = plan(data, **options)
+    restored = pickle.loads(pickle.dumps(plan))
+    restored_result, restored_mask = restored(data.numpy(), **options)
+    np.testing.assert_array_equal(restored_result, last_result.numpy())
+    np.testing.assert_array_equal(restored_mask, last_mask.numpy())
+
+
+@pytest.mark.parametrize("device", ["cpu", _CUDA])
+def test_plan_warmup_in_inference_mode_preserves_autograd(device):
+    fan = FanBeamGeometry(4, 19, 9, 30.0, 20.0)
+    parallel = ParallelBeamGeometry(4, 11, 7, detector_spacing=0.5)
+    plan = PlanarRebinPlan(fan, parallel)
+    data = torch.ones((19, 9), device=device, requires_grad=True)
+    with torch.inference_mode():
+        plan(data)
+    result = plan(data)
+    gradient, = torch.autograd.grad(result.sum(), data)
+    torch.testing.assert_close(gradient.sum(), gradient.new_tensor(result.numel()))
+
+
+@pytest.mark.parametrize("prepare_device", ["cpu", "cuda"])
+def test_cuda_plan_reuses_stencils_across_streams_after_eviction(prepare_device):
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    fan = FanBeamGeometry(4, 19, 9, 30.0, 20.0)
+    parallel = ParallelBeamGeometry(4, 11, 7, detector_spacing=0.5)
+    first = torch.cuda.Stream()
+    second = torch.cuda.Stream()
+    with torch.cuda.stream(first):
+        plan = PlanarRebinPlan(fan, parallel, device=prepare_device)
+        plan(torch.ones((19, 9), device="cuda"))
+    with torch.cuda.stream(second):
+        data = torch.ones((19, 9), device="cuda", requires_grad=True)
+        result = plan(data)
+    plan(torch.zeros((19, 9), dtype=torch.float64))
+    with torch.cuda.stream(second):
+        gradient, = torch.autograd.grad(result.sum(), data)
+    second.synchronize()
+    torch.testing.assert_close(result, torch.ones_like(result))
+    torch.testing.assert_close(gradient.sum(), gradient.new_tensor(result.numel()))

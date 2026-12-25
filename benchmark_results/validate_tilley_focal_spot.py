@@ -116,9 +116,9 @@ def _measurements(data):
     return measurements
 
 
-def _fit_apparent_width(frequency, observed, detector, magnification):
+def _fit_apparent_width(frequency, observed, detector, magnification, *, device):
     return fit_rectangular_focal_spot_mtf(
-        frequency, observed, detector, magnification=magnification, max_width_mm=3.0,
+        frequency, observed, detector, magnification=magnification, max_width_mm=3.0, device=device,
     ).width_mm
 
 
@@ -270,17 +270,17 @@ def validate(data, *, device="cpu"):
     curves = _measurements(data)
     training, heldout = curves[::2], curves[1::2]
     fitted = np.array([
-        _fit_apparent_width(frequency, observed, detector, magnification)
+        _fit_apparent_width(frequency, observed, detector, magnification, device=device)
         for _, frequency, observed, detector in training
     ])
     training_offsets = [row[0] for row in training]
-    tilted_fit = fit_tilted_focal_spot(training_offsets, fitted, source_to_edge_mm=source_edge)
+    tilted_fit = fit_tilted_focal_spot(training_offsets, fitted, source_to_edge_mm=source_edge, device=device)
     angle = np.radians(tilted_fit.anode_angle_deg)
     intercept = tilted_fit.length_mm * abs(np.sin(angle))
     slope = tilted_fit.length_mm * np.copysign(np.cos(angle), angle)
     fixed = _fit_apparent_width(
         *[np.concatenate([row[column] for row in training]) for column in (1, 2, 3)],
-        magnification,
+        magnification, device=device,
     )
     rows = []
     for offset, frequency, observed, detector in heldout:

@@ -23,6 +23,8 @@ focal = fit.focal_spot(samples_u=65)
 
 将 `focal` 传入 `SpectralCT(focal_spot=focal)`。投影使用倾斜源面上的实际子源坐标，对整个探测器采用同一套几何。锥束可以提供独立测量的轴向尺寸 `height_mm`。
 
+两个标定函数均可传入 `device="cuda"`，也可直接使用 CUDA 张量。普通主机数组默认在 CPU 拟合。返回的焦点参数可以用于任一设备的 `SpectralCT`。
+
 ## CBCT 台架留出验证
 
 Tilley 等人的 CBCT 台架采用 1080 mm 源到探测器距离和 400 mm 源到测试边缘距离。实验单独测量了探测器接触边缘，以及七个横向位置的放大钨边缘。基准从 arXiv v1 图 5 提取矢量测量标记的位置和 MTF 数值。数据文件记录来源、图轴标记和几何。检测器 MTF 使用独立的接触边缘测量。[论文及原图](https://arxiv.org/pdf/1610.05288v1)

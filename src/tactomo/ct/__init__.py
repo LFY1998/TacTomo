@@ -3,7 +3,8 @@
 from .bowtie_calibration import BowtieProfileFit, fit_bowtie_profiles
 from .calibration import fit_spectral_response
 from .components import ConeBeamProjector, FanBeamProjector, ParallelBeamFilter, ParallelBeamProjector
-from .config import FBPConfig, FDKConfig, OSSARTConfig, ReconstructionConfig
+from .config import CGLSConfig, FBPConfig, FDKConfig, OSSARTConfig, ReconstructionConfig
+from .continuous import ContinuousCTProjector, CTRayBatch
 from .detector_calibration import (
     PhotonCountingGainCalibration,
     PhotonCountingRateCalibration,
@@ -27,6 +28,7 @@ from .preprocessing import FlatFieldCalibration, intensity_to_line_integrals
 from .pulse_calibration import interpolate_pulse_height_response
 from .rate_response import RateDependentResponse
 from .reconstruction import (
+    CGLSReconstructor,
     ConeBeamSARTReconstructor,
     FanBeamSARTReconstructor,
     FBPReconstructor,
@@ -48,11 +50,15 @@ __all__ = [
     "AnodeHeelEffect",
     "BowtieFilter",
     "BowtieProfileFit",
+    "CGLSConfig",
+    "CGLSReconstructor",
     "CTGeometry",
+    "CTRayBatch",
     "CTSimulator",
     "ConeBeamGeometry",
     "ConeBeamProjector",
     "ConeBeamSARTReconstructor",
+    "ContinuousCTProjector",
     "DetectorNoiseCalibration",
     "DetectorSpread",
     "EnergyIntegratingDetector",

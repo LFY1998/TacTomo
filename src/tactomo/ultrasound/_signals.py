@@ -16,12 +16,12 @@ def dense_real(value, name):
     return tensor
 
 
-def fixed_pulse(pulse):
+def fixed_pulse(pulse, device):
     array = pulse if isinstance(pulse, (np.ndarray, torch.Tensor)) else np.asarray(pulse)
     tensor = dense_real(array, "Pulse").detach()
     if tensor.ndim != 1 or not tensor.numel():
         raise ValueError("Pulse must be a nonempty one-dimensional array.")
-    tensor = tensor.to(device="cpu", dtype=torch.float32, copy=True).resolve_neg().contiguous()
+    tensor = tensor.to(device=device, dtype=torch.float32, copy=True).resolve_neg().contiguous()
     if not bool(torch.isfinite(tensor).all()) or not bool(tensor.any()):
         raise ValueError("Pulse must contain finite samples and at least one nonzero value.")
     return tensor

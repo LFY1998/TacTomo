@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from numbers import Real
+from numbers import Integral, Real
 from typing import Literal
 
 import torch
@@ -11,9 +11,10 @@ import torch
 from ..core import TensorType
 from ..core.tensors import as_tensor
 from ._common import image_grid_shape
+from ._nufft import density_compensation
 
 
-__all__ = ["extract_cartesian_acs", "trajectory_to_cycles_per_pixel"]
+__all__ = ["estimate_density_compensation", "extract_cartesian_acs", "trajectory_to_cycles_per_pixel"]
 
 
 def trajectory_to_cycles_per_pixel(
@@ -88,3 +89,46 @@ def extract_cartesian_acs(kspace: TensorType, acs_shape: tuple[int, int]) -> tor
         raise ValueError("acs_shape must fit within the Cartesian k-space grid.")
     top, left = height // 2 - rows // 2, width // 2 - columns // 2
     return data[..., top:top + rows, left:left + columns]
+
+
+@torch.inference_mode(False)
+@torch.no_grad()
+def estimate_density_compensation(
+    trajectory: TensorType,
+    image_shape: tuple[int, int],
+    *,
+    iterations: int = 10,
+    workspace_bytes: int = 16 * 1024**2,
+) -> torch.Tensor:
+    """Estimate positive density-compensation weights for a fixed 2D trajectory.
+
+    Trajectory rows are (ky, kx) in cycles per pixel, in acquisition order.
+    Pipe–Menon iteration uses the NUFFT's matched Kaiser–Bessel gridding
+    stencils. ``workspace_bytes`` bounds interpolation blocks; the fixed
+    stencils and oversampled grid also occupy memory. Weights sum to H * W
+    for the orthonormal Fourier convention and stay on the input device.
+    They are float64 for float64 trajectory data and float32 otherwise.
+
+    Use ``mri.adjoint(samples * weights)`` for density-weighted gridding.
+    Passing the weights to ``reconstruct(..., sample_weights=weights)``
+    instead changes the least-squares data weighting.
+    """
+    shape = image_grid_shape(image_shape)
+    if isinstance(iterations, bool) or not isinstance(iterations, Integral) or iterations < 1:
+        raise ValueError("iterations must be a positive integer.")
+    if isinstance(workspace_bytes, bool) or not isinstance(workspace_bytes, Integral) or workspace_bytes < 1:
+        raise ValueError("workspace_bytes must be a positive integer.")
+    points = as_tensor(trajectory).detach()
+    if (
+        points.layout != torch.strided or points.is_nested or not points.is_floating_point()
+        or points.ndim != 2 or points.shape[1] != 2 or not points.shape[0]
+    ):
+        raise ValueError("trajectory must be a nonempty dense floating-point array of shape (N, 2).")
+    points = points.to(dtype=torch.float64 if points.dtype == torch.float64 else torch.float32)
+    if not bool(torch.isfinite(points).all()):
+        raise ValueError("trajectory must contain only finite coordinates.")
+    with torch.autocast(device_type=points.device.type, enabled=False):
+        result = density_compensation(shape, points, int(iterations), int(workspace_bytes))
+    if not bool((torch.isfinite(result) & (result > 0)).all()):
+        raise ValueError("Density-compensation weights are not positive and finite for this trajectory.")
+    return result

@@ -78,12 +78,12 @@ def metrics(pattern, reference):
     }
 
 
-def compare(histories, seed):
+def compare(histories, seed, *, device="cpu"):
     calibration_thickness = (30, 90, 150)
     condition = ((55, 60, 33), (120, 60, 33), (120, 60, 27), (120, 90, 33))
     reference_conditions = [water_transport_slab(thickness) for thickness in calibration_thickness]
     reference_scans = [
-        simulate_compton_slab(slab, histories, seed=seed + index).detected_probability[1:].sum(axis=0)
+        simulate_compton_slab(slab, histories, seed=seed + index, device=device).detected_probability[1:].sum(axis=0)
         for index, slab in enumerate(reference_conditions)
     ]
     knots = tuple(primary_loss(slab) for slab in reference_conditions)
@@ -97,7 +97,7 @@ def compare(histories, seed):
     for index, (thickness, gap, pixels) in enumerate(condition, len(calibration_thickness)):
         edges = np.linspace(-148.5, 148.5, pixels + 1)
         slab = replace(water_transport_slab(thickness), air_gap_mm=gap, u_edges_mm=edges, v_edges_mm=edges)
-        measured = simulate_compton_slab(slab, histories, seed=seed + index).detected_probability[1:].sum(0)
+        measured = simulate_compton_slab(slab, histories, seed=seed + index, device=device).detected_probability[1:].sum(0)
         holdout.append({
             "thickness_mm": thickness,
             "air_gap_mm": gap,
@@ -109,6 +109,7 @@ def compare(histories, seed):
         })
     return {
         "seed": seed,
+        "transport_device": device,
         "histories_per_condition": histories,
         "incident_energy_kev": 80,
         "energy_window_edges_kev": reference_conditions[0].energy_edges_kev.tolist(),
@@ -123,12 +124,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--histories", type=int, default=2_000_000)
     parser.add_argument("--seed", type=int, default=30419)
+    parser.add_argument("--device", default="cpu", help="Monte Carlo transport device.")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.histories < 10000:
         parser.error("Use at least 10,000 histories so each energy window is sampled.")
     torch.set_num_threads(min(4, torch.get_num_threads()))
-    output = json.dumps(compare(args.histories, args.seed), indent=2, allow_nan=False)
+    output = json.dumps(compare(args.histories, args.seed, device=args.device), indent=2, allow_nan=False)
     if args.output is not None:
         args.output.write_text(output + "\n", encoding="utf-8")
     print(output)

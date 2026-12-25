@@ -14,9 +14,10 @@ from .components.projectors import (
     ParallelBeamProjector,
     ProjectionOperator,
 )
-from .config import FBPConfig, FDKConfig, OSSARTConfig, ReconstructionConfig
+from .config import CGLSConfig, FBPConfig, FDKConfig, OSSARTConfig, ReconstructionConfig
 from .geometry import CTGeometry, ConeBeamGeometry, FanBeamGeometry, ParallelBeamGeometry
 from .reconstruction.analytical import FBPReconstructor, FDKReconstructor
+from .reconstruction.cgls import CGLSReconstructor
 from .reconstruction.iterative import (
     ConeBeamSARTReconstructor,
     FanBeamSARTReconstructor,
@@ -53,8 +54,8 @@ class CTSimulator(LinearImagingSystem[TensorType, TensorType]):
         if geometry.is_calibrated:
             default_config = OSSARTConfig
         selected = reconstruction if reconstruction is not None else default_config()
-        if not isinstance(selected, (FBPConfig, FDKConfig, OSSARTConfig)):
-            raise TypeError("reconstruction must be an FBPConfig, FDKConfig, or OSSARTConfig.")
+        if not isinstance(selected, (FBPConfig, FDKConfig, OSSARTConfig, CGLSConfig)):
+            raise TypeError("reconstruction must be an FBPConfig, FDKConfig, OSSARTConfig, or CGLSConfig.")
         settings = replace(selected)
         self._reconstruction_config = settings
         projector = projector_type(geometry, layout=layout, execution=execution)
@@ -67,6 +68,8 @@ class CTSimulator(LinearImagingSystem[TensorType, TensorType]):
                 memory_mode=settings.memory_mode, offload_output=settings.offload_output,
                 output_device=settings.output_device,
             )
+        elif isinstance(settings, CGLSConfig):
+            self.reconstructor = CGLSReconstructor(projector, settings)
         else:
             self.reconstructor = iterative_type(projector, settings)
 
@@ -122,6 +125,10 @@ class CTSimulator(LinearImagingSystem[TensorType, TensorType]):
         """Apply the discrete transpose of the forward projector."""
         return self.projector.adjoint(sinogram)
 
-    def reconstruct(self, sinogram: TensorType) -> TensorType:
+    def reconstruct(self, sinogram: TensorType, *, weights: TensorType | None = None) -> TensorType:
         """Reconstruct the projection using the configured algorithm."""
+        if weights is not None:
+            if not isinstance(self.reconstructor, CGLSReconstructor):
+                raise ValueError("Projection weights require CGLSConfig.")
+            return self.reconstructor(sinogram, weights=weights)
         return self.reconstructor(sinogram)

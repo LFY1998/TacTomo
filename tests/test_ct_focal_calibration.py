@@ -1,10 +1,14 @@
 import numpy as np
 import pytest
+import torch
 
 from tactomo.ct.focal_calibration import fit_rectangular_focal_spot_mtf, fit_tilted_focal_spot
 
 
-def test_recovers_known_focal_width_from_magnified_edge():
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA unavailable",
+))])
+def test_recovers_known_focal_width_from_magnified_edge(device):
     frequency = np.r_[0.0, np.linspace(0.035, 1.2, 72)]
     magnification = 3.2
     width_mm = 0.92
@@ -15,7 +19,7 @@ def test_recovers_known_focal_width_from_magnified_edge():
     phase = 2j * np.pi * frequency[:, None] * (magnification - 1) * source
     system = np.abs(np.exp(phase).mean(axis=1)) * detector
     fit = fit_rectangular_focal_spot_mtf(
-        frequency, system, detector, magnification=magnification, max_width_mm=3,
+        frequency, system, detector, magnification=magnification, max_width_mm=3, device=device,
     )
     assert fit.width_mm == pytest.approx(width_mm, abs=1e-7)
     assert fit.mtf_rmse < 1e-7
@@ -36,13 +40,16 @@ def test_equal_contact_and_magnified_mtf_recovers_point_source():
 
 
 @pytest.mark.parametrize("angle_deg", [-15.0, 15.0, 90.0])
-def test_fits_inclined_source_to_apparent_widths_at_multiple_positions(angle_deg):
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA unavailable",
+))])
+def test_fits_inclined_source_to_apparent_widths_at_multiple_positions(angle_deg, device):
     offsets = np.array([-44.0, -12.0, 26.0, 52.0])
     distance = 400.0
     angle = np.deg2rad(angle_deg)
     length = 4.7
     widths = length * np.abs(np.sin(angle) + np.cos(angle) * offsets / distance)
-    fit = fit_tilted_focal_spot(offsets, widths, source_to_edge_mm=distance)
+    fit = fit_tilted_focal_spot(offsets, torch.as_tensor(widths, device=device), source_to_edge_mm=distance)
     assert fit.length_mm == pytest.approx(length)
     assert fit.anode_angle_deg == pytest.approx(angle_deg)
     assert fit.width_rmse_mm < 1e-12

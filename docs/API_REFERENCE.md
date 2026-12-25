@@ -10,14 +10,14 @@
 | --- | --- |
 | `geometry` | 扫描几何，定义体素、探测器和每帧采集时的射线 |
 | `layout` | 固定图像和投影的轴顺序。2D 默认 `"BCHW"`，3D 必须指定 |
-| `reconstruction` | `FBPConfig`、`FDKConfig` 或 `OSSARTConfig` |
+| `reconstruction` | `FBPConfig`、`FDKConfig`、`OSSARTConfig` 或 `CGLSConfig` |
 | `execution` | `ExecutionConfig`，管理设备、输出和梯度 |
 
 | 方法 | 用途 |
 | --- | --- |
 | `sim.project(x)`、`sim.simulate(x)` 或 `sim(x)` | Joseph 线积分投影 |
 | `sim.adjoint(y)` | 离散投影矩阵的转置 |
-| `sim.reconstruct(y)` | 使用配置的算法恢复图像或体数据 |
+| `sim.reconstruct(y)` | 使用配置的算法恢复图像或体数据。CGLS 可传入 `weights` |
 
 `sim.layout` 和 `sim.projection_layout` 给出相应的轴顺序，`sim.image_shape` 和 `sim.projection_shape` 给出不含批次和通道的形状。输入轴与声明不一致时会报错。批次和通道大小可变，每个通道独立计算。固定布局也适用于直接构造的投影模块。自行做预加权和滤波时，可以调用 `sim.projector.filtered_backproject(y)`。
 
@@ -27,6 +27,8 @@
 | 锥束 | `XYZ` / `BXYZ` / `BCXYZ` | `AUV` / `BAUV` / `BCAUV` |
 
 `B` 为批次，`C` 为通道，`A` 为采集帧，`U/V` 为探测器坐标。`A` 轴按几何定义的顺序排列。2D 图像列与行分别对应 X 和 Y，锥束体数据最后三轴按 X、Y、Z 排列。
+
+外部 PyTorch 连续场可使用 `ContinuousCTProjector`，直接对二维平行束或扇束的实测射线积分，也可在参考视野上求值生成图像。[二维连续场 CT](CT_CONTINUOUS.md)
 
 ### ExecutionConfig
 
@@ -52,6 +54,14 @@
 - `FBPConfig` 和 `FDKConfig` 的 `filter_type` 接受 `"ramp"`、`"shepp-logan"`、`"cosine"`、`"hamming"`、`"hann"` 或相应的 `FilterType`。
 - `OSSARTConfig` 控制迭代次数、子集、松弛系数和灵敏度缓存。`tolerance=0` 使用固定迭代次数，`nonnegative=True` 每次子集更新后将衰减系数投影到非负范围。
 
+### 带缺测掩膜的迭代重建
+
+`CGLSConfig(max_iterations=..., tolerance=..., regularization=...)` 从零初值求解加权最小二乘 `||sqrt(W)(A x - y)||² + λ ||x||²`。`regularization` 对应 λ。CGLS 可用于平行束、扇束、锥束及逐视角几何，使用同一离散投影及匹配伴随。[CGLS 算法](https://web.stanford.edu/group/SOL/software/cgls/)
+
+调用 `scanner.reconstruct(line_integrals, weights=weights)` 可传入可广播至投影布局的布尔掩膜或非负实数权重。权重为零的射线不参与数据拟合，缺测位置可用 `NaN` 标识。正权重位置须提供有限线积分。启用可微执行后可对有效投影数据反传，权重作为固定的测量配置。[缺测 CT 示例](../examples/masked_ct_rebin.py)
+
+`tolerance` 是正规方程残差相对于初始值的阈值。训练时可设置 `checkpoint_interval`，按指定迭代间隔保存边界，并在普通 PyTorch eager 反传中重算对应迭代。
+
 ### 平行束与扇形束的逐视角标定
 
 两种几何都可调用 `from_vectors(image_size, n_detectors, vectors, *, pixel_size=1.0, image_center=(0, 0), unit="mm")`。`vectors` 为 `(A,6)`，每一对数值是世界坐标 `(X,Y)`，X 和 Y 分别随图像列和行增加。
@@ -61,7 +71,7 @@
 | `ParallelBeamGeometry` | 平行射线方向、探测器中心、沿 U 增加一个探测单元的步长 |
 | `FanBeamGeometry` | 点源位置、探测器中心、沿 U 增加一个探测单元的步长 |
 
-两者都沿用 ASTRA 的 2D 向量格式。物理坐标、`pixel_size` 和 `image_center` 使用同一单位。`geometry.view_vectors` 可导出理想或标定几何，导入时按投影 `A` 轴的顺序排列。支持逐帧源或方向变化、探测器偏移与倾斜，以及不等间隔采样。标定轨迹通过匹配伴随做 OS-SART，参数化扫描继续支持解析 FBP。[ASTRA 平面几何格式](https://astra-toolbox.com/docs/geom2d.html) · [实测接入](QUICKSTART.md#扇形束与平行束标定)
+两者都沿用 ASTRA 的 2D 向量格式。物理坐标、`pixel_size` 和 `image_center` 使用同一单位。`geometry.view_vectors` 可导出理想或标定几何，导入时按投影 `A` 轴的顺序排列。支持逐帧源或方向变化、探测器偏移与倾斜，以及不等间隔采样。标定轨迹通过匹配伴随做 OS-SART 或 CGLS，参数化扫描还支持解析 FBP。[ASTRA 平面几何格式](https://astra-toolbox.com/docs/geom2d.html) · [实测接入](QUICKSTART.md#扇形束与平行束标定)
 
 `FanBeamGeometry.from_projection_matrices(image_size, n_detectors, projection_matrices, ...)` 还接受 `(A,2,3)` 矩阵，把齐次世界 XY 映射到零基探测器像素坐标。提供 `source_to_detector` 或 `detector_u_spacing` 其中一项确定物理尺度，均可为共用标量或逐视角量。`image_center` 用来确定矩阵的采集方向。
 
@@ -77,7 +87,7 @@
 
 以上构造都返回 `ConeBeamGeometry`，都可通过 `geometry.view_vectors` 读取同一格式的向量表。内参和 `P` 以零基像素中心为单位，裁剪、合并或翻转探测器数据时需对几何使用相同坐标变换。矩阵导入提供 `source_to_detector` 或 `detector_u_spacing` 其中一项来确定面板的物理尺度。二者均可为共用标量或逐视角向量。`source_to_detector` 沿面板法向，`volume_center`、`voxel_size` 和物理探测器尺寸使用相同单位。向量表格式与 ASTRA `cone_vec` 相同。TacTomo 的 `(U,V)` 分别对应探测器列和行。[投影矩阵约定](https://docs.opencv.org/4.x/d9/d0c/group__calib3d.html) · [ASTRA 向量格式](https://astra-toolbox.com/docs/geom3d.html#cone-vec)
 
-逐视角几何用于投影、伴随、OS-SART 和固定几何下的图像或投影梯度，支持非均匀采样、平板倾斜及源位置变化。FDK 需要由参数化圆轨迹定义的角度和权重，螺旋轨迹使用三维 OS-SART。[实测数据接入示例](QUICKSTART.md#使用逐视角标定)
+逐视角几何用于投影、伴随、OS-SART、CGLS 和固定几何下的图像或投影梯度，支持非均匀采样、平板倾斜及源位置变化。FDK 需要由参数化圆轨迹定义的角度和权重。螺旋轨迹可使用三维 OS-SART 或 CGLS。[实测数据接入示例](QUICKSTART.md#使用逐视角标定)
 
 ### 理想螺旋的采集参数
 

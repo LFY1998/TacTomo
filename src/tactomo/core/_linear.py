@@ -34,7 +34,7 @@ class MatchedLinearTransform(torch.autograd.Function):
 
 
 def compressed_rows(matrix):
-    """Pack coalesced CPU sparse rows using the smallest safe index dtype."""
+    """Pack coalesced sparse rows on the input device using the smallest safe index dtype."""
     rows, columns = matrix.indices()
     dtype = torch.int32 if max(matrix.shape[1], matrix._nnz()) < 2**31 else torch.int64
     offsets = rows.new_zeros(matrix.shape[0] + 1, dtype=dtype)

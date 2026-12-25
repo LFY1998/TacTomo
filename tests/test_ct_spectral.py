@@ -111,6 +111,43 @@ def test_shot_noise_mean_and_variance(integrating, gain):
     assert torch.equal(sample, again)
 
 
+@pytest.mark.parametrize(("mode", "default_generator"), [
+    ("counting", False), ("field", False), ("scatter", False), ("integrating", False), ("counting", True),
+])
+def test_cuda_shot_and_electronic_variances_add_independently(mode, default_generator):
+    execution = _execution("cuda")
+    geometry = ParallelBeamGeometry((1, 1), 2, 1)
+    native_scale = 60. if mode == "integrating" else 1.
+    read_noise = math.sqrt(30.) * native_scale
+    detector = (
+        EnergyIntegratingDetector(read_noise_std=read_noise) if mode == "integrating"
+        else PhotonCountingDetector(read_noise_std=read_noise)
+    )
+    field = torch.ones(1, 1) if mode in ("field", "scatter") else None
+    scanner = SpectralCT(
+        geometry,
+        spectrum=XRaySpectrum(torch.tensor([60.]), torch.tensor([[30.]]), field=field),
+        attenuation_mm_inv=torch.zeros((1, 1)),
+        detector=detector,
+        scatter=GaussianScatter(.1, 1.) if mode == "scatter" else None,
+        execution=execution,
+    )
+    scene = torch.zeros((75_000, 1, 1, 1), device="cuda")
+    if default_generator:
+        with torch.random.fork_rng(devices=[scene.device]):
+            torch.cuda.manual_seed(31)
+            sample = scanner.sample(scene)
+            torch.cuda.manual_seed(31)
+            repeat = scanner.sample(scene)
+    else:
+        generator = torch.Generator(device="cuda").manual_seed(31)
+        sample = scanner.sample(scene, generator=generator)
+        repeat = scanner.sample(scene, generator=generator.manual_seed(31))
+    variance = sample.var() / native_scale**2
+    torch.testing.assert_close(variance, variance.new_tensor(60.), rtol=.025, atol=0)
+    torch.testing.assert_close(sample, repeat)
+
+
 def test_cone_numpy_environment_returns_air_for_empty_scene():
     geometry = ConeBeamGeometry((2, 3, 2), 5, (6, 5), (1, 1), 30, 20)
     system = SpectralCT(

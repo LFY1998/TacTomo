@@ -51,6 +51,14 @@ python benchmark_results/validate_2detect_raw.py 2DeteCT_slices_4001-5000_slice0
     --device cuda --figure /tmp/2detect.png
 ```
 
+### 实测低剂量投影的缺测掩膜
+
+沿用切片 4531 和 360/360 视角切分，在低剂量输入上移除索引 `360:464` 的探测器列。两组都在 192² 网格上做 32 次 CGLS，`regularization=0.05`。保留的低剂量射线占 89.12%。在 L40 的一次运行中，留出高剂量线积分相对 L2 从约 **30.7% 降至 10.3%**。相对发布的全视角图像，ROI 误差从约 126% 降至 113%。该设置下图像误差仍高，数据来自单个切片，探测器缺口在实验中加入。[复现脚本](../benchmark_results/validate_2detect_masked_cgls.py)
+
+```bash
+python benchmark_results/validate_2detect_masked_cgls.py 2DeteCT_slices_4001-5000_slice04531.zip --device cuda
+```
+
 ### 实测低剂量 OS-SART 训练
 
 同一切片按采集角度划出三组，每组 60 个视角。低剂量第 0 组输入重建，高剂量第 20 组监督透射，最后在高剂量第 40 组评估。每组在 3600 个采集角度中以 60 为步长。一个有 10 个参数的 `Conv2d` 从零初始化并学习低剂量净读数的乘性校正。暗场和平场校正后求对数，进入 96² 非负 OS-SART，每次执行两轮和四个固定子集。重投影的透射与高剂量数据形成损失。

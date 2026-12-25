@@ -15,6 +15,8 @@ E' = \frac{E}{1 +(E/m_e c^2)(1-\cos\theta)}.
 
 两个参照路径采用同一物理参数。Gauss–Legendre 积分遍历深度和每个像素的面元。Monte Carlo 独立抽样首次碰撞位置、相互作用类型、散射角和第二次飞行，按实际命中的像素及能窗计数。还用极小中心探测面上的闭式前向截面积分核对绝对量级。结果按 `(能窗, U, V)` 输出每个入射光子的初级、散射计数，以及对应的散射能量和。[参考实现](../src/tactomo/ct/scatter_reference.py) · [数值测试](../tests/test_ct_scatter_reference.py)
 
+`ComptonPencilSlab.quadrature()`、`ComptonPencilSlab.monte_carlo()` 和 `simulate_compton_slab()` 均可指定 `device="cuda"`。求积按探测器区域分块，蒙特卡洛按 `batch_size` 分批输运。返回结果沿用 NumPy 数组。CPU 与 CUDA 使用各自的随机数流，固定设备和种子可复现抽样计数。
+
 ## 可复现基准
 
 再现时使用水的 NIST 衰减、80 keV 入射、60 mm 板后空气间距、33 × 33 个 9 mm 像素及能窗 68–74、74–77、77–81 keV。水的参考密度取 1 g/cm³，对应电子密度约 3.3428×10²⁰ mm⁻³。固定随机种子，并以 30 mm 平板拟合现有 Gaussian 核的宽度和振幅，使能量求和后的空间计数 L2 误差最小。将同一组参数应用于 90 mm 和 150 mm 平板。[NIST 液态水衰减数据](https://physics.nist.gov/PhysRefData/XrayMassCoef/ComTab/water.html)
@@ -52,6 +54,13 @@ PYTHONPATH=src python benchmark_results/validate_compton_transport.py \
 | 150 mm | 0.9352 | 36.49% ± 0.14 个百分点 | 92.2% |
 
 误差栏为一个 Monte Carlo 标准误。各厚度和能窗的单次碰撞计数与独立求积的差异均在 1.53 个标准误内，所有历史都在碰撞上限内正常终止。即使散射总量已知，能窗污染仍随厚度明显变化。实测设备的多色光源、相干散射、探测器能量响应及工作几何需要单独校准。
+
+同一基准在共享 L40 上复跑时，三个厚度的单次散射计数与求积的差异均在 1.33 个抽样标准误以内。90 mm 水板每次以 50 万条为一批，共输运 200 万条历史。完成 30 mm 算例预热后，CPU 与 L40 的输运时间分别约为 1.68 s 和 0.35 s，计时包含将最终统计结果返回 NumPy。
+
+```bash
+PYTHONPATH=src python benchmark_results/validate_compton_transport.py \
+  --device cuda --histories 2000000 --batch-size 500000
+```
 
 ## 散射核的厚度和几何留出验证
 

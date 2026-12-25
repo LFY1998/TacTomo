@@ -4,6 +4,7 @@ import argparse
 import json
 from dataclasses import replace
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 
@@ -24,12 +25,14 @@ def water_transport_slab(thickness):
     )
 
 
-def compare(thickness, *, histories, seed, batch_size, max_scatter_order):
+def compare(thickness, *, histories, seed, batch_size, max_scatter_order, device="cpu"):
     slab = water_transport_slab(thickness)
+    start = perf_counter()
     mc = simulate_compton_slab(
-        slab, histories, seed=seed, batch_size=batch_size, max_scatter_order=max_scatter_order,
+        slab, histories, seed=seed, batch_size=batch_size, max_scatter_order=max_scatter_order, device=device,
     )
-    reference = slab.quadrature(depth_order=28, pixel_order=16)
+    transit_ms = (perf_counter() - start) * 1000
+    reference = slab.quadrature(depth_order=28, pixel_order=16, device=device)
     counts = mc.detected_counts.sum(axis=(2, 3))
     p = counts / histories
     standard_error = np.sqrt(p * (1 - p) / histories)
@@ -41,6 +44,7 @@ def compare(thickness, *, histories, seed, batch_size, max_scatter_order):
         "thickness_mm": thickness,
         "incident_energy_kev": slab.energy_kev,
         "energy_window_edges_kev": slab.energy_edges_kev.tolist(),
+        "transport_ms": transit_ms,
         "uncollided_per_incident": float(p[0].sum()),
         "single_scatter_per_incident_by_window": p[1].tolist(),
         "single_scatter_quadrature_per_incident_by_window": exact_single.tolist(),
@@ -66,6 +70,7 @@ def main():
     parser.add_argument("--seed", type=int, default=30415)
     parser.add_argument("--batch-size", type=int, default=100_000)
     parser.add_argument("--max-scatter-order", type=int, default=64)
+    parser.add_argument("--device", default="cpu")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     result = {
@@ -73,10 +78,11 @@ def main():
         "base_seed": args.seed,
         "batch_size": args.batch_size,
         "max_scatter_order": args.max_scatter_order,
+        "device": args.device,
         "results": [
             compare(
                 thickness, histories=args.histories, seed=args.seed + index, batch_size=args.batch_size,
-                max_scatter_order=args.max_scatter_order,
+                max_scatter_order=args.max_scatter_order, device=args.device,
             )
             for index, thickness in enumerate((30, 90, 150))
         ],

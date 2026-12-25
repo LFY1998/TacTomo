@@ -81,6 +81,38 @@ def validate_fdk_memory_mode(mode: str, offload_output: bool) -> None:
     if offload_output and mode == "full":
         raise ValueError("offload_output=True requires memory_mode='auto' or 'stream'.")
 
+
+@dataclass
+class CGLSConfig(ReconstructionConfig):
+    """Weighted conjugate-gradient least squares with a zero initial image.
+
+    ``regularization`` multiplies the squared image norm. ``tolerance``
+    is relative to the initial normal residual and freezes converged images
+    independently. The minimum effective tolerance is eight float32 machine
+    epsilons to limit updates driven by roundoff. During eager backward,
+    ``checkpoint_interval`` controls how many iterations to recompute per block.
+    """
+
+    max_iterations: int = 20
+    tolerance: float = 1e-5
+    regularization: float = 0.0
+    checkpoint_interval: int | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("max_iterations", "checkpoint_interval"):
+            value = getattr(self, name)
+            if name == "checkpoint_interval" and value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
+                raise ValueError(f"{name} must be a positive integer, got {value!r}.")
+            setattr(self, name, int(value))
+        for name in ("tolerance", "regularization"):
+            value = getattr(self, name)
+            if not _is_finite_real(value) or value < 0:
+                raise ValueError(f"{name} must be finite and nonnegative, got {value!r}.")
+            setattr(self, name, float(value))
+
+
 @dataclass
 class OSSARTConfig(ReconstructionConfig):
     """Iteration, relaxation, subset, and memory settings for OS-SART.
@@ -158,5 +190,6 @@ __all__ = [
     "ReconstructionConfig",
     "FBPConfig",
     "FDKConfig",
+    "CGLSConfig",
     "OSSARTConfig",
 ]

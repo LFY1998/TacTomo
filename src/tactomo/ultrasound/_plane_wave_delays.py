@@ -21,9 +21,10 @@ class PlaneWaveCoordinates:
         x0, z0 = geometry.image_origin
         dz, dx = geometry.pixel_spacing
         height, width = self.shape
-        z, x = np.meshgrid(z0 + dz * np.arange(height), x0 + dx * np.arange(width), indexing="ij")
-        x, z = x.ravel(), z.ravel()
-        angles = np.asarray(geometry.transmit_angles)
+        dtype = torch.float64
+        x = x0 + dx * torch.arange(width, dtype=dtype, device=device)
+        z = z0 + dz * torch.arange(height, dtype=dtype, device=device)
+        angles = torch.as_tensor(geometry.transmit_angles, dtype=dtype, device=device)
         receivers = np.asarray(geometry.receive_positions)
         self.sample_rate = geometry.sample_rate
         self.samples_per_meter = self.sample_rate / geometry.sound_speed
@@ -31,14 +32,16 @@ class PlaneWaveCoordinates:
         receive_delay = geometry.receive_delay
         receive_bound = 0 if receive_delay is None else max(map(abs, receive_delay)) * self.sample_rate
         # A conservative bound catches overflow before constructing or indexing delays.
-        longest = 2 * (np.max(np.abs(x)) + np.max(np.abs(z))) + np.abs(receivers).max(axis=0).sum()
+        x_bound = max(abs(x0), abs(x0 + dx * (width - 1)))
+        z_bound = max(abs(z0), abs(z0 + dz * (height - 1)))
+        longest = 2 * (x_bound + z_bound) + np.abs(receivers).max(axis=0).sum()
         self.delay_bound = longest * self.samples_per_meter + receive_bound
         if not math.isfinite(self.delay_bound):
             raise ValueError("Plane-wave delays must be finite in sample units.")
-        self.x = torch.as_tensor(x, device=device)
-        self.z = torch.as_tensor(z, device=device)
-        self.sin = torch.as_tensor(np.sin(angles), device=device)
-        self.cos = torch.as_tensor(np.cos(angles), device=device)
+        self.x = x.repeat(height)
+        self.z = z.repeat_interleave(width)
+        self.sin = angles.sin()
+        self.cos = angles.cos()
         self.rx_x = torch.as_tensor(receivers[:, 0].copy(), device=device)
         self.rx_z = torch.as_tensor(receivers[:, 1].copy(), device=device)
         self.receive_delay = (
@@ -200,23 +203,25 @@ class PlaneWaveDelay:
         return output.reshape(self.shape)
 
 
-def pulse_energy_coefficients(pulse, samples, device):
+def pulse_energy_coefficients(pulse, samples):
     """Clip the interpolated template and write its energy as a sum of squares."""
     count = pulse.numel()
-    wave = np.pad(pulse.numpy().astype(np.float64), (1, 1))
-    coefficients = np.zeros((samples + count + 1, 3), dtype=np.float64)
-    cached = {}
-    for row, lower in enumerate(range(-count, samples + 1)):
-        start, stop = max(0, -lower), min(count + 1, samples - lower)
-        if start >= stop:
-            continue
-        key = (start, stop)
-        if key not in cached:
-            before = wave[start + 1:stop + 1]
-            difference = wave[start:stop] - before
-            scale = difference @ difference
-            center = -(before @ difference) / scale if scale else 0.0
-            residual = before + center * difference
-            cached[key] = (scale, center, residual @ residual)
-        coefficients[row] = cached[key]
-    return torch.as_tensor(coefficients, device=device)
+    wave = torch.nn.functional.pad(pulse.double(), (1, 1))
+    before = wave[1:]
+    difference = wave[:-1] - before
+    lower = torch.arange(-count, samples + 1, device=pulse.device)
+    bounds = torch.stack(((-lower).clamp_min(0), (samples - lower).clamp_max(count + 1)), dim=1)
+    intervals, inverse = torch.unique(bounds, dim=0, return_inverse=True)
+    offsets = torch.arange(count + 1, device=pulse.device)
+    interval_batch = max(1, (1 << 18) // (count + 1))
+    coefficients = []
+    for block in intervals.split(interval_batch):
+        start, stop = block.unbind(dim=1)
+        visible = (offsets >= start[:, None]) & (offsets < stop[:, None])
+        prefix = torch.where(visible, before, 0.0)
+        delta = torch.where(visible, difference, 0.0)
+        scale = delta.square().sum(dim=1)
+        center = -(prefix * delta).sum(dim=1) / torch.where(scale > 0, scale, 1)
+        residual = prefix + center[:, None] * delta
+        coefficients.append(torch.stack((scale, center, residual.square().sum(dim=1)), dim=1))
+    return torch.cat(coefficients)[inverse]

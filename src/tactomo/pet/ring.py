@@ -30,19 +30,19 @@ def _nonnegative(tensor, name):
         raise ValueError(f"{name} must be finite and nonnegative.")
 
 
-def _fixed_coefficients(value, shape, name):
+def _fixed_coefficients(value, shape, name, device):
     if isinstance(value, Real):
-        tensor = torch.full(shape, float(value), dtype=torch.float64, device="cpu")
+        tensor = torch.full(shape, float(value), dtype=torch.float64, device=device)
     else:
         if not isinstance(value, (np.ndarray, torch.Tensor)):
             value = np.asarray(value)
-        tensor = _real_tensor(value, name).detach().to(device="cpu", dtype=torch.float64)
+        tensor = _real_tensor(value, name).detach().to(device=device, dtype=torch.float64)
         if tensor.ndim == 0:
             tensor = tensor.expand(shape)
         elif tuple(tensor.shape) != shape:
             raise ValueError(f"{name} must be a scalar or have shape {shape}.")
     _nonnegative(tensor, name)
-    return tensor.resolve_neg().numpy()
+    return tensor
 
 
 @dataclass(frozen=True)
@@ -95,9 +95,9 @@ class RingPET(LinearImagingSystem[TensorType, TensorType]):
         self._tof = tof
         device = execution.resolve_device()
         self.register_buffer("_placement", torch.empty(0, dtype=torch.bool, device=device), persistent=False)
-        mu = None if attenuation is None else _fixed_coefficients(attenuation, self.image_shape, "Attenuation")
+        mu = None if attenuation is None else _fixed_coefficients(attenuation, self.image_shape, "Attenuation", device)
         gains = _fixed_coefficients(
-            1.0 if sensitivity is None else sensitivity, self.geometry.measurement_shape, "Sensitivity"
+            1.0 if sensitivity is None else sensitivity, self.geometry.measurement_shape, "Sensitivity", device,
         )
         matrix = build_system_matrix(geometry, mu, gains, tof)
         normalization = torch.sparse.sum(matrix, dim=0).to_dense().reshape(self.image_shape)
@@ -106,13 +106,12 @@ class RingPET(LinearImagingSystem[TensorType, TensorType]):
         # Acquisition-specific constants stay private, so distributed modules
         # do not broadcast another rank's geometry over these coefficients.
         if tof is None:
-            matrix = matrix.to(device)
             self._operator = _CoincidenceOperator(matrix, matrix.transpose(0, 1).coalesce())
         else:
             self._operator = _CoincidenceOperator(
                 compressed_rows(matrix), compressed_rows(matrix.transpose(0, 1).coalesce()),
-            ).to(device)
-        self._normalization = normalization.to(device)
+            )
+        self._normalization = normalization
 
     @property
     def geometry(self) -> RingGeometry:

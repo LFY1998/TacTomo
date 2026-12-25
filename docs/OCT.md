@@ -56,4 +56,4 @@ depths_mm = reconstructor.depths_mm
 
 `fit_mirror_calibration()` 接收 `(镜面位置, 光谱像素)` 的实数数组与首末像素的波数锚点 `wavenumber_bounds=(k_first, k_last)`。镜面提供两个或更多不同光学延迟，条纹载频须在使用波段内可分辨。`mirror_sides` 指定每条条纹对应的延迟符号 `+1` 或 `-1`，默认均为正。可同时传入按像素测得的 `background`。函数用亮度达阈值的内部像素拟合镜面间的相位变化，得到波数映射与共同的非线性色散相位。`wavenumber_degree`、`dispersion_degree` 和 `edge_fraction` 控制拟合阶数及边缘裁剪。[镜面光学校准方法](https://pmc.ncbi.nlm.nih.gov/articles/PMC6992960/)
 
-返回的 `OCTCalibration` 可直接传入重建器。拟合移除色散中的常量和线性相位项，它们分别对应相位基准与零延迟平移。标定之外的独立延迟或相位参考可确定这些基准。[独立镜面留出验证](OCT_VALIDATION.md#多深度镜面留出验证)
+返回的 `OCTCalibration` 可直接传入重建器。拟合默认跟随输入张量的设备，NumPy 输入可通过 `device="cuda"` 在 GPU 上拟合。拟合移除色散中的常量和线性相位项，它们分别对应相位基准与零延迟平移。标定之外的独立延迟或相位参考可确定这些基准。[独立镜面留出验证](OCT_VALIDATION.md#多深度镜面留出验证)

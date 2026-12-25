@@ -2,7 +2,9 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+import torch
 
+from tactomo.ct import scatter_reference
 from tactomo.ct.scatter_reference import ComptonPencilSlab
 
 
@@ -78,3 +80,38 @@ def test_required_attenuation_and_finite_shape(slab):
         replace(slab, attenuation_mm_inv=(0.005, 0.005, 0.005))
     with pytest.raises(ValueError, match="positive integers"):
         slab.quadrature(pixel_order=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_panel_quadrature_matches_cpu_with_blocking(slab, monkeypatch):
+    monkeypatch.setattr(scatter_reference, "_QUADRATURE_SAMPLES_PER_BLOCK", 7000)
+    slab = replace(slab, v_edges_mm=(-150, -30, -5, 12, 70, 140))
+    settings = dict(depth_order=20, pixel_order=12)
+    expected = slab.quadrature(**settings)
+    actual = slab.quadrature(**settings, device="cuda")
+    np.testing.assert_array_equal(actual.primary, expected.primary)
+    np.testing.assert_allclose(actual.scatter, expected.scatter, rtol=5e-13, atol=5e-15)
+    np.testing.assert_allclose(actual.scattered_energy_kev, expected.scattered_energy_kev, rtol=5e-13, atol=5e-15)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_first_scatter_sampling_matches_independent_cpu_quadrature(slab):
+    reference = slab.quadrature(depth_order=24, pixel_order=16)
+    histories = 400_000
+    sampled = slab.monte_carlo(histories, seed=30415, batch_size=32_768, device="cuda")
+    probabilities = np.r_[reference.primary.sum(), reference.scatter.sum(axis=(1, 2))]
+    empirical = np.r_[sampled.primary.sum(), sampled.scatter.sum(axis=(1, 2))]
+    tolerance = 5 * np.sqrt(probabilities * (1 - probabilities) / histories)
+    assert np.all(np.abs(empirical - probabilities) <= tolerance)
+
+    first = slab.monte_carlo(12_000, seed=29, batch_size=4096, device="cuda")
+    repeated = slab.monte_carlo(12_000, seed=29, batch_size=4096, device="cuda")
+    np.testing.assert_array_equal(first.primary, repeated.primary)
+    np.testing.assert_array_equal(first.scatter, repeated.scatter)
+    np.testing.assert_allclose(first.scattered_energy_kev, repeated.scattered_energy_kev, rtol=1e-14)
+
+    vacuum = replace(slab, attenuation_mm_inv=(0, 0, 0), electron_density_mm3=0)
+    empty = vacuum.monte_carlo(23, device="cuda")
+    np.testing.assert_array_equal(empty.primary, vacuum.quadrature(device="cuda").primary)
+    assert not empty.scatter.any()
+    assert not empty.scattered_energy_kev.any()

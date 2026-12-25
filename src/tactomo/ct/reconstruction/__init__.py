@@ -2,6 +2,7 @@
 
 from .analytical import FBPReconstructor, FDKReconstructor
 from .base import ReconstructionAlgorithm
+from .cgls import CGLSReconstructor
 from .iterative import (
     ConeBeamSARTReconstructor,
     FanBeamSARTReconstructor,
@@ -13,6 +14,7 @@ __all__ = [
     "ReconstructionAlgorithm",
     "FBPReconstructor",
     "FDKReconstructor",
+    "CGLSReconstructor",
     "SARTReconstructor",
     "ParallelBeamSARTReconstructor",
     "FanBeamSARTReconstructor",

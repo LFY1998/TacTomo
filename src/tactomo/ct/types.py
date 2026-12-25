@@ -44,6 +44,7 @@ class ReconstructionMethod(Enum):
 
     FBP = "fbp"
     FDK = "fdk"
+    CGLS = "cgls"
     SART = "sart"
     OSEM = "osem"
     ADMM = "admm"

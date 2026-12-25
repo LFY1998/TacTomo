@@ -32,24 +32,24 @@ def _nonnegative(value: torch.Tensor, name: str) -> None:
         raise ValueError(f"{name} must be finite and nonnegative.")
 
 
-def _fixed_attenuation(attenuation, image_shape):
+def _fixed_attenuation(attenuation, image_shape, device):
     if attenuation is None:
         return None
     if isinstance(attenuation, Real):
-        tensor = torch.full(image_shape, float(attenuation), dtype=torch.float64, device="cpu")
+        tensor = torch.full(image_shape, float(attenuation), dtype=torch.float64, device=device)
     else:
-        tensor = _real_tensor(attenuation, "Attenuation").detach().to(device="cpu", dtype=torch.float64)
+        tensor = _real_tensor(attenuation, "Attenuation").detach().to(device=device, dtype=torch.float64)
         if tuple(tensor.shape) != image_shape:
             raise ValueError(f"Attenuation must have shape {image_shape}.")
     _nonnegative(tensor, "Attenuation")
-    return tensor.resolve_neg().numpy()
+    return tensor
 
 
-def _fixed_response(response):
+def _fixed_response(response, device):
     if response is None:
         return None
     data = response if isinstance(response, (np.ndarray, torch.Tensor)) else np.asarray(response)
-    tensor = _real_tensor(data, "Detector response").detach().to(device="cpu", dtype=torch.float64)
+    tensor = _real_tensor(data, "Detector response").detach().to(device=device, dtype=torch.float64)
     if tensor.ndim != 1 or tensor.numel() % 2 == 0:
         raise ValueError("Detector response must be a nonempty, odd-length vector.")
     _nonnegative(tensor, "Detector response")
@@ -64,8 +64,9 @@ class ParallelHoleSPECT(LinearImagingSystem[TensorType, TensorType]):
     """Primary-photon 2D parallel-hole SPECT with calibrated detector response.
 
     Activity is in photon emissions per second per pixel and attenuation is
-    in inverse mm. The activity-to-count operator is linear and computed in
-    float32. Torch input gradients are available when enabled in execution.
+    in inverse mm. The fixed transport and detector response are assembled on
+    the configured device. The activity-to-count operator is linear and
+    computed in float32. Torch input gradients are available when enabled.
     """
 
     @torch.inference_mode(False)
@@ -104,20 +105,20 @@ class ParallelHoleSPECT(LinearImagingSystem[TensorType, TensorType]):
         # These are derived acquisition constants. DDP must not replace a
         # rank's acquisition with another rank's geometry and coefficients.
         depths = None if collimator is None else sample_depths(geometry, collimator)
-        matrix = build_system_matrix(geometry, _fixed_attenuation(attenuation, geometry.image_shape), depths)
+        coefficients = _fixed_attenuation(attenuation, geometry.image_shape, device)
+        matrix = build_system_matrix(geometry, coefficients, depths, device=device)
         self._depth_transport = None
         if depths is None:
-            self._matrix = matrix.to(device)
-            self._transpose = self._matrix.transpose(0, 1).coalesce()
+            self._matrix = matrix
+            self._transpose = matrix.transpose(0, 1).coalesce()
         else:
-            kernels, origin = detector_bin_response(geometry, collimator, depths)
+            kernels, origin = detector_bin_response(geometry, collimator, depths, device=device)
             self._depth_transport = DepthTransport(
                 compressed_rows(matrix), compressed_rows(matrix.transpose(0, 1).coalesce()), kernels,
                 (geometry.n_angles, depths.depth_bins, geometry.rays_per_bin, depths.ideal_bins),
                 geometry.image_shape, geometry.n_detectors, origin,
-            ).to(device)
-        response = _fixed_response(detector_response)
-        self._response = response.to(device) if response is not None else None
+            )
+        self._response = _fixed_response(detector_response, device)
 
     @property
     def geometry(self) -> ParallelHoleGeometry:

@@ -33,6 +33,21 @@
 - CT 用独立 ASTRA FDK 和解析体模验证精度。大体积基准区分 CPU/CUDA 输出、主机传输、自动分块及额外显存。原生 CUDA 也与历史 Taichi 做了同几何、同输入的对照。 [FDK 精度与显存](DEVELOPMENT_GUIDE.md#fdk-数值基线) · [Taichi 基线](../benchmark_results/native_cuda.md)
 - OS-SART 基准包含 160³ 和 256³ 锥束前向、反传和适用时的二阶导数，实测 2DeteCT 实验另用隔离视角评估端到端训练。 [显存与梯度](DEVELOPMENT_GUIDE.md#os-sart-训练内存) · [实测训练](CT_RAW_VALIDATION.md#实测低剂量-os-sart-训练)
 - MRI、SPECT、PET、超声和 OCT 的基准分别记录主要算子耗时、CPU/CUDA 偏差、适用的梯度精度与训练结果。 [多模态基准](DEVELOPMENT_GUIDE.md#多模态体模) · [MRI 验证](MRI_VALIDATION.md)
+- CT 缺测体模覆盖 72.40% 的目标射线。CPU 上，CGLS 使用布尔覆盖掩膜后，图像相对 L2 从 74.22% 降至 9.79%，缺测射线重投影相对 L2 从 41.89% 降至 6.10%。代码另对照小规模稠密求解及测量梯度，并用人为加入探测器缺口的 2DeteCT 实测数据评估留出视角。[体模](../examples/masked_ct_rebin.py) · [实测掩膜](CT_RAW_VALIDATION.md#实测低剂量投影的缺测掩膜)
+- Bonn 7 T 螺旋 MRI 上，密度补偿的 NUFFT 伴随将留出复 k 空间相对 L2 从 61.62% 降至 30.55%。伴随重建使用同一固定轨迹和线圈标定。[Bonn 密度补偿](MRI_VALIDATION.md#bonn-螺旋的密度补偿)
+
+### 固定几何的 CT 重排
+
+同一份 float32 输入在 `1200×912` 扇束和 `600×912` 平行束之间双向重排。逐设备对照 v0.2.0 wheel，新旧输出的逐字节校验值与覆盖射线数匹配。两次交错对照各做 18 次同步测量，下表取两次进程中位数的中位数。CPU 为 Xeon Gold 6548Y+ 上固定的 4 核，GPU 为共享的 NVIDIA L40。两者均使用 PyTorch 2.9.1。[基准脚本](../benchmark_results/benchmark_ct_rebin.py)
+
+| 设备 | 方向 | v0.2.0 单次 | 当前单次 | 几何准备 | 计划首次应用 | 计划稳态 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| CPU | 扇束 → 平行束 | 29.49 ms | 30.23 ms | 26.21 ms | 4.25 ms | 2.83 ms |
+| CPU | 平行束 → 扇束 | 118.67 ms | 123.53 ms | 116.39 ms | 9.08 ms | 5.74 ms |
+| L40 | 扇束 → 平行束 | 29.25 ms | 29.30 ms | 28.97 ms | 2.68 ms | 0.25 ms |
+| L40 | 平行束 → 扇束 | 122.53 ms | 118.73 ms | 113.42 ms | 4.60 ms | 0.21 ms |
+
+表内几何准备采用默认 CPU 路径。计划也可使用 `device="cuda"` 准备几何。计划首次应用包括插值表在计算设备上的初始化。基准已预热设备与单次 API，时间不含进程启动和输入生成。
 
 [安装与打包](PACKAGING.md) 给出从 wheel 安装后执行源码包测试和体模的命令。实测数据按各实验的来源和校验值单独获取。
 

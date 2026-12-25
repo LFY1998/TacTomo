@@ -12,6 +12,7 @@ from tactomo.core import ExecutionConfig, ImagingSystem, TensorType
 from tactomo.core.tensors import as_tensor, prepare_tensor, restore_tensor
 
 from ._count_decomposition import fit_count_covariance
+from ._count_rng import independent_count_generator
 from ._decomposition import fit_material_paths, fit_nonlinear_material_paths, fit_panel_material_paths
 from ._joint_reconstruction import fit_nonnegative_image
 from .config import ReconstructionConfig
@@ -415,21 +416,23 @@ class SpectralCT(ImagingSystem[TensorType, TensorType]):
         destination = tensor.device if isinstance(data, torch.Tensor) else self.device
         return prepare_tensor(tensor, self._execution, device=self.device, dtype=dtype), destination
 
-    def _readout(self, fraction: torch.Tensor, mixing: torch.Tensor, sample: bool, generator) -> torch.Tensor:
+    def _readout(
+        self, fraction: torch.Tensor, mixing: torch.Tensor, sample: bool, count_generator, read_noise_generator,
+    ) -> torch.Tensor:
         readout = self._counting_readout
         if readout is not None:
-            signal = readout.sample(fraction, generator) if sample else readout.means(fraction)
+            signal = readout.sample(fraction, count_generator) if sample else readout.means(fraction)
             signal = signal.flatten(-2)
         elif sample and self._photon_rates is not None:
             # Photons deposit their energy after sampling. The resulting signal
             # is compound Poisson, with variance sum(E**2 * rate).
             rates = fraction.unsqueeze(-2) * self._photon_rates
-            signal = self._sample_deposited_energy(rates, generator)
+            signal = self._sample_deposited_energy(rates, count_generator)
         else:
             signal = fraction @ mixing
             if sample:
-                signal = torch.poisson(signal, generator=generator)
-        return self._electronic_readout(signal, sample, generator)
+                signal = torch.poisson(signal, generator=count_generator)
+        return self._electronic_readout(signal, sample, read_noise_generator)
 
     def _electronic_readout(self, signal, sample, generator):
         if not (sample and self._localized_fraction):
@@ -480,35 +483,35 @@ class SpectralCT(ImagingSystem[TensorType, TensorType]):
                 signal = torch.poisson(signal, generator=generator)
         return signal.flatten(-2)
 
-    def _scatter_photon_readout(self, shaped, incident, sample, generator, scatter_only):
+    def _scatter_photon_readout(self, shaped, incident, sample, count_generator, read_noise_generator, scatter_only):
         # Store scattered photons independently of source spectra. A bin may
         # receive down-scattered photons despite having no primary photons.
         scattered = self._scatter(shaped, incident).flatten(1, -3)
         if scatter_only and self._counting_readout is None:
             return self._absolute_photon_signal(scattered, False, None)
         primary = (shaped.unsqueeze(-2) * incident).flatten(1, -3)
-        signal = self._absolute_photon_signal(primary + scattered, sample, generator)
+        signal = self._absolute_photon_signal(primary + scattered, sample, count_generator)
         if scatter_only:
             return signal - self._absolute_photon_signal(primary, False, None)
-        return self._electronic_readout(signal, sample, generator)
+        return self._electronic_readout(signal, sample, read_noise_generator)
 
-    def _field_readout(self, transmission, ray_start, sample, generator, panel_weights):
+    def _field_readout(self, transmission, ray_start, sample, count_generator, read_noise_generator, panel_weights):
         spectra = self._panel_spectra.flatten(0, -3)
         count = transmission.shape[-2]
         if panel_weights is not None:
             shaped = transmission.unflatten(-2, (-1, spectra.shape[0]))
             signal = torch.einsum("...de,dce->...dc", shaped, panel_weights).flatten(1, 2)
             if sample:
-                signal = torch.poisson(signal, generator=generator)
+                signal = torch.poisson(signal, generator=count_generator)
         elif count > spectra.shape[0]:
             shaped = transmission.unflatten(-2, (-1, spectra.shape[0]))
-            signal = self._absolute_photon_signal(shaped.unsqueeze(-2) * spectra, sample, generator)
+            signal = self._absolute_photon_signal(shaped.unsqueeze(-2) * spectra, sample, count_generator)
             signal = signal.flatten(1, 2)
         else:
             offset = ray_start % spectra.shape[0]
             incident = spectra[offset:offset + count]
-            signal = self._absolute_photon_signal(transmission.unsqueeze(-2) * incident, sample, generator)
-        return self._electronic_readout(signal, sample, generator)
+            signal = self._absolute_photon_signal(transmission.unsqueeze(-2) * incident, sample, count_generator)
+        return self._electronic_readout(signal, sample, read_noise_generator)
 
     def _focal_transmissions(self, scene, attenuation, rays_per_view, chunk):
         projector = self._ct.projector
@@ -542,6 +545,7 @@ class SpectralCT(ImagingSystem[TensorType, TensorType]):
 
     def _scan_tensor(self, scene, *, sample=False, generator=None, scatter_only=False):
         paths = self._ct.projector._project_norm(scene).flatten(2) if not self._focal_samples else None
+        count_generator = independent_count_generator(scene, generator) if sample and self.read_noise_std else generator
         # Disable AMP for attenuation exponents and measurements in photon/energy units.
         with torch.autocast(device_type=self.device.type, enabled=False):
             attenuation = self._attenuation * self._millimeters
@@ -587,7 +591,9 @@ class SpectralCT(ImagingSystem[TensorType, TensorType]):
                     shaped = transmittance.reshape(scene.shape[0], views, *panel, attenuation.shape[-1])
                     incident = self._panel_spectra if self._panel_spectra is not None else self._scatter_spectra
                     if incident is not None:
-                        signal = self._scatter_photon_readout(shaped, incident, sample, generator, scatter_only)
+                        signal = self._scatter_photon_readout(
+                            shaped, incident, sample, count_generator, generator, scatter_only,
+                        )
                         blocks.append(self._spread_flat_panels(signal) if scatter_only else signal)
                         continue
                     scatter = self._scatter(shaped).flatten(1, -2)
@@ -602,9 +608,11 @@ class SpectralCT(ImagingSystem[TensorType, TensorType]):
                         continue
                     transmittance = transmittance + scatter
                 if self._panel_spectra is None:
-                    blocks.append(self._readout(transmittance, mixing, sample, generator))
+                    blocks.append(self._readout(transmittance, mixing, sample, count_generator, generator))
                 else:
-                    blocks.append(self._field_readout(transmittance, ray_start, sample, generator, panel_weights))
+                    blocks.append(self._field_readout(
+                        transmittance, ray_start, sample, count_generator, generator, panel_weights,
+                    ))
                     ray_start += transmittance.shape[-2]
             signal = torch.cat(blocks, dim=1).transpose(1, 2)
             if scatter_only and self.gain != 1:
@@ -691,10 +699,10 @@ class SpectralCT(ImagingSystem[TensorType, TensorType]):
         flat, dark = self._calibration_fields(calibration)
         return _normalized_intensity(primary, flat=flat, dark=dark) * self._open_beam()
 
-    def _line_integrals(self, data: torch.Tensor, scatter, calibration) -> torch.Tensor:
+    def _line_integrals(self, data: torch.Tensor, scatter, calibration, *, minimum_transmission=1e-6) -> torch.Tensor:
         primary = self._primary_signal(data, scatter)
         flat, dark = self._calibration_fields(calibration)
-        return intensity_to_line_integrals(primary, flat=flat, dark=dark)
+        return intensity_to_line_integrals(primary, flat=flat, dark=dark, minimum_transmission=minimum_transmission)
 
     def line_integrals(
         self, measurements: TensorType, *, scatter: TensorType | None = None,
@@ -766,14 +774,17 @@ class SpectralCT(ImagingSystem[TensorType, TensorType]):
         equivalent = equivalent.reshape(table.shape[0], data.shape[0], *data.shape[3:]).transpose(0, 1)
         return restore_tensor(equivalent.reshape(data.shape), self._execution, device=destination)
 
+    def _reconstruct_tensor(self, data, *, scatter=None, calibration=None, minimum_transmission=1e-6):
+        corrected = self._line_integrals(data, scatter, calibration, minimum_transmission=minimum_transmission)
+        return self._ct.reconstruct(corrected.flatten(1, 2)).unflatten(1, self._weights.shape[:2])
+
     def reconstruct(
         self, measurements: TensorType, *, scatter: TensorType | None = None,
         calibration: FlatFieldCalibration | None = None,
     ) -> TensorType:
         """Reconstruct an apparent attenuation image for each exposure and readout bin."""
         data, destination = self._input(measurements)
-        corrected = self._line_integrals(data, scatter, calibration)
-        image = self._ct.reconstruct(corrected.flatten(1, 2)).unflatten(1, self._weights.shape[:2])
+        image = self._reconstruct_tensor(data, scatter=scatter, calibration=calibration)
         return restore_tensor(image, self._execution, device=destination)
 
     def _count_material_paths(self, data, scatter, calibration, covariance, iterations):

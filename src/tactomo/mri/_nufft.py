@@ -20,8 +20,7 @@ class _GridPlan(NamedTuple):
     deapodization: torch.Tensor
 
 
-def make_grid_plan(image_shape, trajectory):
-    """Calibrate the two separable stencils and the image-domain correction."""
+def _interpolation_stencils(image_shape, trajectory):
     points = trajectory.to(torch.float64).remainder(1)
     grid_size = points.new_tensor([2 * size for size in image_shape])
     location = points * grid_size
@@ -31,16 +30,20 @@ def make_grid_plan(image_shape, trajectory):
     normalization = torch.special.i0(points.new_tensor(_BETA))
     weights = torch.special.i0(_BETA * (1 - distance.square()).clamp_min_(0).sqrt_()) / normalization
     indices = nearest.remainder(grid_size.to(torch.int64)[None, :, None]).contiguous()
+    return indices, weights.to(trajectory.dtype).contiguous(), normalization
+
+
+def make_grid_plan(image_shape, trajectory):
+    """Calibrate the two separable stencils and the image-domain correction."""
+    indices, weights, normalization = _interpolation_stencils(image_shape, trajectory)
     correction = []
     for size in image_shape:
-        coordinates = torch.arange(size, device=points.device, dtype=points.dtype) - size // 2
+        coordinates = torch.arange(size, device=trajectory.device, dtype=torch.float64) - size // 2
         argument = (math.pi * _WIDTH / (2 * size)) * coordinates
         root = (_BETA**2 - argument.square()).sqrt_()
         correction.append((normalization / _WIDTH) * root / root.sinh())
     deapodization = (correction[0][:, None] * correction[1][None, :]) / math.sqrt(math.prod(image_shape))
-    return _GridPlan(
-        indices, weights.to(trajectory.dtype).contiguous(), deapodization.to(trajectory.dtype),
-    )
+    return _GridPlan(indices, weights, deapodization.to(trajectory.dtype))
 
 
 def _resample(data, indices, weights, grid_shape, workspace_bytes, transpose):
@@ -81,6 +84,18 @@ def _resample(data, indices, weights, grid_shape, workspace_bytes, transpose):
                 gathered = source[batch].index_select(-1, linear).unflatten(-1, kernel.shape)
                 destination[batch, block] = gathered.mul_(kernel).sum(-1)
     return output
+
+
+def density_compensation(image_shape, trajectory, iterations, workspace_bytes):
+    """Apply the Pipe–Menon update with the positive gridding stencil Gram operator."""
+    indices, kernel, _ = _interpolation_stencils(image_shape, trajectory)
+    grid_shape = tuple(2 * size for size in image_shape)
+    values = trajectory.new_ones(trajectory.shape[0])
+    for _ in range(iterations):
+        grid = _resample(values, indices, kernel, grid_shape, workspace_bytes, True)
+        response = _resample(grid, indices, kernel, grid_shape, workspace_bytes, False)
+        values = values / response
+    return values / values.sum() * math.prod(image_shape)
 
 
 def _gridded_transform(data, indices, weights, deapodization, workspace_bytes, transpose):

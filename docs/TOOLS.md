@@ -2,8 +2,9 @@
 
 | 模块 | 工具 | 用途 |
 | --- | --- | --- |
-| `tactomo.ct.tools` | `fan_to_parallel`、`parallel_to_fan`、`cone_to_fan_slice`、`reproject` | 重排二维投影、提取共面探测器行、在另一采集几何上生成投影 |
-| `tactomo.mri.tools` | `trajectory_to_cycles_per_pixel`、`extract_cartesian_acs` | 转换设备轨迹的坐标顺序和单位，截取中心 ACS |
+| `tactomo.ct.tools` | `fan_to_parallel`、`parallel_to_fan`、`PlanarRebinPlan`、`cone_to_fan_slice`、`reproject` | 重排二维投影、复用重排计划、提取共面探测器行、在另一采集几何上生成投影 |
+| `tactomo.ct.tools` | `simulate_metal_artifacts`、`simulate_low_dose` | 生成配对的金属伪影数据、在投影域仿真低剂量噪声 |
+| `tactomo.mri.tools` | `trajectory_to_cycles_per_pixel`、`extract_cartesian_acs`、`estimate_density_compensation` | 转换设备轨迹的坐标顺序和单位，截取中心 ACS，估计非笛卡尔密度权重 |
 | `tactomo.spect.tools` | `triple_energy_window_scatter` | 用两侧能窗估计光峰窗散射计数及泊松方差 |
 | `tactomo.pet.tools` | `histogram_coincidences` | 将列表模式事件分箱为符合计数和 TOF 直方图 |
 | `tactomo.ultrasound.tools` | `rf_to_iq`、`rf_envelope`、`rf_to_bmode` | RF 复解调、包络提取和 B 模式对数压缩 |
@@ -32,6 +33,8 @@ parallel_data, covered = fan_to_parallel(
 )
 ```
 
+反复处理同一对参数化几何时，可构造一次 `PlanarRebinPlan(source_geometry, target_geometry)`，再调用 `plan(sinogram, fill_value=..., return_mask=True)`。计划复用固定几何的插值索引和权重，也接受不同的前导批次维度。构造时默认用 CPU 准备几何，可用 `device="cuda"` 加速这一过程。应用时按输入设备执行，并缓存最近使用的设备和计算精度对应的索引与权重。返回的 `covered` 可作为采用 `CGLSConfig` 的扫描仪的重建权重。[重排与缺测重建示例](../examples/masked_ct_rebin.py)
+
 共面提取返回 `(fan_data, fan_geometry)`。默认读取实际落在源平面的探测器行。偶数行探测器的源平面可能在两行之间，可显式选 `interpolation="linear"` 近似该虚拟行。二维重建的 `(H,W)` 对应锥束体积中的 `(Y,X)`。跨三维轨迹时，`reproject()` 先逆解源数据，再用目标几何生成线积分。结果受源数据覆盖和重建误差影响。[螺旋 CT 重建](QUICKSTART.md#螺旋-ct-重建)
 
 ```python
@@ -43,7 +46,51 @@ synthetic_circular = reproject(helical_data, helical_scanner, circular_scanner)
 synthetic_parallel_slice = reproject(helical_data, helical_scanner, parallel_scanner, axial_slice=8)
 ```
 
-## MRI 轨迹与 ACS
+## CT 金属伪影和低剂量噪声
+
+`simulate_metal_artifacts()` 接受配置好的 `SpectralCT` 和含金属的材料分数图。用 `metal_material_indices` 标记金属材料轴上的索引，再给出同网格的无金属 `reference_scene`，或指定接收金属分数的 `replacement_material_index`。扫描仪的能谱、探测器、散射和重建配置共同决定结果。[能谱与探测器配置](CT_PHYSICS.md)
+
+```python
+import torch
+
+from tactomo.ct.tools import simulate_metal_artifacts
+
+generator = torch.Generator(device=scanner.device).manual_seed(7)
+pair = simulate_metal_artifacts(
+    scanner, scene, metal_material_indices=(1,), replacement_material_index=0,
+    generator=generator,
+)
+training_input = pair.noisy_reconstruction
+training_target = pair.reference_reconstruction
+```
+
+返回值包括三组读数 `expected_readout`、`sampled_readout`、`reference_readout`，以及对应的 `noiseless_reconstruction`、`noisy_reconstruction`、`reference_reconstruction`。`metal_trace` 是名义射线是否穿过金属的布尔掩膜，布局为 `BAU` 或 `BAUV`，不含曝光和能窗轴。有限焦点、散射及面板展宽可影响掩膜以外的读数。参考重建沿用同一多色协议，保留背景材料的束硬化。`minimum_transmission` 默认 `1e-6`，控制极低读数在取对数前的限幅。
+
+`simulate_low_dose(counts, dose_fraction, input_kind=...)` 在投影域模拟固定谱形下的相对光通量变化。`dose_fraction` 可以是 `(0, 1]` 内的标量，也可按视角或探测单元广播到读数形状。
+
+| `input_kind` | 输入数据 | 噪声模型 |
+| --- | --- | --- |
+| `"expected_photons"` | 原曝光的期望光子计数 | 均值乘剂量比例后重新做泊松采样。可在采样后施加 `gain`、`dark_offset` 和独立的 `read_noise_std` |
+| `"observed_counts"` | 线性光子计数探测器的原始整数计数，能窗互斥 | 对已有光子做二项抽稀。配对的高低剂量数据共享部分噪声 |
+
+```python
+from tactomo.ct import FlatFieldCalibration
+from tactomo.ct.tools import simulate_low_dose
+
+dose = 0.25
+low = simulate_low_dose(high_raw_counts, dose, input_kind="observed_counts", generator=generator)
+image = scanner.reconstruct(low, calibration=FlatFieldCalibration(flat=high_air_counts * dose))
+```
+
+上例使用零偏置、单位增益的线性光子计数设置。重建须配对相同曝光下的空束。增益和暗场开启时，期望读数模式对应 `gain * dose * high_air_photons + dark_offset`。线积分、能量积分 ADU 和发生脉冲堆积的计数无法直接作为抽稀输入。从材料图仿真能量积分或堆积时，直接缩放原 `XRaySpectrum.photons`，以同一探测器构造低通量 `SpectralCT`，并用这个扫描仪的 `sample()` 和 `air_scan()`。如果改变曝光时长，通量相关的探测器配置也应使用对应曝光时间。[探测器采样与标定](CT_DETECTOR.md) · [投影域抽稀实验](https://pubmed.ncbi.nlm.nih.gov/32294635/)
+
+金属工具使用扫描仪配置的 CPU 或 CUDA 设备；低剂量工具默认跟随张量设备，并支持 NumPy 输入显式指定 `device="cuda"`。随机采样使用计算设备上的 `torch.Generator`。示例使用按 1 keV 积分的有滤过钨靶谱，可选生成两种工具的对照图。[示例](../examples/ct_artifact_simulation.py) · [管谱生成方法](https://doi.org/10.1002/mp.14945)
+
+```bash
+python examples/ct_artifact_simulation.py --device cuda --verify --figure /tmp/ct-artifacts.png
+```
+
+## MRI 轨迹、ACS 与密度补偿
 
 `trajectory_to_cycles_per_pixel()` 将设备坐标转换到 `NonCartesianMRI` 使用的 `(ky,kx)` cycles/pixel。显式声明 `xy` 或 `yx` 顺序。物理单位 `cycles/mm`、`rad/mm` 需要传入 `(dy,dx)`，`cycles/fov` 需要目标 `(H,W)`。它保留样本顺序和前导轴。接入算子前应将坐标和 k 空间数据按相同样本顺序整理。`extract_cartesian_acs(kspace, (h,w))` 从 DC 居中的末两轴取中心窗口，保留线圈轴，并返回切片视图。[MRI 采集与标定](MRI.md) · [MRD 原始采集格式](https://ismrmrd.readthedocs.io/en/stable/mrd_raw_data.html)
 
@@ -55,6 +102,8 @@ trajectory_kykx = trajectory_to_cycles_per_pixel(
 )
 acs = extract_cartesian_acs(centered_kspace, (24, 24))
 ```
+
+`estimate_density_compensation(trajectory, image_shape)` 为非笛卡尔二维轨迹估计密度补偿权重。输入是与测量顺序一致的 `(N,2)`、单位为 cycles/pixel 的 `(ky,kx)` 坐标。权重可用于带密度补偿的 gridding 伴随或灵敏度标定。[MRI 密度补偿用法](MRI.md#非笛卡尔密度补偿)
 
 ## PET 列表模式与 SPECT 散射
 

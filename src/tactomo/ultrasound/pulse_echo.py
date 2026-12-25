@@ -48,17 +48,17 @@ class PulseEchoUltrasound(LinearImagingSystem[TensorType, TensorType]):
         self._layout = layout
         self._execution = execution
         pulse_start = _finite("pulse_start", pulse_start)
-        waveform = fixed_pulse(pulse)
         device = execution.resolve_device()
+        waveform = fixed_pulse(pulse, device)
         self.register_buffer("_placement", torch.empty(0, dtype=torch.bool, device=device), persistent=False)
 
-        transport, energy = build_delay_operator(geometry, waveform.double().numpy(), pulse_start)
+        transport, energy = build_delay_operator(geometry, waveform, pulse_start)
         # The delay tables and waveform are fixed for this acquisition and
         # should not be replaced by DDP buffer synchronization.
-        self._delays = transport.to(device)
+        self._delays = transport
         self._delays_transpose = self._delays.transpose(0, 1).coalesce()
-        self._pulse = waveform.flip(0).reshape(1, 1, -1).to(device)
-        self._energy = energy.to(device)
+        self._pulse = waveform.flip(0).reshape(1, 1, -1)
+        self._energy = energy
 
     @property
     def geometry(self) -> PulseEchoGeometry:

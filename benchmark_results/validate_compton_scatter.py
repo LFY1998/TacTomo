@@ -72,20 +72,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--histories", type=int, default=2_000_000)
     parser.add_argument("--seed", type=int, default=30415)
+    parser.add_argument("--device", default="cpu", help="Device for independent quadrature and transport.")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     torch.set_num_threads(min(4, torch.get_num_threads()))
 
     fitted_slab = water_slab(30)
-    moderate = fitted_slab.quadrature(depth_order=12, pixel_order=8)
-    reference = fitted_slab.quadrature(depth_order=28, pixel_order=16)
-    mc = fitted_slab.monte_carlo(args.histories, seed=args.seed)
+    moderate = fitted_slab.quadrature(depth_order=12, pixel_order=8, device=args.device)
+    reference = fitted_slab.quadrature(depth_order=28, pixel_order=16, device=args.device)
+    mc = fitted_slab.monte_carlo(args.histories, seed=args.seed, device=args.device)
     fraction, sigma = fit_gaussian(fitted_slab, reference.scatter.sum(axis=0))
     precise = reference.scatter.sum(axis=(1, 2))
     sampled = mc.scatter.sum(axis=(1, 2))
     standard_error = np.sqrt(precise * (1 - precise) / args.histories)
     report = {
         "incident_energy_kev": fitted_slab.energy_kev,
+        "reference_device": args.device,
         "air_gap_mm": fitted_slab.air_gap_mm,
         "energy_window_edges_kev": fitted_slab.energy_edges_kev.tolist(),
         "quadrature_relative_error_by_window": ((moderate.scatter.sum(axis=(1, 2)) - precise) / precise).tolist(),
@@ -101,7 +103,7 @@ def main():
     }
     for thickness in (90, 150):
         slab = replace(fitted_slab, thickness_mm=thickness)
-        transfer = slab.quadrature(depth_order=28, pixel_order=16)
+        transfer = slab.quadrature(depth_order=28, pixel_order=16, device=args.device)
         report["thickness_transfer"].append(compare(slab, transfer, fraction, sigma))
     serialized = json.dumps(report, indent=2, allow_nan=False)
     if args.output is not None:
