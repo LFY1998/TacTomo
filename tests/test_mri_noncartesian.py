@@ -6,7 +6,7 @@ import torch
 
 from tactomo import ExecutionConfig
 from tactomo.mri import CartesianMRI, NonCartesianMRI
-from tactomo.mri import noncartesian
+from tactomo.mri import _nufft_cuda, noncartesian
 
 
 DEVICES = (
@@ -98,6 +98,82 @@ def test_gridding_calibration_is_shared_safely_between_cuda_streams():
     torch.cuda.current_stream().wait_stream(producer)
     torch.cuda.current_stream().wait_stream(consumer)
     torch.testing.assert_close(second, first, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+def test_fused_nufft_matches_torch_for_strided_inputs_and_backward(dtype, monkeypatch):
+    rng = torch.Generator(device="cuda").manual_seed(387)
+    trajectory = torch.rand(277, 2, device="cuda", generator=rng) - 0.5
+    if not _nufft_cuda.available(trajectory):
+        pytest.skip("Native NUFFT kernels unavailable")
+    trajectory[-4:] = trajectory[:4]
+    model = NonCartesianMRI(
+        (17, 10), trajectory, backend="nufft", execution=ExecutionConfig(device="cuda", differentiable=True),
+    )
+    # Both polarities of Fourier shift, non-contiguous samples and a conjugate
+    # view exercise the raw-pointer layout of the accelerated path.
+    image = torch.randn(2, 1, 17, 20, dtype=dtype, device="cuda", generator=rng)[..., ::2].requires_grad_()
+    probe = torch.randn(2, 1, 554, dtype=dtype, device="cuda", generator=rng)[..., ::2]
+    encoded = model(image)
+    adjoint = model.adjoint(probe)
+    gradient, = torch.autograd.grad(encoded, image, probe.conj())
+    with monkeypatch.context() as deterministic:
+        deterministic.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
+        assert not _nufft_cuda.available(probe, spread=True)
+        torch.testing.assert_close(model.adjoint(probe), adjoint)
+    monkeypatch.setattr(_nufft_cuda, "_kernels", lambda index: None)
+    expected = model(image)
+    expected_gradient, = torch.autograd.grad(expected, image, probe.conj())
+    torch.testing.assert_close(encoded, expected)
+    torch.testing.assert_close(adjoint, model.adjoint(probe))
+    torch.testing.assert_close(gradient, expected_gradient)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("shape, samples", [((51, 65), 8313), ((3, 5), 8192)])
+def test_nufft_tiles_handle_wrapped_halos_duplicate_points_and_tails(shape, samples, monkeypatch):
+    rng = torch.Generator(device="cuda").manual_seed(583)
+    trajectory = torch.rand(samples, 2, device="cuda", generator=rng) - 0.5
+    if not _nufft_cuda.available(trajectory, spread=True):
+        pytest.skip("Native NUFFT spreading unavailable")
+    # The stencil at zero crosses both periodic boundaries. More than a block
+    # of repeated samples forces separate partial tiles to share grid cells.
+    trajectory[:385] = 0
+    trajectory[-2:] = torch.tensor([[0.5, -0.5], [1.5, 0.5]])
+    model = NonCartesianMRI(
+        shape, trajectory, backend="nufft", execution=ExecutionConfig(device="cuda", differentiable=True),
+        workspace_bytes=16384,
+    )
+    scene = torch.randn(2, 1, *shape, device="cuda", dtype=torch.complex64, generator=rng, requires_grad=True)
+    samples_view = torch.randn(2, 1, samples * 2, device="cuda", dtype=torch.complex64, generator=rng)[..., 1::2]
+    signal = model(scene)
+    plan = model._gridding_plan().spread_plan
+    assert plan is not None
+    adjoint = model.adjoint(samples_view)
+    gradient, = torch.autograd.grad(signal, scene, samples_view)
+    model.trajectory[::3] += 0.25
+    updated = model.adjoint(samples_view)
+    assert model._gridding_plan().spread_plan is not plan
+
+    def fail_sort(*args):
+        raise torch.cuda.OutOfMemoryError("no sort workspace")
+
+    with monkeypatch.context() as constrained:
+        constrained.setattr(_nufft_cuda, "spread_plan", fail_sort)
+        model.trajectory.add_(0)  # Rebuild the plan for the same trajectory.
+        fallback = model.adjoint(samples_view)
+        assert model._gridding_plan().spread_plan is None
+        assert (updated - fallback).norm() < fallback.norm() * 3e-6
+
+    monkeypatch.setattr(_nufft_cuda, "_kernels", lambda index: None)
+    expected_updated = model.adjoint(samples_view)
+    assert (updated - expected_updated).norm() < expected_updated.norm() * 3e-6
+    model.trajectory.copy_(trajectory)
+    torch.testing.assert_close(signal, model(scene), rtol=3e-5, atol=1e-5)
+    expected = model.adjoint(samples_view)
+    for value in (adjoint, gradient):
+        assert (value - expected).norm() < expected.norm() * 3e-6
 
 
 @pytest.mark.parametrize("device", DEVICES)

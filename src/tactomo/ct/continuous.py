@@ -11,7 +11,7 @@ from torch.utils.checkpoint import checkpoint as recompute
 
 from tactomo.core import ExecutionConfig, TensorType
 
-from ._continuous_rays import clip_planar_rays, planar_ray_data
+from ._continuous_rays import centered_planar_vectors, clip_planar_rays, planar_ray_data
 from ._continuous_sampling import CTRayBatch, as_planar_ray_indices, sample_planar_rays, validate_ray_generator
 from .geometry import FanBeamGeometry, ParallelBeamGeometry
 from .geometry.base import fixed_tuple, positive_count
@@ -114,6 +114,7 @@ class ContinuousCTProjector:
         field: Callable[[torch.Tensor], torch.Tensor],
         ray_indices: TensorType | None = None,
         *,
+        view_vectors: torch.Tensor | None = None,
         samples_per_ray: int = 64,
         jitter: bool = False,
         generator: torch.Generator | None = None,
@@ -129,6 +130,12 @@ class ContinuousCTProjector:
         occurrence, shared across that ray's strata, and is independent of
         ``ray_chunk_size`` for a fixed generator state and ray selection.
 
+        Optional ``view_vectors`` are differentiable poses in the same world
+        coordinates and ``(A, 6)`` order as ``geometry.view_vectors``. Pass all
+        views even for selected rays. The image center and FOV remain fixed.
+        Ray clipping is piecewise differentiable away from changes of face
+        or visibility. With no override, reuse the fixed geometry tables.
+
         By default the number of rays per chunk targets 65,536 field points.
         With ``checkpoint=True``, recompute the coordinates and field
         activations per chunk during ordinary eager autograd backward.
@@ -142,13 +149,16 @@ class ContinuousCTProjector:
             raise TypeError("jitter and checkpoint must be bools")
 
         views, detectors = self.projection_shape
+        vectors = self._vectors if view_vectors is None else centered_planar_vectors(
+            view_vectors, self._center, views, fan=self._fan,
+        )
         full = ray_indices is None
         indices = (
             torch.arange(views * detectors, device=self.device) if full else
             as_planar_ray_indices(ray_indices, projection_shape=self.projection_shape, device=self.device)
         )
         if not indices.numel():
-            return torch.empty(0, device=self.device, dtype=self.dtype)
+            return vectors[:0, 0].to(self.dtype, copy=True)
         if jitter:
             validate_ray_generator(generator, self.device)
             offsets = torch.rand(indices.shape, device=self.device, dtype=torch.float64, generator=generator)
@@ -156,9 +166,9 @@ class ContinuousCTProjector:
             offsets = self._center.new_tensor(0.5).expand_as(indices)
         strata = torch.arange(samples_per_ray, device=self.device, dtype=torch.float64)
 
-        def integrate(ray_ids, phase):
+        def integrate(ray_ids, phase, poses):
             entry, displacement, lengths = clip_planar_rays(
-                self._vectors, self._half_extent, detectors, ray_ids, fan=self._fan,
+                poses, self._half_extent, detectors, ray_ids, fan=self._fan,
             )
             fractions = (strata + phase[:, None]) / samples_per_ray
             relative = entry[:, None, :] + fractions[..., None] * displacement[:, None, :]
@@ -172,7 +182,8 @@ class ContinuousCTProjector:
         use_checkpoint = checkpoint and torch.is_grad_enabled()
         chunks = zip(indices.split(int(ray_chunk_size)), offsets.split(int(ray_chunk_size)))
         result = torch.cat([
-            recompute(integrate, rays, phase, use_reentrant=False) if use_checkpoint else integrate(rays, phase)
+            recompute(integrate, rays, phase, vectors, use_reentrant=False)
+            if use_checkpoint else integrate(rays, phase, vectors)
             for rays, phase in chunks
         ])
         return result.reshape(self.projection_shape) if full else result

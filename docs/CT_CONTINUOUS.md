@@ -40,6 +40,42 @@ for _ in range(100):
 
 不传 `ray_indices` 时，`project()` 返回完整的 `(A, U)` 投影。`sample_rays()` 接受 NumPy 与 Torch 测量，结果始终是计算设备上的 Torch 张量。训练时可先将测量和有效掩膜放到该设备上。
 
+## 通过投影误差优化几何
+
+`project(field, view_vectors=poses)` 接受形状为 `(A, 6)` 的 float32 或 float64 稠密 Torch 张量。每行依次包含平行射线方向或扇束源位置、探测器中心和 U 轴像素步长，均按 XY 排列，约定与 `geometry.view_vectors` 相同。方向无量纲，位置和步长使用世界坐标下的几何单位。即使本次只选部分射线，也应传入全部视角。重复射线的梯度累加到相应视角，未选中和未穿过视野的射线对几何梯度贡献为零。
+
+下面用一个共享标量修正探测器沿 U 轴的物理偏移。`field` 表示已知标定体模，`measured` 为对应实测线积分。
+
+```python
+base = torch.tensor(geometry.view_vectors, dtype=torch.float64, device=projector.device)
+primary, center, step = base.split(2, dim=1)
+u = step / torch.linalg.vector_norm(step, dim=1, keepdim=True)
+shift = torch.nn.Parameter(base.new_zeros(()))
+optimizer = torch.optim.Adam([shift], lr=0.03)
+
+for _ in range(80):
+    optimizer.zero_grad(set_to_none=True)
+    poses = torch.cat((primary, center + shift * u, step), dim=1)
+    batch = projector.sample_rays(measured, 512)
+    prediction = projector.project(
+        field, batch.ray_indices, view_vectors=poses, ray_chunk_size=128, checkpoint=True,
+    )
+    loss = (prediction - batch.measurements).square().mean()
+    loss.backward()
+    optimizer.step()
+```
+
+每次调用都保留坐标变换的计算图，视野和参考图像中心固定，原始几何不变。可从可训练的角度、平移、间距参数用 Torch 运算构造各行。转换到投影器设备后以 float64 减去参考中心，再用投影器配置的精度求场值。大世界坐标建议从源头保留双精度。训练期间须确保参数有限、射线方向和探测器步长非零，且射线能横穿探测器线。传入动态位姿时每次投影检查一次完整视角表，在 CUDA 上包含一次标量同步。省略时直接复用固定几何。
+
+射线裁剪在可见性改变、命中视野角点或触发近平行阈值时可能不可微。联合优化物体和几何时，物体平移与设备偏移可能难以区分。建议先用已知体模或固定参考位姿约束问题，再逐步放开参数。离散 CT 的重建与 [标定表解析识别](CT_ANALYTIC_CALIBRATION.md) 使用固定几何。
+
+[偏移反演示例](../examples/refine_ct_geometry.py) 用 20 个视角生成合成数据，其中 15 帧训练、5 帧留出。探测器沿 U 轴的偏移为 `0.54 − 0.23 sin(2θ)` mm。固定几何用每条射线 192 个采样点生成测量，优化用 48 个点，留出评估用 96 个点。CPU 和 L40 运行时，两种束形的两个系数误差均小于 `5e-7` mm。扇束留出投影相对 L₂ 从 0.131 降至 `7.33e-8`，平行束从 0.243 降至 `2.03e-7`。该例使用已知体模、无噪声数据和匹配的偏移模型，实测数据还受噪声和模型误差影响。
+
+```bash
+python examples/refine_ct_geometry.py --beam fan --device cpu --checkpoint --verify
+python examples/refine_ct_geometry.py --beam parallel --device cuda --checkpoint --verify
+```
+
 ## 整图求值与显存
 
 `render(field, image_shape=(512, 512))` 在同一物理视野的像素中心上求值，返回 `(H, W)`。省略分辨率时使用几何的参考尺寸。图像列随 X 增大，行随 Y 增大，可与同一几何的离散 CT 图像对齐。显示时可用 `origin="lower"` 使 Y 轴朝上。

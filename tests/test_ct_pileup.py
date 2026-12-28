@@ -35,7 +35,6 @@ def test_monoenergetic_windows_and_material_gradient(device):
     if device == "cuda":
         if not torch.cuda.is_available():
             pytest.skip("requires CUDA")
-        pytest.importorskip("cupy")
     dead_time, integration_time = 0.04, 0.02
     exposures = (1.2, 0.6)
     scanner = _scanner(
@@ -198,7 +197,6 @@ def test_two_material_inverse_uses_calibrated_pulse_heights_and_spatial_illumina
     if device == "cuda":
         if not torch.cuda.is_available():
             pytest.skip("requires CUDA")
-        pytest.importorskip("cupy")
     geometry = FanBeamGeometry((4, 6), 3, 7, 22.0, 15.0, 1.43, pixel_size=0.83)
     config = PulsePileup(
         0.008, (1.0, 0.8), (20.0, 46.0, 65.0, 100.0), integration_time_s=0.0035,

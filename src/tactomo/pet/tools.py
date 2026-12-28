@@ -6,8 +6,8 @@ import numpy as np
 import torch
 
 from ..core import TensorType
+from ..core._mlem import real_tensor
 from .geometry import RingGeometry
-from .ring import _real_tensor
 from .tof import PETTimeOfFlight
 
 __all__ = ["histogram_coincidences"]
@@ -49,7 +49,7 @@ def histogram_coincidences(
     if (tof is None) != (time_difference_ps is None):
         raise ValueError("Provide both tof and time_difference_ps to bin TOF events.")
 
-    pairs = _real_tensor(detector_pairs, "detector_pairs")
+    pairs = real_tensor(detector_pairs, "detector_pairs")
     if pairs.ndim != 2 or pairs.shape[1] != 2:
         raise ValueError("detector_pairs must have shape (events, 2).")
     if pairs.dtype not in _INDEX_DTYPES:
@@ -70,7 +70,7 @@ def histogram_coincidences(
     if tof is None:
         counts = torch.bincount(lor[selected], minlength=geometry.n_lors)
     else:
-        times = _real_tensor(time_difference_ps, "time_difference_ps")
+        times = real_tensor(time_difference_ps, "time_difference_ps")
         if times.shape != first.shape:
             raise ValueError("time_difference_ps must contain one value per event.")
         if isinstance(time_difference_ps, torch.Tensor) and times.device != pairs.device:

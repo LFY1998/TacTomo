@@ -88,9 +88,9 @@ def _ultrasound(execution):
     ), phantom
 
 
-def _oct(execution):
-    samples, dk, refractive_index = 192, 18.0, 1.38
-    depth_grid = (math.pi / (refractive_index * samples * dk)) * np.arange(1, 81)
+def _oct(execution, *, samples=192, depths=80, dk=18.0):
+    refractive_index = 1.38
+    depth_grid = (math.pi / (refractive_index * samples * dk)) * np.arange(1, depths + 1)
     geometry = SpectralGeometry(4850.0 + dk * np.arange(samples), depth_grid, refractive_index=refractive_index)
     lateral = torch.arange(128)
     first_layer = 19 + torch.round(3 * torch.sin(lateral * 0.09)).long()
@@ -104,6 +104,7 @@ def _oct(execution):
 _FACTORIES = {"spect": _spect, "pet": _pet, "ultrasound": _ultrasound, "oct": _oct}
 _DEFAULT_MODALITIES = tuple(_FACTORIES)
 _FACTORIES["spect_collimator"] = _spect_collimator
+_FACTORIES["oct_matched"] = lambda execution: _oct(execution, samples=1024, depths=384, dk=3.0)
 
 
 def _synchronize(device):
@@ -231,11 +232,16 @@ def _run_modality(name, device, repeats, warmup, iterations, seed, compare_spect
     references = {
         "simulate": measurements, "adjoint": adjoint, "input_gradient": derivative, "reconstruct": reconstruction,
     }
-    reconstruction_errors = {"linear_field" if name == "oct" else "noiseless": _reconstruction_error(reconstruction, phantom)}
+    is_oct = isinstance(model, SpectralDomainOCT)
+    reconstruction_errors = {"linear_field" if is_oct else "noiseless": _reconstruction_error(reconstruction, phantom)}
     with torch.no_grad():
-        if name == "oct":
+        if is_oct:
             raw = model.interferogram(phantom)
+            _synchronize(device)
+            start = time.perf_counter()
             recovered = model.reconstruct_interferogram(raw)
+            _synchronize(device)
+            setup["first_interferogram_reconstruction_ms"] = (time.perf_counter() - start) * 1000
             reconstruction_errors["interferogram"] = _reconstruction_error(recovered, phantom)
             options["interferogram"] = lambda: model.interferogram(phantom)
             options["reconstruct_interferogram"] = lambda: model.reconstruct_interferogram(raw)

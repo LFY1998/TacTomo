@@ -19,7 +19,13 @@
 | `sim.adjoint(y)` | 离散投影矩阵的转置 |
 | `sim.reconstruct(y)` | 使用配置的算法恢复图像或体数据。CGLS 可传入 `weights` |
 
+带正则或非负约束的重建可将 `sim` 传给 [`tactomo.solvers.solve`](INVERSE_PROBLEMS.md)。优化源或探测器时调用 [`tactomo.ct.project_with_poses`](DIFFERENTIABLE_CT.md)，用张量传入当前位姿，几何对象提供固定网格和标称扫描尺寸。
+
+使用固定参考图像拟合少量标定参数时，见 [`fit_ct_poses` 与 Huber 损失](CT_POSE_FIT.md)。读取大型测量时，见[磁盘迭代重建](STREAMING_DATA.md#从磁盘迭代重建)。
+
 `sim.layout` 和 `sim.projection_layout` 给出相应的轴顺序，`sim.image_shape` 和 `sim.projection_shape` 给出不含批次和通道的形状。输入轴与声明不一致时会报错。批次和通道大小可变，每个通道独立计算。固定布局也适用于直接构造的投影模块。自行做预加权和滤波时，可以调用 `sim.projector.filtered_backproject(y)`。
+
+CT 的 `measurement_layout` 和 `measurement_shape` 与投影属性一致。跨模态代码可直接读取 `image_spec`、`measurement_spec`，或用 `select_measurements(sim, indices, axis="A")` 生成只计算指定视角的线性算子。[张量契约](ARCHITECTURE.md#显式张量契约) · [重复采样与加权示例](OPERATORS.md)
 
 | 几何 | 图像布局 | 投影布局 |
 | --- | --- | --- |
@@ -28,9 +34,13 @@
 
 `B` 为批次，`C` 为通道，`A` 为采集帧，`U/V` 为探测器坐标。`A` 轴按几何定义的顺序排列。2D 图像列与行分别对应 X 和 Y，锥束体数据最后三轴按 X、Y、Z 排列。
 
-外部 PyTorch 连续场可使用 `ContinuousCTProjector`，直接对二维平行束或扇束的实测射线积分，也可在参考视野上求值生成图像。[二维连续场 CT](CT_CONTINUOUS.md)
+外部 PyTorch 连续场可使用 `ContinuousCTProjector`，直接对二维平行束或扇束的实测射线积分，也可在参考视野上求值生成图像。向 `project` 传入 `view_vectors` 可对世界坐标下的逐视角位姿求导。[二维连续场 CT](CT_CONTINUOUS.md)
 
 ### ExecutionConfig
+
+训练时重复使用相同几何、采样和批次尺寸，可用 [`tactomo.acceleration.prepare`](ACCELERATION.md) 准备线性投影及其伴随。计划的设备和精度在准备时确定。
+
+可选的 [`tactomo.acceleration.autotune(*, refresh=False)`](ACCELERATION.md#显式调优) 在给定的 CUDA 工作负载上比较启动参数，返回 `TuningResult` 记录列表。用代表性的非零数据运行一次，之后直接调用原算子或创建执行计划。
 
 | 字段 | 默认值 | 行为 |
 | --- | --- | --- |
@@ -71,7 +81,7 @@
 | `ParallelBeamGeometry` | 平行射线方向、探测器中心、沿 U 增加一个探测单元的步长 |
 | `FanBeamGeometry` | 点源位置、探测器中心、沿 U 增加一个探测单元的步长 |
 
-两者都沿用 ASTRA 的 2D 向量格式。物理坐标、`pixel_size` 和 `image_center` 使用同一单位。`geometry.view_vectors` 可导出理想或标定几何，导入时按投影 `A` 轴的顺序排列。支持逐帧源或方向变化、探测器偏移与倾斜，以及不等间隔采样。标定轨迹通过匹配伴随做 OS-SART 或 CGLS，参数化扫描还支持解析 FBP。[ASTRA 平面几何格式](https://astra-toolbox.com/docs/geom2d.html) · [实测接入](QUICKSTART.md#扇形束与平行束标定)
+两者都沿用 ASTRA 的 2D 向量格式。物理坐标、`pixel_size` 和 `image_center` 使用同一单位。`geometry.view_vectors` 可导出理想或标定几何，导入时按投影 `A` 轴的顺序排列。支持逐帧源或方向变化、探测器偏移与倾斜，以及不等间隔采样。标定轨迹可用匹配伴随做 OS-SART 或 CGLS。规则采样的平行束半圈或整圈、扇束整圈可经 [`as_parametric()` 验证](CT_ANALYTIC_CALIBRATION.md)后显式使用 FBP。[ASTRA 平面几何格式](https://astra-toolbox.com/docs/geom2d.html) · [实测接入](QUICKSTART.md#扇形束与平行束标定)
 
 `FanBeamGeometry.from_projection_matrices(image_size, n_detectors, projection_matrices, ...)` 还接受 `(A,2,3)` 矩阵，把齐次世界 XY 映射到零基探测器像素坐标。提供 `source_to_detector` 或 `detector_u_spacing` 其中一项确定物理尺度，均可为共用标量或逐视角量。`image_center` 用来确定矩阵的采集方向。
 
@@ -87,7 +97,7 @@
 
 以上构造都返回 `ConeBeamGeometry`，都可通过 `geometry.view_vectors` 读取同一格式的向量表。内参和 `P` 以零基像素中心为单位，裁剪、合并或翻转探测器数据时需对几何使用相同坐标变换。矩阵导入提供 `source_to_detector` 或 `detector_u_spacing` 其中一项来确定面板的物理尺度。二者均可为共用标量或逐视角向量。`source_to_detector` 沿面板法向，`volume_center`、`voxel_size` 和物理探测器尺寸使用相同单位。向量表格式与 ASTRA `cone_vec` 相同。TacTomo 的 `(U,V)` 分别对应探测器列和行。[投影矩阵约定](https://docs.opencv.org/4.x/d9/d0c/group__calib3d.html) · [ASTRA 向量格式](https://astra-toolbox.com/docs/geom3d.html#cone-vec)
 
-逐视角几何用于投影、伴随、OS-SART、CGLS 和固定几何下的图像或投影梯度，支持非均匀采样、平板倾斜及源位置变化。FDK 需要由参数化圆轨迹定义的角度和权重。螺旋轨迹可使用三维 OS-SART 或 CGLS。[实测数据接入示例](QUICKSTART.md#使用逐视角标定)
+逐视角几何用于投影、伴随、OS-SART、CGLS 和固定几何下的图像或投影梯度，支持非均匀采样、平板倾斜及源位置变化。通过[整圈圆轨迹验证](CT_ANALYTIC_CALIBRATION.md)的标定表可显式选择 FDK，原始投影与匹配伴随保留逐视角标定。螺旋轨迹可使用三维 OS-SART 或 CGLS。[实测数据接入示例](QUICKSTART.md#使用逐视角标定)
 
 ### 理想螺旋的采集参数
 
@@ -96,6 +106,10 @@
 `axial_travel_per_turn` 是源相对于物体每转一圈的有符号轴向位移，单位与 `voxel_size` 相同。以世界坐标为准，正值沿 +Z，对两种旋转方向均相同。`start_z` 可指定首帧源的绝对 Z 坐标。省略时，首末实际采样的 Z 坐标关于 `volume_center[2]` 居中。源和探测器在轴向同步平移，面板 `detector_offset` 仍按 `(U,V)` 给定。[螺旋 CT 示例](QUICKSTART.md#螺旋-ct-重建)
 
 ## 大体积 FDK
+
+需要分层交付或分配到多卡时，使用 `tactomo.ct.iter_fdk(scanner, projections, *, devices=None, slab_depth=None, workspace_bytes=None, output_device="cpu")`，依次得到 Z 轴切片和相应张量。[逐层写盘与预算](SCALING.md#fdk-逐层输出) · [测量与反传对照](../benchmark_results/fdk_streamed_fusion.md)
+
+`iter_fdk` 接受 [`tactomo.BlockSource`](STREAMING_DATA.md) 文件输入，固定 CPU 输入可用[异步预取](FDK_PIPELINE.md)。给定上游体积梯度，`tactomo.ct.iter_fdk_adjoint(scanner, volume, *, devices=None, view_chunk_size=None, slab_depth=None, workspace_bytes=None, output_device="cpu")` 逐组返回视角切片及对应输入梯度。
 
 | 字段 | 行为 |
 | --- | --- |

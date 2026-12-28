@@ -1,40 +1,29 @@
 """CUDA regridding with PyTorch tensors on the caller's stream."""
 
 from functools import lru_cache
-from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import torch
 
-from ..core._cuda_launch import launch_raw
+from ..core._cuda_launch import optional_kernels
+from ..core._tuning import select
 
 
-@lru_cache(maxsize=1)
-def _cupy():
-    try:
-        import cupy
-    except (ImportError, OSError):
-        return None
-    return cupy
+class _Launch(NamedTuple):
+    threads: int
+
+
+_CHOICES = (_Launch(256), _Launch(128), _Launch(512))
 
 
 @lru_cache(maxsize=None)
 def _kernels(device_index):
-    cupy = _cupy()
-    if cupy is None:
-        return None
-    code = Path(__file__).with_name("_fft_regridding.cu").read_text(encoding="utf-8")
-    try:
-        with cupy.cuda.Device(device_index):
-            module = cupy.RawModule(code=code, options=("--std=c++17",))
-            return tuple(
-                tuple(module.get_function(f"oct_{operation}_{precision}") for operation in ("prepare", "transpose"))
-                for precision in ("f32", "f64")
-            )
-    except (OSError, RuntimeError):
-        # Incomplete optional CUDA installations may import CuPy while NVRTC
-        # cannot load its libraries or headers. PyTorch FFT remains usable.
-        return None
+    names = {
+        (precision, operation): f"oct_{operation}_{precision}"
+        for precision in ("f32", "f64") for operation in ("prepare", "transpose")
+    }
+    return optional_kernels("oct/fft_regridding", device_index, names)
 
 
 def available(device):
@@ -71,17 +60,29 @@ class CUDARegridding:
 
     @staticmethod
     def _launch(raw, tensors, fft_size, weight, transpose):
-        cupy = _cupy()
         stream = torch.cuda.current_stream(raw.device)
         size = raw.numel()
-        precision = int(weight.real.dtype == torch.float64)
+        precision = "f64" if weight.real.dtype == torch.float64 else "f32"
         dimensions = (np.int64(size), np.int32(weight.numel()))
         if transpose:
             dimensions += (np.int32(fft_size),)
         dimensions += (np.int32(weight.is_complex()),)
-        with cupy.cuda.Device(stream.device_index):
-            kernel = _kernels(stream.device_index)[precision][int(transpose)]
-            launch_raw(cupy, kernel, stream, ((size + 255) // 256,), (256,), tensors, dimensions)
+        operation = "transpose" if transpose else "prepare"
+        kernel = _kernels(stream.device_index)[precision, operation]
+        if size < 256 * 1024:
+            kernel.launch(stream, ((size + 255) // 256,), (256,), tensors, dimensions)
+            return
+
+        # Both gathers overwrite the entire private output, including samples
+        # with an empty transpose stencil. No clearing between trials is needed.
+        def run(config):
+            threads = config.threads
+            kernel.launch(stream, ((size + threads - 1) // threads,), (threads,), tensors, dimensions)
+
+        samples = weight.numel()
+        shape = (size // samples, samples, fft_size or 0, int(weight.is_complex()))
+        config = select("oct/fft_regridding", f"oct_{operation}_{precision}", raw.device, shape, _CHOICES, run)
+        run(config)
 
     def prepare(self, raw, background, fraction, weight):
         raw = raw.resolve_neg().contiguous()

@@ -8,14 +8,15 @@ from typing import Literal, Sequence
 import torch
 import torch.nn.functional as F
 
-from ..core import ExecutionConfig, LinearImagingSystem, TensorType
-from ..core.tensors import prepare_tensor, restore_tensor
+from ..core import ExecutionConfig, TensorLinearSystem, TensorType
+from ..core._linear import MatchedLinearTransform, SparseMatrixPair
+from ..core.tensors import restore_tensor
 from ._delays import build_delay_operator
-from ._signals import dense_real, fixed_pulse
+from ._signals import fixed_pulse
 from .geometry import PulseEchoGeometry, _finite
 
 
-class PulseEchoUltrasound(LinearImagingSystem[TensorType, TensorType]):
+class PulseEchoUltrasound(TensorLinearSystem):
     """2D primary echo RF model for fixed, homogeneous propagation.
 
     Each image coefficient is the relative reflectivity of a point at that
@@ -23,6 +24,9 @@ class PulseEchoUltrasound(LinearImagingSystem[TensorType, TensorType]):
     the effective pulse shifted by the two-way travel time. Delays use
     linear interpolation between time samples.
     """
+
+    supports_cuda_graph = True
+    _fixed_dtype = torch.float32
 
     @torch.inference_mode(False)
     def __init__(
@@ -55,8 +59,7 @@ class PulseEchoUltrasound(LinearImagingSystem[TensorType, TensorType]):
         transport, energy = build_delay_operator(geometry, waveform, pulse_start)
         # The delay tables and waveform are fixed for this acquisition and
         # should not be replaced by DDP buffer synchronization.
-        self._delays = transport
-        self._delays_transpose = self._delays.transpose(0, 1).coalesce()
+        self._delays = SparseMatrixPair.from_coalesced(transport)
         self._pulse = waveform.flip(0).reshape(1, 1, -1)
         self._energy = energy
 
@@ -92,21 +95,10 @@ class PulseEchoUltrasound(LinearImagingSystem[TensorType, TensorType]):
     def _apply(self, fn, recurse=True):
         super()._apply(fn, recurse=recurse)
         device = self.execution.resolve_device()
-        self._delays = self._delays.to(device=device)
-        self._delays_transpose = self._delays_transpose.to(device=device)
+        self._delays = self._delays.to(device)
         self._pulse = self._pulse.to(device=device)
         self._energy = self._energy.to(device=device)
         return self
-
-    def _prepare(self, data, *, measurement):
-        shape = self.measurement_shape if measurement else self.image_shape
-        layout = self.measurement_layout if measurement else self.layout
-        name = "RF measurements" if measurement else "Reflectivity"
-        tensor = dense_real(data, name)
-        if tensor.ndim != len(layout) or tuple(tensor.shape[-len(shape):]) != shape:
-            raise ValueError(f"{name} in {layout} layout require trailing shape {shape}, got {tuple(tensor.shape)}.")
-        output_device = tensor.device if isinstance(data, torch.Tensor) else self.device
-        return prepare_tensor(tensor, self._execution, device=self.device, dtype=torch.float32), output_device
 
     def _transport(self, data, *, transpose):
         n_tx, n_rx, samples = self.measurement_shape
@@ -122,28 +114,28 @@ class PulseEchoUltrasound(LinearImagingSystem[TensorType, TensorType]):
             if transpose:
                 rows = data.reshape(-1, 1, samples)
                 correlated = F.conv_transpose1d(rows, self._pulse).reshape(-1, n_tx * n_rx * extended)
-                result = torch.sparse.mm(self._delays_transpose, correlated.transpose(0, 1)).transpose(0, 1)
+                result = MatchedLinearTransform.apply(correlated, self._delays, True)
             else:
                 flat = data.reshape(-1, height * width)
-                impulses = torch.sparse.mm(self._delays, flat.transpose(0, 1)).transpose(0, 1)
+                impulses = MatchedLinearTransform.apply(flat, self._delays, False)
                 result = F.conv1d(impulses.reshape(-1, 1, extended), self._pulse)
             return result.reshape(*prefix, *output_shape)
 
     def simulate(self, reflectivity: TensorType) -> TensorType:
         """Sum the fractionally delayed pulse echoes at every element pair."""
-        data, output_device = self._prepare(reflectivity, measurement=False)
+        data, output_device = self.prepare_input(reflectivity, name="Reflectivity")
         rf = self._transport(data, transpose=False)
         return restore_tensor(rf, self._execution, device=output_device)
 
     def adjoint(self, measurements: TensorType) -> TensorType:
         """Apply the matched pulse filter and the transpose of delay interpolation."""
-        data, output_device = self._prepare(measurements, measurement=True)
+        data, output_device = self.prepare_input(measurements, measurement=True, name="RF measurements")
         image = self._transport(data, transpose=True)
         return restore_tensor(image, self._execution, device=output_device)
 
     def reconstruct(self, measurements: TensorType) -> TensorType:
         """Normalize matched-pulse delay-and-sum by each pixel's RF response energy."""
-        data, output_device = self._prepare(measurements, measurement=True)
+        data, output_device = self.prepare_input(measurements, measurement=True, name="RF measurements")
         image = self._transport(data, transpose=True)
         visible = self._energy > 0
         safe_energy = torch.where(visible, self._energy, 1.0)

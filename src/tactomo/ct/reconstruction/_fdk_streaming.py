@@ -8,7 +8,14 @@ from dataclasses import dataclass
 import torch
 from torch.autograd.function import once_differentiable
 
-from ..components.filters import RedundancyWeighter, _fdk_parameters, _filter_fdk_block, _parker_weights
+from ...core._partition import available_bytes as _available_cuda_bytes
+from ..components.filters import (
+    RedundancyWeighter,
+    _fdk_parameters,
+    _filter_fdk_block,
+    _filter_table,
+    _parker_weights,
+)
 from ..geometry import ConeBeamGeometry
 from ..kernels._operators import OperatorPlan, check_scatter_determinism
 from ..kernels.cone import launch_fdk_slab
@@ -22,6 +29,8 @@ _MAX_PINNED_UPLOAD_BYTES = 64 * 1024**2
 _MIN_OFFLOAD_SAVINGS_BYTES = 16 * 1024**2
 _MIN_HOST_STREAM_BYTES = 256 * 1024**2
 _MIN_REPEATED_SLAB_PROJECTION_BYTES = 512 * 1024**2
+# Padded real rows, complex spectra and cuFFT scratch, in float32.
+_FFT_BYTES_PER_SAMPLE = 6 * 4
 
 
 @dataclass(frozen=True)
@@ -39,12 +48,6 @@ class _TileShape:
     depth: int
 
 
-def _available_cuda_bytes(device):
-    free, _ = torch.cuda.mem_get_info(device)
-    reusable = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
-    return free + max(0, reusable)
-
-
 def full_fdk_fits(data, projector, workspace_bytes):
     """Estimate peak allocations on the compute device for the fast path."""
     if projector.device.type != "cuda" or not data.numel():
@@ -60,13 +63,27 @@ def full_fdk_fits(data, projector, workspace_bytes):
     filtered_bytes = data.numel() * 4
     output_bytes = math.prod(projector.image_shape) * data.shape[0] * data.shape[1] * 4
     # The output volume and FFT temporaries are allocated during different stages.
-    fft_view = data.shape[0] * data.shape[1] * nv * padded * 24
+    fft_view = data.shape[0] * data.shape[1] * nv * padded * _FFT_BYTES_PER_SAMPLE
     fft_bytes = max(fft_view, min(workspace_bytes, data.shape[2] * fft_view))
     estimate = conversion_bytes + filtered_bytes + max(output_bytes, fft_bytes + 8 * nu * nv)
     return estimate <= _available_cuda_bytes(projector.device) * 0.75
 
 
-def _tile_shape(plan, budget, *, volume_resident=False):
+def _preferred_columns(nu, device):
+    """Favor more views per tile when the CUDA row FFT is available."""
+    if device is not None and device.type == "cuda":
+        from ...core._cuda_sources import FDK_LENGTHS
+        from ..kernels._fdk_fft import _kernels
+
+        n = 1 << (nu - 1).bit_length()
+        if n in FDK_LENGTHS and _kernels(device.index, n) is not None:
+            # Keep a usable cuFFT tile even if the fused path declines a
+            # particular block. The output and raw views still fit together.
+            return 16
+    return 64
+
+
+def _tile_shape(plan, budget, *, volume_resident=False, device=None):
     nx, ny, nz = plan.operators.image_shape
     nu, nv = plan.operators.detector_shape
     padded = 1 << (2 * nu - 1).bit_length()
@@ -74,7 +91,7 @@ def _tile_shape(plan, budget, *, volume_resident=False):
     geometry_bytes = 2 * detector_bytes + 8 * padded
     view_bytes = 2 * detector_bytes + 16 * nu
     plane_bytes = 8 * nx * ny
-    fft_row_bytes = 24 * padded
+    fft_row_bytes = _FFT_BYTES_PER_SAMPLE * padded
     minimum = geometry_bytes + view_bytes + fft_row_bytes + (0 if volume_resident else plane_bytes)
     if budget < minimum:
         slab_requirement = "" if volume_resident else ", and one Z plane"
@@ -83,7 +100,9 @@ def _tile_shape(plan, budget, *, volume_resident=False):
             f"one FFT row{slab_requirement}. Effective workspace is {budget} bytes."
         )
     if volume_resident:
-        views, columns = _detector_tiles(nu, nv, padded, budget - geometry_bytes, plan.geometry.n_angles, 64)
+        views, columns = _detector_tiles(
+            nu, nv, padded, budget - geometry_bytes, plan.geometry.n_angles, _preferred_columns(nu, device),
+        )
         return _TileShape(views, columns, nz)
     # Balance accumulator depth and detector work. FFTs can group V columns
     # independently to make even a high-resolution single view fit the budget.
@@ -95,7 +114,7 @@ def _tile_shape(plan, budget, *, volume_resident=False):
 
 def _detector_tiles(nu, nv, padded, budget, view_count, preferred_columns):
     view_bytes = 8 * nu * nv + 16 * nu
-    fft_row_bytes = 24 * padded
+    fft_row_bytes = _FFT_BYTES_PER_SAMPLE * padded
     views = min(
         view_count,
         max(1, budget // (view_bytes + min(nv, preferred_columns) * fft_row_bytes)),
@@ -194,9 +213,23 @@ def _to_compute(tensor, device):
 
 
 def _filter_views(projection, cosine, redundancy, ramp, columns, transpose):
+    output = None
+    if projection.is_cuda:
+        from ..kernels._fdk_fft import try_filter
+
+        # The tile planner reserves padded rows for the cuFFT fallback. The
+        # fused FFT needs only a twiddle table in global memory, so it can
+        # process the entire detector window (also for the transpose).
+        padded = 2 * (ramp.numel() - 1)
+        workspace = projection.shape[2] * columns * padded * _FFT_BYTES_PER_SAMPLE
+        output = torch.empty_like(projection, memory_format=torch.contiguous_format)
+        if try_filter(projection, output, cosine, redundancy, ramp, transpose, workspace, _filter_table):
+            return output
     if columns >= projection.shape[-1]:
+        del output
         return _filter_fdk_block(projection, cosine, redundancy, ramp, transpose).contiguous()
-    output = torch.empty_like(projection, memory_format=torch.contiguous_format)
+    if output is None:
+        output = torch.empty_like(projection, memory_format=torch.contiguous_format)
     for start in range(0, projection.shape[-1], columns):
         view = slice(start, start + columns)
         output[..., view] = _filter_fdk_block(
@@ -274,10 +307,11 @@ def _stream_output_slabs(data, output, plan, cosine, sine, depth, windows, budge
     stream = torch.cuda.current_stream(device) if stage is not None else None
     schedules = []
     capacity = 0
+    preferred = _preferred_columns(nu, device)
     for window in windows:
         width = window.stop - window.start
         if width:
-            views, columns = _detector_tiles(nu, width, padded, detector_budget, geometry.n_angles, 64)
+            views, columns = _detector_tiles(nu, width, padded, detector_budget, geometry.n_angles, preferred)
             if nu * width * 4 <= _MAX_PINNED_UPLOAD_BYTES:
                 capacity = max(capacity, views * nu * width)
         else:
@@ -380,7 +414,7 @@ class _PinnedSlabTransport:
                 self._unpack(slot, target_slab)
 
 
-def _stream_tiles(data, output, plan, cosine, sine, tiles, transpose):
+def _stream_tiles(data, output, plan, cosine, sine, tiles, transpose, *, view_span=None):
     """Filter each view block once and accumulate its contribution in global Z slabs."""
     operators = plan.operators
     geometry = plan.geometry
@@ -389,27 +423,28 @@ def _stream_tiles(data, output, plan, cosine, sine, tiles, transpose):
     nx, ny, nz = operators.image_shape
     nu, nv = operators.detector_shape
     views = geometry.n_angles
+    first, stop = (0, views) if view_span is None else (view_span.start, view_span.stop)
     transfer = None
     uploader = None
-    if not transpose and nu * nv * 4 <= _MAX_PINNED_UPLOAD_BYTES:
+    if view_span is None and not transpose and nu * nv * 4 <= _MAX_PINNED_UPLOAD_BYTES:
         uploader = _PinnedViewUpload.try_create(data, device, tiles.views * nu * nv)
     if (
-        not transpose and device.type == "cuda" and output.device.type == "cpu"
+        view_span is None and not transpose and device.type == "cuda" and output.device.type == "cpu"
         and tiles.depth < nz and tiles.views < views
     ):
         transfer = _PinnedSlabTransport.try_create(operators.image_shape, tiles, device)
 
     for batch in range(data.shape[0]):
         for channel in range(data.shape[1]):
-            source = data[batch, channel]
             target = output[batch, channel]
-            for a_start in range(0, views, tiles.views):
-                a_end = min(a_start + tiles.views, views)
+            for a_start in range(first, stop, tiles.views):
+                a_end = min(a_start + tiles.views, stop)
+                local = slice(a_start - first, a_end - first)
                 angle_cos, angle_sin = cosine[a_start:a_end], sine[a_start:a_end]
                 if transpose:
                     filtered = torch.zeros((a_end - a_start, nu, nv), dtype=torch.float32, device=device)
                 else:
-                    block = source[a_start:a_end]
+                    block = data[batch, channel, local]
                     measured = _to_compute(block, device) if uploader is None else uploader.upload(block)
                     redundancy = RedundancyWeighter.compute_weights(
                         measured[None, None], geometry, view_start=a_start
@@ -424,7 +459,7 @@ def _stream_tiles(data, output, plan, cosine, sine, tiles, transpose):
                     del filtered
                     continue
 
-                if not transpose and target.device == device:
+                if not transpose and target.device == device and target.dtype == torch.float32:
                     # The output allocation is already resident. Treat the
                     # whole channel as one slab for this view block.
                     launch_fdk_slab(
@@ -437,11 +472,15 @@ def _stream_tiles(data, output, plan, cosine, sine, tiles, transpose):
                 for z_start in range(0, nz, tiles.depth):
                     z_end = min(z_start + tiles.depth, nz)
                     if transpose:
-                        slab = _to_compute(source[..., z_start:z_end], device)
+                        slab = _to_compute(data[batch, channel, :, :, z_start:z_end], device)
                     else:
                         target_slab = target[..., z_start:z_end]
-                        if a_start:
+                        if a_start > first:
                             slab = _to_compute(target_slab, device)
+                        elif first:
+                            # The gather kernel adds for global angles > 0.
+                            # A new partial transpose starts from zero locally.
+                            slab = torch.zeros(target_slab.shape, dtype=torch.float32, device=device)
                         else:
                             slab = torch.empty((nx, ny, z_end - z_start), dtype=torch.float32, device=device)
                     launch_fdk_slab(
@@ -456,7 +495,7 @@ def _stream_tiles(data, output, plan, cosine, sine, tiles, transpose):
                     redundancy = RedundancyWeighter.compute_weights(
                         filtered[None, None], geometry, view_start=a_start
                     )
-                    target[a_start:a_end].copy_(
+                    target[local].copy_(
                         _filter_views(filtered[None, None], filter_cosine, redundancy, ramp, tiles.columns, True)[0, 0]
                     )
                     del redundancy
@@ -485,7 +524,7 @@ def _apply_stream(data, cosine, sine, plan, output_device, dtype, transpose):
     if cosine.is_cuda:
         budget = min(budget, int(_available_cuda_bytes(cosine.device) * 0.75))
     volume_resident = not transpose and output.device == cosine.device
-    tiles = _tile_shape(plan, budget, volume_resident=volume_resident)
+    tiles = _tile_shape(plan, budget, volume_resident=volume_resident, device=cosine.device)
     if not transpose and cosine.is_cuda and output_device.type == "cpu":
         # This path has one resident accumulator and no device staging slab.
         depth, windows = _resident_slab_schedule(plan, tiles)

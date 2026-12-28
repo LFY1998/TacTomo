@@ -61,8 +61,6 @@ def _unrolled_reference(projector, measured, config):
     ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"))],
 )
 def test_replayed_sart_matches_unrolled_forward_and_gradient(nonnegative, tolerance, cache_bytes, subset_mode, device):
-    if device == "cuda":
-        pytest.importorskip("cupy")
     config = OSSARTConfig(
         max_iterations=4, n_subsets=3, sensitivity_cache_bytes=cache_bytes,
         nonnegative=nonnegative, tolerance=tolerance, subset_mode=subset_mode,
@@ -200,7 +198,6 @@ def test_higher_order_replay_does_not_save_one_float_tensor_per_update():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("pinned_budget", [0, 4096])
 def test_cuda_activity_spill_preserves_saved_masks_and_gradient(pinned_budget, monkeypatch):
-    pytest.importorskip("cupy")
     mask_bytes = (2 * 2 * 5 * 3 * 3 + 7) // 8
     monkeypatch.setattr(iterative, "_MAX_PINNED_ACTIVITY_BYTES", pinned_budget)
     options = dict(max_iterations=3, n_subsets=3, tolerance=0, nonnegative=True, shuffle_seed=19)

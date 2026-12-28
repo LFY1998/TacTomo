@@ -1,5 +1,7 @@
 # 二维平行孔 SPECT
 
+带已知背景的原始计数可用 [Poisson 数据项和 TV 正则](POISSON_SOLVER.md) 进行非负重建。
+
 `tactomo.spect.ParallelHoleSPECT` 模拟单个横断层上的平行孔探测。前向算子把放射性光子发射率换算成探测器期望计数，`adjoint()` 使用同一离散算子的转置。可提供固定衰减图、深度相关的准直器响应、探测器响应和已知背景。前向和重建使用 PyTorch 的 CPU 或 CUDA 路径。
 
 ## 数据与坐标
@@ -26,7 +28,11 @@
 
 - `simulate(activity)` 或 `system(activity)` 返回期望信号计数。设置 `ExecutionConfig(differentiable=True)` 可在 PyTorch eager 与混合精度训练中对活动求梯度。线性前向也可处理包含负值的优化残差。
 - `observe(activity, background=0, generator=None)` 接受非负活动，用总期望计数逐个采样 Poisson 分布，返回 float32 的整数值计数。生成器应位于计算设备，采样无梯度。
-- `reconstruct(counts, iterations=20, initial=None, background=0)` 执行非负 Poisson ML-EM。背景是已知的期望计数，可传标量或可广播到投影形状的数组。初值默认为全一，设置自定义初值时需要让有观测计数的单元得到正的初始预测。所选布局与输出类型也适用于重建结果。[Shepp 和 Vardi，发射断层最大似然重建](https://doi.org/10.1109/TMI.1982.4307558)
+- `reconstruct(counts, iterations=20, initial=None, background=0, valid_mask=None)` 执行非负 Poisson ML-EM。背景是已知的期望计数，可传标量或可广播到投影形状的数组。初值默认为全一，设置自定义初值时需要让有观测计数的单元得到正的初始预测。所选布局与输出类型也适用于重建结果。[Shepp 和 Vardi，发射断层最大似然重建](https://doi.org/10.1109/TMI.1982.4307558)
+
+用布尔数组 `valid_mask` 标记有效测量，形状可广播到 `AU` 或 `BCAU`。例如 `(A,1)` 标记整帧，`(U,)` 标记所有视角共用的探测单元。缺测位置设为 `False`，其计数和背景可填 NaN，计数梯度为零。实测零计数设为 `True`。ML-EM 只用有效单元计算像素灵敏度，灵敏度为零的像素输出零。对同一像素的两次单位曝光，读数 8 和 0 对应活动估计 4。第二次曝光缺失时，仅用第一次读数得到估计 8。[缺测与梯度检验](../tests/test_emission_mlem.py)
+
+普通平行孔投影和深度响应均复用匹配伴随，支持 `torch.func.jvp`、`vmap` 和二阶梯度。使用 PyTorch 2.9.1、L40、64² 图像和 60×96 个采样，普通平行孔投影的前向加反传额外显存峰值从 `c9d256d` 的 26.12 降到 0.077 MiB。预热三次后同步测量 11 次，耗时中位数从 1.39 降到 0.84 ms。用 `python benchmark_results/benchmark_other_modalities.py --device both --modalities spect --warmup 3 --repeats 11` 复测。[基准脚本](../benchmark_results/benchmark_other_modalities.py)
 
 ## 深度相关的准直器响应
 

@@ -36,6 +36,28 @@
 
 在同一压力用例给线积分加入一组高斯噪声后，标准差取峰值线积分的 1% 时，校正前后的误差约为 10.9% 和 4.6%。标准差取峰值的 3% 时，扇束误差从 12.83% 降到 10.27%，平行束从 12.57% 降到 9.77%。噪声由 CUDA 随机数生成器以种子 23 生成，这些误差用于衡量该扰动下的敏感性。
 
+## 固定几何的重排与反向传播
+
+在同一张 L40 上使用 PyTorch 2.9.1 和 float32。沿用上面的大输入与高螺距体模，目标均为扇束。使用种子 43 生成固定的输出梯度，测量一次重排和对全部输入求梯度的总成本。每条路径先执行一次，再同步计时 7 次取中位数。下表中每格为耗时和相对调用前的额外 PyTorch 显存峰值，含输入梯度。单次调用包含几何计算，复用计划的常驻开销单列。
+
+| 配置与射线块上限 | 原版单次 `c9d256d` | 新版单次 | 复用计划 | 计划构造耗时与常驻显存 |
+| --- | ---: | ---: | ---: | ---: |
+| 大输入 `cone-linear`，65,536 | 49.45 ms / 391.04 MiB | 25.83 ms / 360.86 MiB | 1.68 ms / 148.08 MiB | 18.99 ms / 50.27 MiB |
+| 大输入 `cone-linear`，8,192 | 204.25 ms / 362.86 MiB | 80.55 ms / 187.57 MiB | 5.38 ms / 137.58 MiB | 63.75 ms / 50.25 MiB |
+| 高螺距 `cone-consistency`，65,536 | 40.58 ms / 83.93 MiB | 36.98 ms / 86.00 MiB | 12.78 ms / 17.78 MiB | 26.30 ms / 9.49 MiB |
+
+新版分块反传共用一份输入梯度。大输入的完整 float32 梯度本身占 133.59 MiB，缩小射线块能进一步降低几何计算的临时开销，也会增加调度耗时。高螺距单次调用的额外峰值增加了约 2 MiB。反复使用同一几何和 Z 层时，可用 [HelicalRebinPlan](../docs/TOOLS.md) 保留几何权重。需要随测量变化的空气边界判定和锥角校正仍逐次计算。
+
+三组配置中，复用计划与新版单次调用的输出相同，梯度相对 L2 差均小于 5×10⁻⁸。相比解析参考，大输入与高螺距的投影相对 L2 误差分别保持在 0.254% 和 3.956%。[高螺距回归测试](../tests/test_ct_helical_consistency.py) 同时检查转置输入、边界条件变化和梯度。
+
+可用[训练基准](benchmark_helical_training.py)复测。将 `PYTHONPATH` 设为旧版检出目录的 `src` 路径，可用同一脚本复跑原版单次调用。
+
+```bash
+PYTHONPATH=src python benchmark_results/benchmark_helical_training.py
+PYTHONPATH=src python benchmark_results/benchmark_helical_training.py --chunk-size 8192
+PYTHONPATH=src python benchmark_results/benchmark_helical_training.py --case stress --method cone-consistency
+```
+
 ## 复现
 
 在仓库根目录用现有 Torch/CuPy CUDA 环境运行。对平行束将 `--target fan` 改为 `--target parallel`。使用独立进程和 `--first` 指定需要测量首轮开销的方法。[基准脚本](benchmark_helical_rebin.py)

@@ -10,7 +10,12 @@ from .iterative import (
     SARTReconstructor,
 )
 
+from ._slabs import iter_fdk
+from ._view_adjoint import iter_fdk_adjoint
+
 __all__ = [
+    "iter_fdk",
+    "iter_fdk_adjoint",
     "ReconstructionAlgorithm",
     "FBPReconstructor",
     "FDKReconstructor",

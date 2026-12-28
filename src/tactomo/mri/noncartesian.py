@@ -9,7 +9,8 @@ from typing import Literal, NamedTuple
 
 import torch
 
-from ..core import ExecutionConfig, LinearImagingSystem, TensorType
+from ..core import ExecutionConfig, TensorLinearSystem, TensorType
+from ..core.spec import validate_layout
 from ..core.tensors import as_tensor, prepare_tensor, restore_tensor
 from ._common import coil_components, complex_coils, image_grid_shape
 from ._nufft import GriddedFourier, _GridPlan, make_grid_plan
@@ -67,20 +68,48 @@ class _DirectFourier(torch.autograd.Function):
 
     @staticmethod
     def setup_context(ctx, inputs, output):
-        _, trajectory, pixels, ctx.workspace_bytes, ctx.transpose = inputs
-        ctx.save_for_backward(trajectory, pixels)
-        ctx.save_for_forward(trajectory, pixels)
+        data, trajectory, pixels, ctx.workspace_bytes, ctx.transpose = inputs
+        ctx.save_for_backward(trajectory, pixels, data if ctx.needs_input_grad[1] else None)
+        ctx.save_for_forward(trajectory, pixels, data)
+        ctx.set_materialize_grads(False)
 
     @staticmethod
     def backward(ctx, gradient):
-        trajectory, pixels = ctx.saved_tensors
-        result = _DirectFourier.apply(gradient, trajectory, pixels, ctx.workspace_bytes, not ctx.transpose)
-        return result, None, None, None, None
+        if gradient is None:
+            return None, None, None, None, None
+        trajectory, pixels, data = ctx.saved_tensors
+        result = coordinates = None
+        if ctx.needs_input_grad[0]:
+            result = _DirectFourier.apply(gradient, trajectory, pixels, ctx.workspace_bytes, not ctx.transpose)
+        if data is not None:
+            # dA/dk_j = -2 pi i A diag(r_j). For the adjoint interchange
+            # data and gradient in the real inner product. This also makes
+            # mixed second derivatives use the same bounded Fourier blocks.
+            image, probe = (gradient, data) if ctx.transpose else (data, gradient)
+            columns = []
+            for r in pixels.unbind(1):
+                moment = _DirectFourier.apply(image * r, trajectory, pixels, ctx.workspace_bytes, False)
+                product = (probe.conj() * moment).imag.reshape(-1, trajectory.shape[0])
+                columns.append(math.tau * product.sum(0))
+            coordinates = torch.stack(columns, dim=1)
+        return result, coordinates, None, None, None
 
     @staticmethod
-    def jvp(ctx, direction, _trajectory, _pixels, _workspace_bytes, _transpose):
-        trajectory, pixels = ctx.saved_tensors
-        return _DirectFourier.apply(direction, trajectory, pixels, ctx.workspace_bytes, ctx.transpose)
+    def jvp(ctx, direction, displacement, _pixels, _workspace_bytes, _transpose):
+        trajectory, pixels, data = ctx.saved_tensors
+
+        def transform(value):
+            return _DirectFourier.apply(value, trajectory, pixels, ctx.workspace_bytes, ctx.transpose)
+
+        result = transform(direction) if direction is not None else None
+        if displacement is not None:
+            for r, delta in zip(pixels.unbind(1), displacement.unbind(1)):
+                if ctx.transpose:
+                    change = (1j * math.tau) * r * transform(data * delta)
+                else:
+                    change = (-1j * math.tau) * delta * transform(data * r)
+                result = change if result is None else result + change
+        return result
 
     @staticmethod
     def vmap(info, in_dims, data, trajectory, pixels, workspace_bytes, transpose):
@@ -135,7 +164,7 @@ def _conjugate_gradient(normal, rhs, iterations, tolerance, checkpoint_interval=
     return state[0]
 
 
-class NonCartesianMRI(LinearImagingSystem[TensorType, TensorType]):
+class NonCartesianMRI(TensorLinearSystem):
     """2D MRI with explicit (ky,kx) trajectories in cycles per pixel.
 
     A trajectory is a fixed (N,2) array. Centered image coordinates follow
@@ -143,6 +172,10 @@ class NonCartesianMRI(LinearImagingSystem[TensorType, TensorType]):
     Layouts HW and BCHW map to N and BCN, or KN and BCKN with coil maps.
     Set backend="nufft" to use Kaiser–Bessel gridding with a matched adjoint.
     """
+
+    supports_cuda_graph = True
+    is_complex = True
+    calibration_buffers = ("_trajectory", "_coil_components")
 
     @torch.inference_mode(False)
     def __init__(
@@ -201,12 +234,7 @@ class NonCartesianMRI(LinearImagingSystem[TensorType, TensorType]):
 
     @torch.inference_mode(False)
     def _apply(self, fn, recurse=True):
-        calibration = (("_trajectory", self._trajectory), ("_coil_components", self._coil_components))
         super()._apply(fn, recurse=recurse)
-        for name, original in calibration:
-            current = self._buffers[name]
-            if original is not None and current.dtype != original.dtype:
-                self._buffers[name] = original.to(device=current.device)
         self._cached_gridding = None
         return self
 
@@ -230,7 +258,8 @@ class NonCartesianMRI(LinearImagingSystem[TensorType, TensorType]):
         if stream is not None and stream != cached.stream:
             stream.wait_event(cached.ready)
             for tensor in cached.plan:
-                tensor.record_stream(stream)
+                if tensor is not None:
+                    tensor.record_stream(stream)
         return cached.plan
 
     @property
@@ -271,6 +300,13 @@ class NonCartesianMRI(LinearImagingSystem[TensorType, TensorType]):
     def coil_sensitivities(self) -> torch.Tensor | None:
         return complex_coils(self._coil_components)
 
+    def compute_dtype(self, input_dtype: torch.dtype) -> torch.dtype:
+        if self._trajectory.dtype == torch.float64 or (
+            self._coil_components is not None and self._coil_components.dtype == torch.float64
+        ):
+            return torch.complex128
+        return super().compute_dtype(input_dtype)
+
     def _input_tensor(self, value, measurements):
         data = as_tensor(value)
         name = "Measurements" if measurements else "Image"
@@ -278,30 +314,27 @@ class NonCartesianMRI(LinearImagingSystem[TensorType, TensorType]):
         shape = self.measurement_shape if measurements else self.image_shape
         if data.layout != torch.strided or data.is_nested or data.is_quantized:
             raise TypeError(f"{name} must be a dense, unquantized array.")
-        if data.ndim != len(layout) or tuple(data.shape[-len(shape):]) != shape:
-            raise ValueError(f"{name} in {layout} layout require trailing shape {shape}, got {tuple(data.shape)}.")
+        validate_layout(data, layout, shape, name)
         return data
 
     def _prepare(self, value, *, measurements=False, prior_dtype=None):
         data = self._input_tensor(value, measurements)
         output_device = data.device if isinstance(value, torch.Tensor) else self.device
-        maps = self.coil_sensitivities
-        high_precision = (
-            self._trajectory.dtype == torch.float64
-            or data.dtype in (torch.float64, torch.complex128)
-            or prior_dtype in (torch.float64, torch.complex128)
-            or (maps is not None and maps.dtype == torch.complex128)
-        )
-        dtype = torch.complex128 if high_precision else torch.complex64
+        dtype = torch.complex128 if prior_dtype in (torch.float64, torch.complex128) else self.compute_dtype(data.dtype)
         data = prepare_tensor(data, self._execution, device=self.device, dtype=dtype)
-        maps = maps.to(dtype=dtype).flatten(-2) if maps is not None else None
+        return data, output_device, *self._encoding_parameters(data)
+
+    def _encoding_parameters(self, data, indices=None):
+        maps = self.coil_sensitivities
+        maps = maps.to(dtype=data.dtype).flatten(-2) if maps is not None else None
         if self.backend == "nufft":
-            return data, output_device, maps, None, None
+            return maps, None, None
         # Integer pixel coordinates make frequencies periodic at one cycle per
         # pixel. Reduce the phase argument while retaining acquired coordinates.
-        trajectory = self._trajectory.to(dtype=data.real.dtype).fmod(1)
+        trajectory = self._trajectory if indices is None else self._trajectory.index_select(0, indices)
+        trajectory = trajectory.to(dtype=data.real.dtype).fmod(1)
         pixels = self._pixels.to(dtype=data.real.dtype)
-        return data, output_device, maps, trajectory, pixels
+        return maps, trajectory, pixels
 
     def _encode_group(self, data, maps, trajectory, pixels, transpose, gridding):
         if maps is not None and not transpose:
@@ -346,6 +379,22 @@ class NonCartesianMRI(LinearImagingSystem[TensorType, TensorType]):
         data, device, maps, trajectory, pixels = self._prepare(measurements, measurements=True)
         result = self._encode(data, maps, trajectory, pixels, True).unflatten(-1, self.image_shape)
         return restore_tensor(result, self._execution, device=device)
+
+    partition_axes = ("N",)
+
+    def _apply_selection(self, data, axis, indices, *, transpose):
+        if axis != "N" or type(self) is not NonCartesianMRI:
+            return None
+        maps, trajectory, pixels = self._encoding_parameters(data, indices)
+        gridding = None
+        if self.backend == "nufft":
+            plan = self._gridding_plan()
+            gridding = _GridPlan(
+                plan.indices.index_select(0, indices), plan.weights.index_select(0, indices), plan.deapodization,
+            )
+        source = data if transpose else data.flatten(-2)
+        result = self._encode(source, maps, trajectory, pixels, transpose, gridding=gridding)
+        return result.unflatten(-1, self.image_shape) if transpose else result
 
     def reconstruct(
         self,

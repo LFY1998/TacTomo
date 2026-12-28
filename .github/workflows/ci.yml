@@ -62,8 +62,9 @@ jobs:
           assert torch.__version__ == os.environ["TORCH_VERSION"], torch.__version__
           assert numpy.__version__ == os.environ["NUMPY_VERSION"], numpy.__version__
           kernels = files("tactomo.ct.kernels")
-          for name in ("cone.cu", "planar.cu", "sart_masks.cu", "_portability.h"):
+          for name in ("cone.cu", "planar.cu", "fdk_filter.cu", "sart_masks.cu", "_portability.h"):
               assert kernels.joinpath(name).is_file(), name
+          assert files("tactomo.mri").joinpath("_nufft.cu").is_file()
           assert files("tactomo.oct").joinpath("_fft_regridding.cu").is_file()
           assert files("tactomo.ultrasound").joinpath("_plane_wave.cu").is_file()
           print(f"TacTomo {version('tactomo')}, Torch {torch.__version__}, NumPy {numpy.__version__}")
@@ -75,3 +76,34 @@ jobs:
           cd "$RUNNER_TEMP"/tactomo-sdist/tactomo-*/
           python -m pytest -q
           python examples/multimodal_phantoms.py --device cpu --verify
+          python examples/coded_camera.py --device cpu
+          python examples/prepared_training.py --device cpu
+          python examples/stream_fdk.py "$RUNNER_TEMP/tactomo-fdk.npy"
+          python examples/refine_ct_geometry.py --device cpu --verify
+          python examples/regularized_reconstruction.py --device cpu --verify
+          python examples/implicit_training.py --device cpu --verify
+          python examples/poisson_reconstruction.py --device cpu --verify
+          python examples/refine_mri_trajectory.py --device cpu --verify
+          python examples/robust_ct_calibration.py --device cpu --verify
+          python examples/refine_discrete_ct.py --device cpu --checkpoint --verify
+          python examples/autotune_ct.py --device cpu
+          python benchmark_results/validate_prepared_systems.py --device cpu
+          python benchmark_results/validate_multimodal_training.py --device cpu
+      - name: Check lazy CUDA packaging and compile device code without a GPU
+        if: matrix.python-version == '3.11'
+        run: |
+          python -m tactomo.acceleration
+          python -m pip install nvidia-cuda-nvrtc-cu12==12.8.93
+          cd "$RUNNER_TEMP"/tactomo-sdist/tactomo-*/
+          python tools/build_cuda_images.py --arch 89 --output "$RUNNER_TEMP/cuda-images"
+          python - <<'PY'
+          import os
+          import torch
+          from tactomo.core._cuda_cache import offline_image
+          from tactomo.core._cuda_sources import SOURCES
+          for module in SOURCES:
+              for sm, target in [(89, "sm_89"), (90, "compute_75")]:
+                  data, _, arch = offline_image(os.environ["RUNNER_TEMP"] + "/cuda-images", module, sm)
+                  assert data and arch == target
+          assert not torch.cuda.is_initialized()
+          PY

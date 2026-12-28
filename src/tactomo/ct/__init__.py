@@ -14,6 +14,7 @@ from .detector_calibration import (
     fit_rate_dependent_response,
 )
 from .detector_spread import DetectorSpread
+from .differentiable import project_with_poses
 from .focal import FocalSpot
 from .focal_calibration import (
     RectangularFocalSpotFit,
@@ -24,10 +25,13 @@ from .focal_calibration import (
 from .geometry import ConeBeamGeometry, CTGeometry, FanBeamGeometry, ParallelBeamGeometry
 from .noise_calibration import DetectorNoiseCalibration, fit_detector_noise
 from .pileup import PulsePileup
+from .pose_fit import PoseFit, fit_ct_poses
 from .preprocessing import FlatFieldCalibration, intensity_to_line_integrals
 from .pulse_calibration import interpolate_pulse_height_response
 from .rate_response import RateDependentResponse
 from .reconstruction import (
+    iter_fdk,
+    iter_fdk_adjoint,
     CGLSReconstructor,
     ConeBeamSARTReconstructor,
     FanBeamSARTReconstructor,
@@ -84,6 +88,8 @@ __all__ = [
     "PhotonCountingRateCalibration",
     "PhotonCountingResponseCalibration",
     "PhysicalUnit",
+    "PoseFit",
+    "fit_ct_poses",
     "PulsePileup",
     "RateDependentResponse",
     "RectangularFocalSpotFit",
@@ -107,5 +113,8 @@ __all__ = [
     "fit_spectral_response",
     "fit_tilted_focal_spot",
     "intensity_to_line_integrals",
+    "iter_fdk",
+    "iter_fdk_adjoint",
+    "project_with_poses",
     "interpolate_pulse_height_response",
 ]

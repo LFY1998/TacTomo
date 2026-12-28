@@ -143,7 +143,7 @@ def evaluate(args, device):
 
     results = {
         "device": torch.cuda.get_device_name(device) if device.type == "cuda" else str(device),
-        "fft_regridding": "cupy" if model._plan.cuda_regridding is not None else "torch",
+        "fft_regridding": "native_cuda" if model._plan.cuda_regridding is not None else "torch",
         "torch": torch.__version__, "lines": args.lines, "samples": args.samples, "fft_size": args.fft_size,
         "positive_depth_bins": model.image_shape[0], "repeats": args.repeats, "line_chunk_size": args.chunk_size,
         "dense_matrix_mib": matrix.numel() * matrix.element_size() / 2**20,
@@ -175,7 +175,7 @@ def main():
     parser.add_argument("--chunk-size", type=int, default=256)
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--compare-torch", action="store_true", help="Include the FFT path without CuPy")
+    parser.add_argument("--compare-torch", action="store_true", help="Include the Torch regridding path")
     parser.add_argument("--train", action="store_true")
     args = parser.parse_args()
     if args.fft_size is None:

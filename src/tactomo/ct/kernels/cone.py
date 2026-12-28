@@ -1,8 +1,11 @@
 """Geometry plans and native entry points for cone beam."""
 
+from typing import NamedTuple
+
 import numpy as np
 import torch
 
+from ...core._tuning import select
 from ..geometry import ConeBeamGeometry
 from ._cuda import launch
 from ._operators import OperatorPlan, register_linear
@@ -62,13 +65,34 @@ def _launch_focal_rays(data, output, cos, sin, image_shape, detector_shape, para
            (data, output, cos, sin, *dimensions, *parameters, int(transpose)))
 
 
+class _FDKBlock(NamedTuple):
+    block_size: int
+
+
+_BLOCKS = tuple(_FDKBlock(n) for n in (128, 64, 256, 512))
+_LARGE_BLOCKS = (_BLOCKS[-1], *_BLOCKS[:-1])
+
+
 def _launch_pixels(data, output, cos, sin, image_shape, detector_shape, parameters, transpose):
     if cos.numel() < 2:
         raise ValueError("FDK backprojection requires at least two views")
     symbol = "cone_fdk_transpose" if transpose else "cone_fdk"
     count = data.numel() if transpose else output.numel()
     dimensions = (data.shape[0], cos.numel(), *detector_shape, *image_shape)
-    launch("cone.cu", symbol, count, (data, output, cos, sin, *dimensions, *parameters))
+    args = (data, output, cos, sin, *dimensions, *parameters)
+    if transpose or not data.is_cuda or count == 0:
+        launch("cone.cu", symbol, count, args)
+        return
+
+    # Only the full gather overwrites the destination on every trial.
+    # Group four nearby XY tiles per block by default for large full scans.
+    choices = _LARGE_BLOCKS if count >= 2**23 and data.numel() >= 2**26 else _BLOCKS
+
+    def gather(choice):
+        launch("cone.cu", symbol, count, args, block_size=choice.block_size)
+
+    choice = select("ct/cone", symbol, data.device, dimensions, choices, gather)
+    gather(choice)
 
 
 def launch_fdk_slab(

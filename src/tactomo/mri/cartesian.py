@@ -7,7 +7,8 @@ from typing import Literal
 
 import torch
 
-from ..core import ExecutionConfig, LinearImagingSystem, TensorType
+from ..core import ExecutionConfig, TensorLinearSystem, TensorType
+from ..core.spec import validate_layout
 from ..core.tensors import as_tensor, prepare_tensor, restore_tensor
 from ._common import coil_components, complex_coils, image_grid_shape
 
@@ -15,7 +16,7 @@ from ._common import coil_components, complex_coils, image_grid_shape
 _SPATIAL_AXES = (-2, -1)
 
 
-class CartesianMRI(LinearImagingSystem[TensorType, TensorType]):
+class CartesianMRI(TensorLinearSystem):
     """Ideal 2D Fourier encoding and zero-filled reconstruction.
 
     Images use HW or BCHW layout. With fixed coil sensitivities (K,H,W),
@@ -27,6 +28,11 @@ class CartesianMRI(LinearImagingSystem[TensorType, TensorType]):
     are float64 or complex128.
     """
 
+    supports_cuda_graph = True
+    is_complex = True
+    calibration_buffers = ("_coil_components", "sampling_mask")
+
+    @torch.inference_mode(False)
     def __init__(
         self,
         image_shape: tuple[int, int],
@@ -87,6 +93,11 @@ class CartesianMRI(LinearImagingSystem[TensorType, TensorType]):
     def execution(self) -> ExecutionConfig:
         return replace(self._execution, device=self.device)
 
+    def compute_dtype(self, input_dtype: torch.dtype) -> torch.dtype:
+        if self._coil_components is not None and self._coil_components.dtype in (torch.float64, torch.complex128):
+            return torch.complex128
+        return super().compute_dtype(input_dtype)
+
     def _prepare_mask(self, mask: TensorType | None) -> torch.Tensor | None:
         if mask is None:
             return None
@@ -112,17 +123,10 @@ class CartesianMRI(LinearImagingSystem[TensorType, TensorType]):
         shape = self.measurement_shape if inverse else self.image_shape
         if tensor.layout != torch.strided or tensor.is_nested or tensor.is_quantized:
             raise TypeError(f"{name} must be a dense, unquantized array.")
-        if tensor.ndim != len(layout) or tuple(tensor.shape[-len(shape):]) != shape:
-            raise ValueError(
-                f"{name} in {layout} layout requires trailing shape {shape}, "
-                f"got {tuple(tensor.shape)}."
-            )
+        validate_layout(tensor, layout, shape, name)
         output_device = tensor.device if isinstance(data, torch.Tensor) else self.device
         sensitivities = self.coil_sensitivities
-        high_precision = tensor.dtype in (torch.float64, torch.complex128) or (
-            sensitivities is not None and sensitivities.dtype == torch.complex128
-        )
-        dtype = torch.complex128 if high_precision else torch.complex64
+        dtype = self.compute_dtype(tensor.dtype)
         tensor = prepare_tensor(tensor, self._execution, device=self.device, dtype=dtype)
         if sensitivities is not None:
             sensitivities = sensitivities.to(dtype=dtype)

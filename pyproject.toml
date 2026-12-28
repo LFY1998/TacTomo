@@ -48,6 +48,7 @@ include-package-data = false
 
 [tool.setuptools.package-data]
 "tactomo.ct.kernels" = ["*.cu", "*.h"]
+"tactomo.mri" = ["*.cu"]
 "tactomo.oct" = ["*.cu"]
 "tactomo.ultrasound" = ["*.cu"]
 

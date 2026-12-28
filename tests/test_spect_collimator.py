@@ -9,10 +9,14 @@ from tactomo import ExecutionConfig
 from tactomo.spect import ParallelHoleCollimator, ParallelHoleGeometry, ParallelHoleSPECT
 
 
-def test_collimator_composes_with_torch_func_and_double_backward(device):
+@pytest.mark.parametrize(
+    ("collimator", "response"),
+    [(None, (0.15, 0.6, 0.25)), (ParallelHoleCollimator(2.0, 30.0), None)],
+)
+def test_spect_composes_with_torch_func_and_double_backward(device, collimator, response):
     geometry = ParallelHoleGeometry((4, 4), 12, 1.0, (0.0, 0.7, 1.4), orbit_radius_mm=(18, 21, 19))
     model = ParallelHoleSPECT(
-        geometry, layout="HW", collimator=ParallelHoleCollimator(2.0, 30.0),
+        geometry, layout="HW", collimator=collimator, detector_response=response,
         execution=ExecutionConfig(device=device, differentiable=True),
     )
     rng = torch.Generator().manual_seed(102)

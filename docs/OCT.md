@@ -14,7 +14,8 @@
 `SpectralGeometry.depths` 指定严格升序的正深度。深度 \(z_d\) 处的复振幅 \(a_d\) 经往返光程 \(2nz_d\) 后相干叠加，样品谱为 \(E(k)=T(k)\sum_d a_d\exp(i 2nkz_d)\)。`sample_transfer` 设定复样品通道响应 \(T(k)\)，可用标量或原始波数顺序中长度为 `K` 的向量表示固定光谱包络及相位，默认值为 1。`reference` 按相同约定定义参考臂复场 \(R(k)\)。[频域 OCT 信号模型](https://onlinelibrary.wiley.com/doi/10.1155/2017/9586067)
 
 - `simulate()` 返回复样品谱。`adjoint()` 使用严格匹配的 Hermitian 伴随，`reconstruct()` 将伴随除以波数数目，得到归一化匹配滤波结果。单位样品响应和均匀匹配 Fourier 网格可恢复原始复振幅。
-- `interferogram()` 在无样品背景上叠加样品功率 \(\lvert E\rvert^2\) 和交叉项 \(2\operatorname{Re}(\overline R E)\)。背景默认为参考功率 \(\lvert R\rvert^2\)，对应 \(\lvert R+E\rvert^2\)。`reconstruct_interferogram()` 扣除背景后，根据交叉项做实数最小二乘。每个指定深度需要至少两个光谱样本，且校准矩阵须能辨识两个反射率正交分量。首帧计算双精度 SVD，后续同一标定复用分解。迁移设备后，在新设备上的首帧重新分解。
+- `interferogram()` 在无样品背景上叠加样品功率 \(\lvert E\rvert^2\) 和交叉项 \(2\operatorname{Re}(\overline R E)\)。背景默认为参考功率 \(\lvert R\rvert^2\)，对应 \(\lvert R+E\rvert^2\)。`reconstruct_interferogram()` 扣除背景后，根据交叉项做实数最小二乘。每个指定深度需要至少两个光谱样本，且校准矩阵须能辨识两个反射率正交分量。一般采集在首帧计算双精度 SVD，后续同一标定复用分解。迁移设备后，在新设备上的首帧重新分解。
+- 在较大的匹配网格上，模拟和伴随自动使用 FFT，弱干涉反演利用正交性直接提取深度系数。要求参考场和样品传递函数各自为非零常量，波数均匀，且每个深度 \(z_d=m_d\pi/(nK|\Delta k|)\) 对应不同的整数频率 \(0<m_d<K/2\)。允许逆序采集及跳过部分深度。非均匀波数、偏离频率格的深度与随波数变化的响应继续使用完整物理相位矩阵。
 - 仿真假设均匀折射率、轴向传播和单次散射。弱干涉反演的误差会随样品自干涉项 \(\lvert E\rvert^2\) 增大。
 
 ## 带标定的 FFT 重建
@@ -27,7 +28,7 @@
 
 `depths_mm` 是计算设备上的 `float64` 坐标，步距为 \(\pi/(n N_{\mathrm{FFT}}\Delta k)\)。输出从零深度开始，偶数 FFT 长度时舍去 Nyquist 格。窗权重和用于归一化幅值，载频相位换算到 \(k=0\) 参考。对于与深度网格匹配、共轭项分离的单反射条纹 \(2\operatorname{Re}(a e^{i2nkz})\)，矩形窗下恢复复振幅 \(a\)。实际幅值还受参考场、采样插值和光谱带宽影响。单幅实数干涉图存在正负延迟共轭歧义，输出选用标称正延迟分支。[全范围复数频域 OCT](https://pmc.ncbi.nlm.nih.gov/articles/PMC2978947/)
 
-`line_chunk_size` 控制每块处理的 A 线数。FFT 由 PyTorch 执行。CUDA 装有可用的 CuPy 与 NVRTC 工具链时，使用融合重采样和确定性的聚集转置。其他环境使用 PyTorch 路径。`float64` 输入产生 `complex128`，常用低精度实数输入产生 `complex64`。通过 `ExecutionConfig(differentiable=True)` 启用对数据的反传。
+`line_chunk_size` 控制每块处理的 A 线数。FFT 由 PyTorch 执行。CUDA 原生后端可用时，使用融合重采样和确定性的聚集转置。其他环境使用 PyTorch 路径。`float64` 输入产生 `complex128`，常用低精度实数输入产生 `complex64`。通过 `ExecutionConfig(differentiable=True)` 启用对数据的反传。
 
 ```python
 import numpy as np

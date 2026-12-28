@@ -2,7 +2,7 @@
 
 | 模块 | 工具 | 用途 |
 | --- | --- | --- |
-| `tactomo.ct.tools` | `fan_to_parallel`、`parallel_to_fan`、`PlanarRebinPlan`、`cone_to_fan_slice`、`helical_to_fan_slice`、`helical_to_parallel_slice`、`reproject` | 重排二维和螺旋投影、复用二维重排计划、提取共面探测器行、在另一采集几何上生成投影 |
+| `tactomo.ct.tools` | `fan_to_parallel`、`parallel_to_fan`、`PlanarRebinPlan`、`cone_to_fan_slice`、`helical_to_fan_slice`、`helical_to_parallel_slice`、`HelicalRebinPlan`、`reproject` | 重排二维和螺旋投影、复用重排计划、提取共面探测器行、在另一采集几何上生成投影 |
 | `tactomo.ct.tools` | `simulate_metal_artifacts`、`simulate_low_dose` | 生成配对的金属伪影数据、在投影域仿真低剂量噪声 |
 | `tactomo.mri.tools` | `trajectory_to_cycles_per_pixel`、`extract_cartesian_acs`、`estimate_density_compensation` | 转换设备轨迹的坐标顺序和单位，截取中心 ACS，估计非笛卡尔密度权重 |
 | `tactomo.spect.tools` | `triple_energy_window_scatter` | 用两侧能窗估计光峰窗散射计数及泊松方差 |
@@ -74,6 +74,19 @@ parallel_sinogram, parallel_covered = helical_to_parallel_slice(
 ```
 
 覆盖不足的射线默认报错，提供 `fill_value` 时可用 `return_mask=True` 识别缺测位置。掩膜表示几何覆盖。NumPy 输入走 CPU，Torch 张量按其设备执行，在 CUDA 上执行重排计算并保留对输入线积分的梯度。`ray_chunk_size` 控制单批目标射线数，可降低临时显存占用。 [可复现的速度和精度对比](../benchmark_results/helical_rebin_report.md)
+
+在同一个 Z 层、同一对几何上反复训练时，可以用 `HelicalRebinPlan` 一次计算插值索引与权重。构造时指定输入所在设备，默认 CPU。计划保留插值表，显存随目标射线数增长。`ray_chunk_size` 限制单次求值的射线数。每次传入新投影时，`cone-consistency` 会根据当前测量检查边界条件。改变 Z、几何或设备时需重新构造计划。
+
+```python
+from tactomo.ct.tools import HelicalRebinPlan
+
+plan = HelicalRebinPlan(
+    helical_geometry, fan_geometry, z=12.5, method="cone-linear",
+    device=line_integrals.device, ray_chunk_size=8192,
+)
+prediction, covered = plan(line_integrals, fill_value=0, return_mask=True)
+loss = (prediction[..., covered] - measured_fan[..., covered]).square().mean()
+```
 
 ## CT 金属伪影和低剂量噪声
 
@@ -181,7 +194,7 @@ pip install -e '.[viz]'
 | `plot_slices(volume, axes=(0, 1, 2), indices=None)` | 一个 3D 体，按指定轴取切片，默认每轴取中心 |
 | `plot_comparison(reference, estimate)` | 同形 2D 图像，显示参考、估计与绝对误差 |
 | `amplitude_to_db(amplitude, dynamic_range_db=60, reference=None)` | 对非负幅度做 `20 log10` 变换，截到 `[-dynamic_range_db, 0]` |
-| `rmse(reference, estimate)` | 同形数组的均方根误差，复数使用复值差的幅度 |
+| `rmse(reference, estimate)` | 同形数组的均方根误差，复数使用复值差的幅度。完全一致时反传的梯度为零 |
 | `psnr(reference, estimate, data_range=...)` | 使用显式强度范围的 PSNR |
 
 调用绘图前自行选择批次和通道。MRI 的复数输入须显式选 `component="magnitude"`、`"phase"`、`"log_magnitude"`、`"real"` 或 `"imag"`。`plot_comparison` 的误差为原始数值差的幅度，显示组件只控制左侧两张图。绘图函数返回 Matplotlib Figure，由调用者展示或保存。

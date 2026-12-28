@@ -29,25 +29,27 @@ def _padded_detector_length(detectors: int) -> int:
     return length
 
 
-def _ramp_response(padded_size, det_spacing, filter_type, dtype, device):
-    args = (padded_size, det_spacing, filter_type, dtype, device)
+def _filter_table(builder, parameters, dtype, device):
+    """Reuse small, fixed detector tables only on the stream that created them."""
     if torch.compiler.is_compiling():
-        return _build_ramp_response(*args)
+        return builder(*parameters, dtype, device)
+    stream = None
     if device.type == "cuda":
         with torch.cuda.device(device):
             if torch.cuda.is_current_stream_capturing():
-                return _build_ramp_response(*args)
+                return builder(*parameters, dtype, device)
             stream = torch.cuda.current_stream(device)
-        return _cached_ramp_response(*args, stream)
-    return _cached_ramp_response(*args, None)
+    return _cached_filter_table(builder, parameters, dtype, device, stream)
 
 
 @lru_cache(maxsize=32)
 @torch.inference_mode(False)
-def _cached_ramp_response(padded_size, det_spacing, filter_type, dtype, device, stream):
-    # A CUDA response can be used by later calls on the same stream as soon
-    # as allocation completes, without a cross-stream wait or lifetime guard.
-    return _build_ramp_response(padded_size, det_spacing, filter_type, dtype, device)
+def _cached_filter_table(builder, parameters, dtype, device, stream):
+    return builder(*parameters, dtype, device)
+
+
+def _ramp_response(padded_size, det_spacing, filter_type, dtype, device):
+    return _filter_table(_build_ramp_response, (padded_size, det_spacing, filter_type), dtype, device)
 
 
 def _build_ramp_response(padded_size, det_spacing, filter_type, dtype, device):
@@ -234,6 +236,12 @@ def _parker_weights(geometry, dtype, device, view_start, view_count):
     return weight.unsqueeze(-1) if cone else weight
 
 
+def _fan_cosine(detectors, center, spacing, offset, source_to_detector, full, dtype, device):
+    u = (torch.arange(detectors, device=device, dtype=dtype) - center) * spacing + offset
+    cosine = torch.rsqrt(1.0 + (u / source_to_detector).square())
+    return 0.5 * cosine if full else cosine
+
+
 class FanBeamFilter(ParallelBeamFilter):
     """Cosine weighting, circular-scan redundancy weighting, and a ramp filter."""
 
@@ -244,15 +252,22 @@ class FanBeamFilter(ParallelBeamFilter):
         if sino.ndim != 4:
             raise ValueError(f"Expected fan-beam projections in (B, C, A, U) order, got {tuple(sino.shape)}.")
 
-        redundancy = RedundancyWeighter.compute_weights(sino, geometry)
+        if not isinstance(geometry, FanBeamGeometry):
+            raise TypeError("Fan-beam filtering requires FanBeamGeometry.")
+        geometry._require_parametric()
+        if sino.shape[2:] != (geometry.n_angles, geometry.n_detectors):
+            raise ValueError("Fan-beam projection shape must match the view and detector counts.")
         spacing = geometry.detector_spacing
-        u = (
-            (torch.arange(geometry.n_detectors, device=sino.device, dtype=sino.dtype)
-             - geometry.detector_center) * spacing + geometry.detector_offset
+        full = geometry.scan_mode == "full"
+        parameters = (
+            geometry.n_detectors, geometry.detector_center, spacing, geometry.detector_offset,
+            geometry.source_distance + geometry.detector_distance, full,
         )
-        source_to_detector = geometry.source_distance + geometry.detector_distance
-        cosine = torch.rsqrt(1.0 + (u / source_to_detector).square())
-        result = self._filter_rows(sino * (redundancy * cosine), spacing)
+        weights = _filter_table(_fan_cosine, parameters, sino.dtype, sino.device)
+        if not full:
+            # Parker weights depend on the view. Do not retain a full sinogram.
+            weights = RedundancyWeighter.compute_weights(sino, geometry) * weights
+        result = self._filter_rows(sino * weights, spacing)
         return result if return_torch or self.backend != "numpy" else result.detach().cpu().numpy()
 
 
@@ -272,15 +287,24 @@ def _filter_fdk_block(projections, cosine, redundancy, ramp, transpose):
     return filtered.transpose(-1, -2)
 
 
+def _fdk_cosine(nu, nv, du, dv, cu, cv, ou, ov, sdd, dtype, device):
+    u = (torch.arange(nu, device=device, dtype=dtype) - cu) * du + ou
+    v = (torch.arange(nv, device=device, dtype=dtype) - cv) * dv + ov
+    return torch.rsqrt(1 + (v[:, None] / sdd).square() + (u / sdd).square())
+
+
 def _fdk_parameters(geometry, filter_type, dtype, device):
     nu, nv = geometry.detector_size
     du, dv = geometry.detector_spacing
     cu, cv = geometry.detector_center
     ou, ov = geometry.detector_offset
     sdd = geometry.source_distance + geometry.detector_distance
-    u = (torch.arange(nu, device=device, dtype=dtype) - cu) * du + ou
-    v = (torch.arange(nv, device=device, dtype=dtype) - cv) * dv + ov
-    cosine = torch.rsqrt(1 + (v[:, None] / sdd).square() + (u / sdd).square())
+    params = (nu, nv, du, dv, cu, cv, ou, ov, sdd)
+    # Limit retained detector maps to 128 KiB per entry in the stream-local cache.
+    if device.type == "cuda" and dtype == torch.float32 and nu * nv <= 32768:
+        cosine = _filter_table(_fdk_cosine, params, dtype, device)
+    else:
+        cosine = _fdk_cosine(*params, dtype, device)
     padded_size = _padded_detector_length(nu)
     ramp = _ramp_response(padded_size, du, filter_type, dtype, device)
     return cosine, ramp
@@ -320,6 +344,13 @@ def _fdk_filter(
     result = torch.empty_like(projections, memory_format=torch.contiguous_format)
     if not projections.numel():
         return result
+    if projections.is_cuda and not clear_cache:
+        from ..kernels._fdk_fft import try_filter
+
+        if try_filter(projections, result, cosine, redundancy, ramp, transpose, workspace_bytes, _filter_table):
+            if verbose and not transpose:
+                print("FDK filter uses a fused shared-memory FFT per detector row")
+            return result
     batch, channels, views, _, nv = projections.shape
     padded_size = (ramp.numel() - 1) * 2
     # Reserve space for real rows, padded FFT inputs, complex spectra, and FFT scratch.

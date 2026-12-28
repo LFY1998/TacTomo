@@ -82,7 +82,6 @@ def test_serialized_module_restores_native_dispatch_and_remaps_device(device):
     if device == "cuda":
         if not torch.cuda.is_available():
             pytest.skip("requires CUDA")
-        pytest.importorskip("cupy")
     simulator = _simulator(_GEOMETRIES[0], device=device)
     archive = BytesIO()
     torch.save(simulator, archive)
@@ -132,7 +131,6 @@ def test_ddp_preserves_rank_local_ct_geometry(tmp_path):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("geometry", _GEOMETRIES, ids=("parallel", "fan", "cone"))
 def test_native_projection_and_adjoint_agree_between_cpu_and_cuda(geometry):
-    pytest.importorskip("cupy")
     cpu = _simulator(geometry)
     cuda = _simulator(geometry).cuda()
     generator = torch.Generator().manual_seed(41)

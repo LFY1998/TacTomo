@@ -113,6 +113,13 @@ class DepthTransport:
     panel_bins: int
     origin: int
 
+    def __deepcopy__(self, memo):
+        # Clone the two CSR matrices directly, without accessing storage.
+        return replace(
+            self, matrix=self.matrix.clone(), matrix_transpose=self.matrix_transpose.clone(),
+            kernels=self.kernels.clone(),
+        )
+
     def to(self, device):
         return replace(
             self, matrix=self.matrix.to(device), matrix_transpose=self.matrix_transpose.to(device),

@@ -2,32 +2,20 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from numbers import Integral, Real
 from typing import Literal, Sequence
 
 import numpy as np
 import torch
 
-from ..core import ExecutionConfig, LinearImagingSystem, TensorType
-from ..core._linear import MatchedLinearTransform, compressed_rows
-from ..core._mlem import poisson_mlem
-from ..core.tensors import as_tensor, prepare_tensor, restore_tensor
+from ..core import ExecutionConfig, TensorLinearSystem, TensorType
+from ..core._linear import MatchedLinearTransform, SparseMatrixPair
+from ..core._mlem import known_background, poisson_mlem, real_tensor, require_nonnegative
+from ..core.tensors import restore_tensor
 from ._projector import build_system_matrix
 from .geometry import RingGeometry
 from .tof import PETTimeOfFlight
-
-
-def _real_tensor(value, name):
-    tensor = as_tensor(value)
-    if tensor.layout != torch.strided or tensor.is_nested or tensor.is_quantized or tensor.is_complex():
-        raise TypeError(f"{name} must be a dense, real, unquantized array.")
-    return tensor
-
-
-def _nonnegative(tensor, name):
-    if not bool((torch.isfinite(tensor) & (tensor >= 0)).all()):
-        raise ValueError(f"{name} must be finite and nonnegative.")
 
 
 def _fixed_coefficients(value, shape, name, device):
@@ -36,37 +24,25 @@ def _fixed_coefficients(value, shape, name, device):
     else:
         if not isinstance(value, (np.ndarray, torch.Tensor)):
             value = np.asarray(value)
-        tensor = _real_tensor(value, name).detach().to(device=device, dtype=torch.float64)
+        tensor = real_tensor(value, name).detach().to(device=device, dtype=torch.float64)
         if tensor.ndim == 0:
             tensor = tensor.expand(shape)
         elif tuple(tensor.shape) != shape:
             raise ValueError(f"{name} must be a scalar or have shape {shape}.")
-    _nonnegative(tensor, name)
+    require_nonnegative(tensor, name)
     return tensor
 
 
-@dataclass(frozen=True)
-class _CoincidenceOperator:
-    matrix: torch.Tensor
-    matrix_transpose: torch.Tensor
-
-    def to(self, device):
-        return _CoincidenceOperator(self.matrix.to(device), self.matrix_transpose.to(device))
-
-    def evaluate(self, columns, transpose):
-        matrix = self.matrix_transpose if transpose else self.matrix
-        with torch.autocast(device_type=columns.device.type, enabled=False):
-            result = torch.sparse.mm(matrix, columns.reshape(-1, matrix.shape[1]).T.contiguous()).T
-        return result.reshape(*columns.shape[:-1], matrix.shape[0])
-
-
-class RingPET(LinearImagingSystem[TensorType, TensorType]):
+class RingPET(TensorLinearSystem):
     """Single-slice PET with optional time-of-flight coincidence bins.
 
     Activity is an effective line-integral rate density, in coincidences per
     second per mm under unit LOR sensitivity. The float32 system matrix includes
     fixed pair sensitivity, acquisition time, and full-LOR attenuation.
     """
+
+    supports_cuda_graph = True
+    _fixed_dtype = torch.float32
 
     @torch.inference_mode(False)
     def __init__(
@@ -105,12 +81,7 @@ class RingPET(LinearImagingSystem[TensorType, TensorType]):
             raise ValueError("PET pixel sensitivity must be finite and representable in float32.")
         # Acquisition-specific constants stay private, so distributed modules
         # do not broadcast another rank's geometry over these coefficients.
-        if tof is None:
-            self._operator = _CoincidenceOperator(matrix, matrix.transpose(0, 1).coalesce())
-        else:
-            self._operator = _CoincidenceOperator(
-                compressed_rows(matrix), compressed_rows(matrix.transpose(0, 1).coalesce()),
-            )
+        self._operator = SparseMatrixPair.from_coalesced(matrix)
         self._normalization = normalization
 
     @property
@@ -154,17 +125,6 @@ class RingPET(LinearImagingSystem[TensorType, TensorType]):
         self._normalization = self._normalization.to(self.device)
         return self
 
-    def _prepare(self, value, *, measurement=False):
-        shape, layout, name = (
-            (self.measurement_shape, self.measurement_layout, "Measurements")
-            if measurement else (self.image_shape, self.layout, "Activity")
-        )
-        tensor = _real_tensor(value, name)
-        if tensor.ndim != len(layout) or tuple(tensor.shape[-len(shape):]) != shape:
-            raise ValueError(f"{name} in {layout} layout require trailing shape {shape}, got {tuple(tensor.shape)}.")
-        output_device = tensor.device if isinstance(value, torch.Tensor) else self.device
-        return prepare_tensor(tensor, self._execution, device=self.device, dtype=torch.float32), output_device
-
     def _project(self, value, *, transpose=False):
         input_shape = self.measurement_shape if transpose else self.image_shape
         output_shape = self.image_shape if transpose else self.measurement_shape
@@ -175,25 +135,14 @@ class RingPET(LinearImagingSystem[TensorType, TensorType]):
         result = MatchedLinearTransform.apply(value.reshape(-1, matrix.shape[1]), self._operator, transpose)
         return result.reshape(shape)
 
-    def _background(self, value, shape):
-        if isinstance(value, Real):
-            tensor = torch.tensor(float(value), device=self.device, dtype=torch.float32)
-        else:
-            tensor = _real_tensor(value, "Background").detach().to(device=self.device, dtype=torch.float32)
-        _nonnegative(tensor, "Background")
-        try:
-            return torch.broadcast_to(tensor, shape)
-        except RuntimeError as exc:
-            raise ValueError("Background must broadcast to the measurement layout.") from exc
-
     def simulate(self, activity: TensorType) -> TensorType:
         """Compute the signal contribution to expected coincidence counts."""
-        activity, device = self._prepare(activity)
+        activity, device = self.prepare_input(activity, name="Activity")
         return restore_tensor(self._project(activity), self._execution, device=device)
 
     def adjoint(self, measurements: TensorType) -> TensorType:
         """Apply the discrete transpose of the expected signal operator."""
-        measured, device = self._prepare(measurements, measurement=True)
+        measured, device = self.prepare_input(measurements, measurement=True)
         return restore_tensor(self._project(measured, transpose=True), self._execution, device=device)
 
     @torch.no_grad()
@@ -205,11 +154,11 @@ class RingPET(LinearImagingSystem[TensorType, TensorType]):
         generator: torch.Generator | None = None,
     ) -> TensorType:
         """Draw independent Poisson counts including known background."""
-        activity, device = self._prepare(activity)
-        _nonnegative(activity, "Activity")
+        activity, device = self.prepare_input(activity, name="Activity")
+        require_nonnegative(activity, "Activity")
         signal = self._project(activity)
-        expected = signal + self._background(background, signal.shape)
-        _nonnegative(expected, "Expected counts")
+        expected = signal + known_background(background, signal)
+        require_nonnegative(expected, "Expected counts")
         observations = torch.poisson(expected, generator=generator)
         return restore_tensor(observations, self._execution, device=device)
 
@@ -220,29 +169,29 @@ class RingPET(LinearImagingSystem[TensorType, TensorType]):
         iterations: int = 20,
         initial: TensorType | None = None,
         background: TensorType | float = 0.0,
+        valid_mask: TensorType | None = None,
     ) -> TensorType:
-        """Reconstruct nonnegative uptake by Poisson ML-EM."""
+        """Reconstruct nonnegative activity by Poisson ML-EM.
+
+        The optional Boolean ``valid_mask`` broadcasts to the measurement layout.
+        False bins contribute neither counts nor sensitivity. Measured zeros
+        should remain True. Missing counts and background may contain NaN.
+        """
         if isinstance(iterations, bool) or not isinstance(iterations, Integral) or iterations < 1:
             raise ValueError("iterations must be a positive integer.")
-        observed, device = self._prepare(measurements, measurement=True)
-        _nonnegative(observed, "Measurements")
-        background = self._background(background, observed.shape)
+        observed, device = self.prepare_input(measurements, measurement=True)
 
         image_shape = (*observed.shape[:-len(self.measurement_shape)], *self.image_shape)
         if initial is None:
             estimate = observed.new_ones(image_shape)
         else:
-            estimate, _ = self._prepare(initial)
+            estimate, _ = self.prepare_input(initial, name="Activity")
             if estimate.shape != image_shape:
                 raise ValueError("Initial activity must match the batch and channel shape of the measurements.")
-            _nonnegative(estimate, "Initial activity")
-
-        def validate_initial_prediction(predicted):
-            if bool(((observed > 0) & ~(predicted > 0)).any()):
-                raise ValueError("Positive measurements require positive prediction from initial activity or background.")
+            require_nonnegative(estimate, "Initial activity")
 
         estimate = poisson_mlem(
-            self._project, observed, estimate, background, self._normalization, iterations,
-            validate_initial_prediction=validate_initial_prediction,
+            self._project, observed, estimate, background, iterations,
+            valid_mask=valid_mask, measurement_shape=self.measurement_shape, sensitivity=self._normalization,
         )
         return restore_tensor(estimate, self._execution, device=device)

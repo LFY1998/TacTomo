@@ -6,13 +6,13 @@ import pytest
 import torch
 
 
-_MODALITY_PACKAGES = (
+_INDEPENDENT_PACKAGES = (
     "tactomo.ct", "tactomo.mri", "tactomo.spect", "tactomo.pet",
-    "tactomo.ultrasound", "tactomo.oct", "tactomo.tools",
+    "tactomo.ultrasound", "tactomo.oct", "tactomo.tools", "tactomo.operators", "tactomo.solvers", "tactomo.acceleration",
 )
 
 
-@pytest.mark.parametrize("entry_point", ("tactomo", *_MODALITY_PACKAGES))
+@pytest.mark.parametrize("entry_point", ("tactomo", "tactomo.core", *_INDEPENDENT_PACKAGES))
 def test_import_stays_within_the_requested_modality(entry_point):
     code = dedent(
         """
@@ -48,6 +48,7 @@ def test_import_stays_within_the_requested_modality(entry_point):
         assert not [name for name in sys.modules if blocked(name)]
 
         from tactomo import ExecutionConfig, ImagingSystem, LinearImagingSystem, OutputFormat, TensorType
+        from tactomo import TensorLinearSystem, TensorSpec
         import tactomo
         assert not hasattr(tactomo, "CTSimulator")
         assert not hasattr(tactomo, "CartesianMRI")
@@ -59,7 +60,7 @@ def test_import_stays_within_the_requested_modality(entry_point):
         """
     )
     result = subprocess.run(
-        [sys.executable, "-c", code, entry_point, *_MODALITY_PACKAGES],
+        [sys.executable, "-c", code, entry_point, *_INDEPENDENT_PACKAGES],
         capture_output=True,
         text=True,
         timeout=45,

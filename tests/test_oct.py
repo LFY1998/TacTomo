@@ -114,6 +114,61 @@ def test_nonuniform_spectral_operator_adjoint_and_gradient(device):
     torch.testing.assert_close(torch.autograd.grad(product.real, scatterers)[0], adjoint)
 
 
+@pytest.mark.parametrize("count,descending", [(512, False), (513, True)])
+def test_matched_oct_grid_with_missing_depth_bins_and_complex_response(count, descending, device):
+    index, dk = 1.36, 2.5
+    k = 4732.8 + np.arange(count) * dk
+    if descending:
+        k = k[::-1]
+    depths = np.arange(1, 241)[np.arange(240) % 4 != 2] * (math.pi / (index * count * dk))
+    geometry = SpectralGeometry(k, depths, refractive_index=index)
+    reference, transfer = 1.1 + 0.7j, 0.87 - 0.49j
+    background = np.linspace(1.1, 1.2, count)
+    model = SpectralDomainOCT(
+        geometry, layout="BXZ", reference=reference, sample_transfer=transfer, background=background,
+        execution=ExecutionConfig(device="cpu", differentiable=True),
+    ).to(device)
+    assert model._bins is not None
+    matrix = torch.tensor(transfer * np.exp(2j * index * np.outer(k, depths)), device=device)
+    generator = torch.Generator(device=device).manual_seed(303)
+    image = torch.randn((2, len(depths), 3), dtype=matrix.dtype, generator=generator, device=device)
+    image = image.transpose(-1, -2).requires_grad_()
+    probe = torch.randn((2, 3, count), dtype=matrix.dtype, generator=generator, device=device)
+    expected = image @ matrix.T
+    field = model(image)
+    torch.testing.assert_close(field, expected, rtol=1e-10, atol=1e-10)
+    grad, = torch.autograd.grad((probe.conj() * field).real.sum(), image)
+    torch.testing.assert_close(grad, probe @ matrix.conj(), rtol=1e-10, atol=1e-10)
+    torch.testing.assert_close(model.adjoint(probe), grad)
+    bg = torch.tensor(background, device=device)
+    measured = (bg + 2 * (reference.conjugate() * expected).real).detach().requires_grad_()
+    torch.testing.assert_close(model.interferogram(image), measured + expected.abs().square())
+    recovered = model.reconstruct_interferogram(measured)
+    torch.testing.assert_close(recovered, image, rtol=1e-10, atol=1e-10)
+    gradient, = torch.autograd.grad((recovered * image.detach().conj()).real.sum(), measured)
+    oracle = (reference.conjugate() * expected).real / (count * abs(reference * transfer)**2)
+    torch.testing.assert_close(gradient, oracle, rtol=1e-10, atol=1e-10)
+    assert model(image[:0]).shape == (0, 3, count)
+    assert model.adjoint(measured[:0]).shape == model.reconstruct_interferogram(measured[:0]).shape == image[:0].shape
+
+
+def test_matched_oct_rejects_detector_jitter_mirror_alias_and_nonflat_gain():
+    count = 512
+    wave = 4560.0 + 3.0 * np.arange(count)
+    depths = np.arange(1, 129) * (math.pi / (count * 3))
+    jittered = wave.copy()
+    jittered[250] += 1e-5
+    aliased = depths.copy()
+    aliased[-1] = math.pi / 6
+    for axis, locations, gain in (
+        (jittered, depths, 1.0), (wave, aliased, 1.0), (wave, depths, np.linspace(1.0, 1.1, count)),
+    ):
+        model = SpectralDomainOCT(
+            SpectralGeometry(axis, locations), sample_transfer=gain, execution=ExecutionConfig(device="cpu"),
+        )
+        assert model._bins is None
+
+
 def test_weak_interferogram_reconstruction_matches_calibrated_linear_data(device):
     geometry = _matched_grid()
     phase = torch.linspace(-0.1, 0.2, steps=geometry.n_wavenumbers, dtype=torch.float64, device=device)

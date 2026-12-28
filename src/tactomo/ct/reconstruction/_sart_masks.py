@@ -6,31 +6,29 @@ import numpy as np
 import torch
 from torch.nn.functional import pad
 
-from ...core._cuda_launch import launch_raw
-from ..kernels._cuda import _cupy, _source
+from ...core._cuda_launch import optional_kernels
 
 
 @lru_cache(maxsize=None)
 def _kernels(device_index):
-    cupy = _cupy()
-    with cupy.cuda.Device(device_index):
-        module = cupy.RawModule(code=_source("sart_masks.cu"), options=("--std=c++17",))
-        return tuple(module.get_function(name) for name in ("sart_pack_clamp_activity", "sart_apply_clamp_activity"))
+    names = {op: f"sart_{op}_clamp_activity" for op in ("pack", "apply")}
+    return optional_kernels("ct/sart_masks", device_index, names)
 
 
 def _launch(operation, values, *tensors):
-    cupy = _cupy()
     stream = torch.cuda.current_stream(values.device)
     count = values.numel()
     block_size = 256
     blocks = min((count + block_size - 1) // block_size, 65535)
-    with cupy.cuda.Device(stream.device_index):
-        kernel = _kernels(stream.device_index)[operation]
-        launch_raw(cupy, kernel, stream, (blocks,), (block_size,), (values, *tensors), (np.int64(count),))
+    kernel = _kernels(stream.device_index)[operation]
+    kernel.launch(stream, (blocks,), (block_size,), (values, *tensors), (np.int64(count),))
 
 
 def _use_cuda(values):
-    return values.is_cuda and values.dtype == torch.float32 and not torch.compiler.is_compiling()
+    return (
+        values.is_cuda and values.dtype == torch.float32 and not torch.compiler.is_compiling()
+        and _kernels(values.device.index) is not None
+    )
 
 
 def pack_clamp_activity(image: torch.Tensor) -> torch.Tensor:
@@ -38,7 +36,7 @@ def pack_clamp_activity(image: torch.Tensor) -> torch.Tensor:
     count = image.numel()
     if count and _use_cuda(image):
         packed = torch.empty(((count + 7) // 8,), device=image.device, dtype=torch.uint8)
-        _launch(0, image.resolve_neg().contiguous(), packed)
+        _launch("pack", image.resolve_neg().contiguous(), packed)
         return packed
     active = (image.flatten() >= 0).to(torch.uint8)
     if count % 8:
@@ -52,10 +50,10 @@ def apply_clamp_activity(gradient: torch.Tensor, packed: torch.Tensor) -> torch.
     count = gradient.numel()
     if packed.dtype != torch.uint8 or packed.device != gradient.device or packed.shape != ((count + 7) // 8,):
         raise ValueError("Packed activity must have one uint8 per eight elements on the gradient device.")
-    if count and _use_cuda(gradient) and not (torch.is_grad_enabled() and gradient.requires_grad):
+    if count and not (torch.is_grad_enabled() and gradient.requires_grad) and _use_cuda(gradient):
         values = gradient.resolve_neg().contiguous()
         output = torch.empty_like(values)
-        _launch(1, values, packed.resolve_neg().contiguous(), output)
+        _launch("apply", values, packed.resolve_neg().contiguous(), output)
         return output
     shifts = torch.arange(8, device=gradient.device, dtype=torch.uint8)
     active = ((packed[:, None] >> shifts) & 1).flatten()[:count].reshape_as(gradient).bool()

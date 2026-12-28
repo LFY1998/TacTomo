@@ -169,7 +169,7 @@ class PlaneWaveDelay:
             return data.new_empty((*prefix, *output_shape))
         batch = math.prod(prefix)
         self._record_geometry()
-        if data.is_cuda and _plane_wave_cuda.available(transpose):
+        if data.is_cuda and _plane_wave_cuda.available(transpose, data.device.index):
             return _plane_wave_cuda.evaluate_cuda(self, data, transpose, batch).reshape(*prefix, *output_shape)
         pixel_step, pair_step = self._tiles(batch)
         if transpose:

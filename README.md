@@ -6,19 +6,17 @@ TacTomo is a PyTorch library for imaging simulation and reconstruction across CT
 
 ## Install
 
-Use Python 3.10+ and install a PyTorch 2.4+ build for your device. Install the release wheel directly from GitHub.
+Use Python 3.10+ and a PyTorch 2.4+ build for your device. Install the [v0.3.0 release](https://github.com/LFY1998/TacTomo/releases/tag/v0.3.0) with
 
 ```bash
-python -m pip install https://github.com/LFY1998/TacTomo/releases/download/v0.2.0/tactomo-0.2.0-py3-none-any.whl
+python -m pip install https://github.com/LFY1998/TacTomo/releases/download/v0.3.0/tactomo-0.3.0-py3-none-any.whl
 ```
 
-For CUDA 12, install the wheel with the `cuda12` extra. Use `cuda13` for a CUDA 13 environment.
+**CUDA kernels compile on first use.** TacTomo finds NVRTC in compatible CUDA PyTorch environments, compiles for the local GPU and caches the result. No separate Toolkit, host compiler or CuPy is needed on this path. For ideal fan and parallel CT training, `python -m tactomo.acceleration --warmup ct/planar_regular` prepares projection and its adjoint. Add `ct/fbp` if you also need filtered backprojection. See [first-call and sparse-view measurements](benchmark_results/startup_and_sparse.md).
 
-```bash
-python -m pip install 'tactomo[cuda12] @ https://github.com/LFY1998/TacTomo/releases/download/v0.2.0/tactomo-0.2.0-py3-none-any.whl'
-```
+CT selects kernels from the workload and GPU resources. For repeated scans, [benchmark launch settings](examples/autotune_ct.py) on representative data before training. See [L40 timings, memory use and accuracy](benchmark_results/adaptive_runtime.md), including small scans and large FDK volumes.
 
-Native CT operators compile on first use. CPU CT requires a C++17 compiler on Linux or macOS. CUDA CT requires NVRTC and the matching CUDA runtime and headers. [Build and install guide](docs/PACKAGING.md)
+Native CPU CT on Linux and macOS needs a C++17 compiler on first use or a compatible prebuilt CPU library. See [source installation, cache and offline deployment](docs/PACKAGING.md).
 
 ## Project and reconstruct a CT image
 
@@ -52,6 +50,32 @@ reconstruction = scanner.reconstruct(sinogram)
 print(tuple(sinogram.shape), tuple(reconstruction.shape))  # (120, 128) (64, 64)
 ```
 
+## Reconstruct a subset of measured data
+
+Combine [linear operators](docs/OPERATORS.md) with the [weighted CGLS solver](docs/SOLVERS.md). Use the [operator checks](docs/OPERATOR_VALIDATION.md) to verify the adjoint and gradients.
+
+Continue the CT example to reconstruct 30 views. The same selection acts on predicted and measured data. Repeated indices keep their order and contribute additively in the adjoint.
+
+```python
+from tactomo.operators import select_measurements
+from tactomo.solvers import cgls
+
+views = select_measurements(scanner, range(0, 120, 4), axis="A")
+measured = views.transform_measurements(sinogram.detach())
+estimate, info = cgls(views, measured, regularization=0.01, max_iterations=10, return_info=True)
+print(views.measurement_spec, info.relative_normal_residual)
+```
+
+Each linear system declares its sample dimensions, independent batch axes and scalar field. A [standalone single-pixel camera](examples/coded_camera.py) demonstrates how to extend TacTomo using only public interfaces.
+
+For a fixed acquisition, call [`prepare(views)`](docs/ACCELERATION.md) once outside the training loop. The plan replays the forward and adjoint with CUDA Graphs on supported GPUs and uses eager execution on CPU. Keep the plan open through backward. See the [sparse CT training example](examples/prepared_training.py) and [latency and memory measurements](benchmark_results/prepared_performance.md).
+
+For [large acquisitions](docs/SCALING.md), split independent batches, CT views or non-Cartesian MRI samples across devices. Stream reconstructed Z slabs with `iter_fdk` or reuse a fixed solver with `prepare_cgls`. See [2048³ memory and training measurements](benchmark_results/scale_runtime.md).
+
+Use [PDHG and FISTA](docs/INVERSE_PROBLEMS.md) for reconstruction with TV or L1 penalties. For fixed measurements on disk, [stream the data loss and image gradient](docs/STREAMING_DATA.md) from a `BlockSource`. To estimate CT source or detector shifts, use [differentiable poses](docs/DIFFERENTIABLE_CT.md). See [measured 2DeteCT results and a two-GPU FDK test](benchmark_results/inverse_platform.md).
+
+TacTomo also supports [file-backed iterative reconstruction](docs/STREAMING_DATA.md#从磁盘迭代重建), [Poisson counts](docs/POISSON_SOLVER.md) and [implicitly differentiated data consistency](docs/IMPLICIT_RIDGE.md). See [calibration results on CT and MRI acquisitions](benchmark_results/streamed_training.md).
+
 ## Imaging models
 
 | Modality | Simulation and reconstruction | Measured inputs |
@@ -71,7 +95,7 @@ Measured-data validation includes 2DeteCT raw CT data, Bonn spiral MRI, and PICM
 
 ## CT with scanner calibration
 
-- Import **per-view ray vectors** for all three CT geometries, or projection matrices for fan beam and cone beam. OS-SART uses the calibrated projector and its matched adjoint. FBP and FDK use supported parameterized scan geometries. [Geometry and coordinate conventions](docs/API_REFERENCE.md)
+- Import **per-view ray vectors** for all three CT geometries, or projection matrices for fan beam and cone beam. OS-SART uses the calibrated projector and its matched adjoint. Use [FBP or FDK on verified regular trajectories](docs/CT_ANALYTIC_CALIBRATION.md), or [refine planar poses by gradient descent](examples/refine_ct_geometry.py). [Geometry and coordinate conventions](docs/API_REFERENCE.md)
 - Reconstruct **multi-turn helical CT** with 3D OS-SART from an ideal trajectory or measured per-view poses. [Helical CT example](docs/QUICKSTART.md#螺旋-ct-重建)
 - Simulate **polyenergetic transmission**, filtration, focal-spot blur, scatter, photon-counting or energy-integrating detector response, and noise. Calibrate raw readings for material decomposition or fit them directly with a joint material model. [Spectral CT guide](docs/CT_PHYSICS.md)
 - Stream **views and volume slabs** for large cone-beam FDK reconstructions. Choose CPU output to reduce GPU memory use. [FDK memory and device settings](docs/API_REFERENCE.md#大体积-fdk) · [Accuracy and performance](docs/DEVELOPMENT_GUIDE.md)

@@ -8,7 +8,7 @@ from numbers import Real
 import torch
 
 from ..core import TensorType
-from .parallel_hole import _nonnegative, _real_tensor
+from ..core._mlem import real_tensor, require_nonnegative
 
 __all__ = ["triple_energy_window_scatter"]
 
@@ -44,7 +44,7 @@ def triple_energy_window_scatter(
     if not isinstance(return_variance, bool):
         raise TypeError("return_variance must be a bool.")
 
-    lower, upper = _real_tensor(lower_counts, "lower_counts"), _real_tensor(upper_counts, "upper_counts")
+    lower, upper = real_tensor(lower_counts, "lower_counts"), real_tensor(upper_counts, "upper_counts")
     if lower.shape != upper.shape:
         raise ValueError("Lower and upper window counts must have equal shapes.")
     lower_is_tensor = isinstance(lower_counts, torch.Tensor)
@@ -55,17 +55,17 @@ def triple_energy_window_scatter(
     dtype = torch.float64 if torch.float64 in (lower.dtype, upper.dtype) else torch.float32
     lower = lower.to(device=device, dtype=dtype)
     upper = upper.to(device=device, dtype=dtype)
-    _nonnegative(lower, "lower_counts")
-    _nonnegative(upper, "upper_counts")
+    require_nonnegative(lower, "lower_counts")
+    require_nonnegative(upper, "upper_counts")
 
     half_peak = 0.5 * float(photopeak_width_kev)
     weight_lower = half_peak / float(lower_width_kev)
     weight_upper = half_peak / float(upper_width_kev)
     scatter = weight_lower * lower + weight_upper * upper
-    _nonnegative(scatter, "Estimated scatter")
+    require_nonnegative(scatter, "Estimated scatter")
     torch_output = lower_is_tensor or upper_is_tensor
     if return_variance:
         variance = (weight_lower * weight_lower) * lower + (weight_upper * weight_upper) * upper
-        _nonnegative(variance, "Estimated scatter variance")
+        require_nonnegative(variance, "Estimated scatter variance")
         return (scatter, variance) if torch_output else (scatter.numpy(), variance.numpy())
     return scatter if torch_output else scatter.numpy()

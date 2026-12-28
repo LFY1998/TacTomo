@@ -367,7 +367,7 @@ def test_plane_wave_small_workspace_partial_tiles_match_reference(device, monkey
     pulse, pulse_start = (1.0, -0.4, 0.2), -0.13e-6
     # With batch size 6, this forces two-pixel and 128-pair tiles. Both final tiles are partial.
     monkeypatch.setattr(_plane_wave_delays, "_MAX_TILE_VALUES", 6 * 2 * 128)
-    monkeypatch.setattr(_plane_wave_delays._plane_wave_cuda, "available", lambda transpose: False)
+    monkeypatch.setattr(_plane_wave_delays._plane_wave_cuda, "available", lambda transpose, device_index: False)
     model = PlaneWaveUltrasound(geometry, pulse, pulse_start=pulse_start, execution=ExecutionConfig(device=device))
     reference = _rf_reference(geometry, pulse, pulse_start).to(device)
     generator = torch.Generator(device=device).manual_seed(323)
@@ -405,13 +405,69 @@ def test_plane_wave_native_das_and_adjoint_run_on_current_cuda_stream(monkeypatc
         das = model.beamform(rf, receive_f_number=0.9, receive_window="tukey25")
         das_transpose = torch.autograd.grad((das * image).sum(), rf)[0]
         adjoint = model.adjoint(rf)
-        monkeypatch.setattr(native, "available", lambda transpose: False)
+        monkeypatch.setattr(native, "available", lambda transpose, device_index: False)
         reference = model.beamform(rf, receive_f_number=0.9, receive_window="tukey25")
         reference_transpose = torch.autograd.grad((reference * image).sum(), rf)[0]
         expected = (model(image), model.adjoint(rf), reference, reference_transpose)
     torch.cuda.current_stream(device).wait_stream(stream)
     for actual, item in zip((projected, adjoint, das, das_transpose), expected):
         torch.testing.assert_close(actual, item, rtol=4e-5, atol=4e-6)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("normalize", [False, True])
+def test_cuda_partial_tiles_compound_both_components_and_match_gradients(monkeypatch, normalize):
+    native = _plane_wave_delays._plane_wave_cuda
+    if not native.available(False):
+        pytest.skip("Native CUDA plane-wave scatter unavailable")
+    geometry = PlaneWaveGeometry(
+        image_shape=(13, 21), pixel_spacing=(0.00043, 0.00032), image_origin=(-0.0032, 0.0003),
+        transmit_angles=(-0.42, -0.09, 0.0, 0.21, 0.31),
+        receive_positions=tuple((float(x), 0.0) for x in np.linspace(-0.0024, 0.0024, 9)),
+        sample_rate=3.6e6, n_samples=27, time_origin=(0.7e-6, -1.5e-6, 0.0, 0.4e-6, 1.2e-6),
+        receive_delay=tuple(np.linspace(-0.76e-6, 0.24e-6, 9)),
+    )
+    # Two full 128-pixel tiles followed by a 17-pixel remainder.
+    monkeypatch.setattr(native, "_PATH_ELEMENTS", (5 + 9) * 128)
+    model = PlaneWaveUltrasound(geometry, (0.3, 1.0, -0.5), execution=ExecutionConfig(device="cuda", differentiable=True))
+    rng = torch.Generator(device="cuda").manual_seed(43)
+    image = torch.randn((2, 2, *geometry.image_shape), generator=rng, device="cuda")
+    rf = torch.randn((2, 2, 5, 27, 9), generator=rng, device="cuda").transpose(-1, -2).requires_grad_()
+
+    def operations():
+        das = model.beamform(rf, receive_f_number=1.4, receive_window="tukey25", envelope=True, normalize=normalize)
+        grad, = torch.autograd.grad((das * image).sum(), rf)
+        return das, grad, model(image), model.adjoint(rf)
+
+    actual = operations()
+    monkeypatch.setattr(native, "available", lambda transpose, device_index: False)
+    for output, reference in zip(actual, operations()):
+        torch.testing.assert_close(output, reference, rtol=4e-5, atol=2e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("taps", [2, 13, 128, 129])
+def test_cuda_pulse_filter_matches_valid_correlation_and_transpose(monkeypatch, taps):
+    native = _plane_wave_delays._plane_wave_cuda
+    if not native.available(True):
+        pytest.skip("Native CUDA plane-wave filter unavailable")
+    geometry = PlaneWaveGeometry(
+        image_shape=(1, 1), pixel_spacing=(0.001, 0.001), transmit_angles=(0.0, 0.2),
+        receive_positions=((0.0, 0.0),), sample_rate=2e6, n_samples=19,
+    )
+    rng = torch.Generator(device="cuda").manual_seed(taps)
+    pulse = torch.randn(taps, generator=rng, device="cuda")
+    model = PlaneWaveUltrasound(geometry, pulse, execution=ExecutionConfig(device="cuda"))
+    padded = torch.randn((9, 2, 19 + taps - 1), device="cuda", generator=rng)
+    probe = torch.randn((9, 2, 19), device="cuda", generator=rng)
+    negative = torch.complex(torch.zeros_like(probe), probe).conj().imag
+    assert negative.is_neg()
+    projected = model._operator._filter(padded, False)
+    adjoint = model._operator._filter(negative, True)
+    expected = (padded.double().unfold(-1, taps, 1) @ pulse.double().flip(0)).float()
+    torch.testing.assert_close(projected, expected, rtol=1e-5, atol=1e-5)
+    monkeypatch.setattr(native, "available", lambda transpose, device_index: False)
+    torch.testing.assert_close(adjoint, model._operator._filter(-probe, True), rtol=1e-5, atol=1e-5)
 
 
 def test_plane_wave_validation_and_numpy_io():

@@ -1,5 +1,3 @@
-import importlib.util
-
 import numpy as np
 import pytest
 import torch
@@ -14,8 +12,8 @@ DEVICES = (
     pytest.param(
         "cuda",
         marks=pytest.mark.skipif(
-            not torch.cuda.is_available() or importlib.util.find_spec("cupy") is None,
-            reason="CUDA and CuPy are required",
+            not torch.cuda.is_available(),
+            reason="CUDA is required",
         ),
     ),
 )

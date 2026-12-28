@@ -23,7 +23,6 @@ def _execution(device, differentiable=False):
     if device == "cuda":
         if not torch.cuda.is_available():
             pytest.skip("CUDA not available")
-        pytest.importorskip("cupy")
     return ExecutionConfig(device=device, differentiable=differentiable)
 
 

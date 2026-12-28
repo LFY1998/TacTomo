@@ -56,8 +56,6 @@ def test_calibrated_fan_rays_are_finite_source_to_panel_segments(device):
 @pytest.mark.parametrize("device", ["cpu", _CUDA])
 @pytest.mark.parametrize("beam", ["parallel", "fan"])
 def test_asymmetric_object_agrees_with_native_ct_at_changed_pitch_and_offset(device, beam):
-    if device == "cuda":
-        pytest.importorskip("cupy")
     geometry_type = ParallelBeamGeometry if beam == "parallel" else FanBeamGeometry
     distances = {} if beam == "parallel" else dict(source_distance=32.0, detector_distance=19.0)
     geometry = geometry_type(

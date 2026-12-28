@@ -13,19 +13,17 @@ from tactomo.ct import (
 )
 
 
-def _device(name, *, ct=False):
+def _device(name):
     if name == "cuda":
         if not torch.cuda.is_available():
             pytest.skip("requires CUDA")
-        if ct:
-            pytest.importorskip("cupy")
     return torch.device(name)
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("gain", [1.0, 2.35])
 def test_measured_flat_dark_and_scatter_preserve_all_inverse_paths(device, gain):
-    device = _device(device, ct=True)
+    device = _device(device)
     spectrum = XRaySpectrum(torch.tensor([40.0, 80.0]), torch.tensor([[850.0, 150.0], [200.0, 800.0]]))
     model = SpectralCT(
         ParallelBeamGeometry((5, 7), 12, 11),
@@ -75,7 +73,7 @@ def test_calibration_requires_positive_measured_open_beam_signal():
 
 @pytest.mark.parametrize("execution_device", ["cpu", "cuda"])
 def test_spectral_response_fit_recovers_multichannel_mixture_on_held_out_paths(execution_device):
-    device = _device(execution_device, ct=True)
+    device = _device(execution_device)
     attenuation = np.array([[0.05, 0.025, 0.02, 0.015], [0.18, 0.10, 0.24, 0.075]])
     candidates = np.array([[7.0, 2.0, 1.0, 0.5], [0.5, 3.0, 5.0, 1.5], [0.5, 1.0, 2.0, 7.0]])
     mixture = np.array([[[0.65, 0.25, 0.10], [0.2, 0.7, 0.1]], [[0.1, 0.25, 0.65], [0.0, 0.2, 0.8]]])

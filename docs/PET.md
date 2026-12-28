@@ -1,5 +1,7 @@
 # 二维环形 PET
 
+带已知背景的原始计数可用 [Poisson 数据项和 TV 正则](POISSON_SOLVER.md) 进行非负重建。
+
 `tactomo.pet.RingPET` 模拟单横断层上的符合探测。每对选定的环形探测器形成一条响应线（line of response，LOR）。模型按图像栅格计算两个探测器之间的物理交段，并可按飞行时间（TOF）分箱。`adjoint()` 是同一离散计数模型的转置。CPU 与 CUDA 运算由 PyTorch 完成。
 
 ## 坐标与参数
@@ -37,7 +39,9 @@ y_i = \tau s_i \exp\!\left(-\sum_j \mu_j \ell_{ij}\right) \sum_j \ell_{ij} x_j .
 
 - `simulate(activity)` 和 `system(activity)` 返回期望信号计数，`adjoint(measurements)` 返回匹配的离散伴随。设置 `ExecutionConfig(differentiable=True)` 可在 PyTorch 中求梯度。
 - `observe(activity, background=0, generator=None)` 加入已知背景期望计数，再逐单元采样 Poisson 分布。输入活动须为非负值，输出采样无梯度。
-- `reconstruct(counts, iterations=20, initial=None, background=0)` 使用非负 Poisson ML-EM。背景可传标量或可广播到计数形状的数组。初值默认为一，有观测计数的单元须有正初始预测。灵敏度为零的像素输出零。[Shepp 和 Vardi，发射断层最大似然重建](https://doi.org/10.1109/TMI.1982.4307558)
+- `reconstruct(counts, iterations=20, initial=None, background=0, valid_mask=None)` 使用非负 Poisson ML-EM。背景可传标量或可广播到计数形状的数组。初值默认为一，有观测计数的单元须有正初始预测。灵敏度为零的像素输出零。[Shepp 和 Vardi，发射断层最大似然重建](https://doi.org/10.1109/TMI.1982.4307558)
+
+有探测器对或时间箱缺测时，用可广播到计数形状的布尔数组 `valid_mask` 标记有效单元。TOF 数据中，`(L,1)` 掩膜可一次屏蔽整条 LOR，`(L,T)` 掩膜可单独屏蔽某个时间箱。实际采集到零个事件的单元仍标为 `True`。`False` 位置的计数和背景可填 NaN，该位置的计数梯度为零。ML-EM 按剩余有效单元重新计算每个像素的灵敏度。[缺测与梯度检验](../tests/test_emission_mlem.py)
 
 ```python
 import math
@@ -68,3 +72,5 @@ print(expected.shape, estimate.shape)  # (2016, 5), (32, 32)
 已知散射和随机符合可作为背景计数传入。交段和 TOF 权重在 `ExecutionConfig` 选择的设备上计算，并构造稀疏矩阵和伴随。矩阵开销随所选 LOR、交段数和有贡献的时间箱增加。可用 `detector_pairs` 指定实际使用的符合单元。当前几何对应单横断层上的点探测器，实测的轴向响应、可变计时分布和剂量条件需要相应标定。[实测点源与重建基准](PET_VALIDATION.md)
 
 数值测试使用逐像素盒求交的独立参考矩阵，并验证了一个二像素绝对计数用例。两段各 1 mm，衰减分别为 \(\ln(2)\) 与 \(\ln(4)\) mm⁻¹，两个光子的共同生存概率为 \(1/8\)。灵敏度 0.8、采集 2.5 秒、两像素活动分别为 2 和 6 时，期望符合计数为 2。
+
+非 TOF 路径把系统矩阵及转置压缩为 CSR。使用 PyTorch 2.9.1、L40、64² 图像和 2,016 条 LOR，和 `c9d256d` 的同一体模相比，模型的 GPU 常驻分配从 2.84 降到 1.17 MiB，前向加反传额外峰值从 0.354 降到 0.040 MiB。预热三次后同步测量 11 次，耗时中位数从 0.74 降到 0.54 ms。用 `python benchmark_results/benchmark_other_modalities.py --device both --modalities pet --warmup 3 --repeats 11` 复测。[基准脚本](../benchmark_results/benchmark_other_modalities.py)

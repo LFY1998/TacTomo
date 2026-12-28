@@ -232,27 +232,35 @@ TACTOMO_DEVICE void trace_calibrated_ray(
         input, output, index, volume_offset, x, y, z, -shift, fmaf(scale, norm, -shift), 1.f);
 }
 
-template <bool Adjoint, bool CropDetectorV = false>
-TACTOMO_DEVICE void fdk_voxel(
-    const float* input, float* output, long long index,
+template <bool Adjoint, bool CropDetectorV, int Depth = 1, int Step = 1>
+TACTOMO_DEVICE void fdk_column(
+    const float* input, float* output, long long batch, int ix, int iy, int iz,
     const float* cosine, const float* sine, int views, int nu, int nv,
     int nx, int ny, int nz, float inv_du, float inv_dv, float u_center, float v_center,
     float source, float sdd, float dx, float dy, float dz,
     float first_weight, float inner_weight, float last_weight,
-    int z_start, int total_z, bool accumulate, int v_start = 0, int cropped_nv = 0)
+    int z_start, int total_z, bool accumulate, int v_start, int cropped_nv)
 {
-    const long long yz = static_cast<long long>(ny) * nz;
-    const long long xyz = nx * yz;
-    const long long local = index % xyz;
-    const long long batch = index / xyz;
     const int stored_nv = CropDetectorV ? cropped_nv : nv;
     const long long pixels = static_cast<long long>(nu) * stored_nv;
-    const float x = (float(local / yz) - .5f * (nx - 1)) * dx;
-    const float y = (float(local / nz % ny) - .5f * (ny - 1)) * dy;
-    const float z = (float(local % nz + z_start) - .5f * (total_z - 1)) * dz;
-    const float axial_v = z * inv_dv;
-    const float voxel_value = Adjoint ? input[index] : 0.f;
-    float sum = !Adjoint && accumulate ? output[index] : 0.f;
+    const long long index = ((batch * nx + ix) * ny + iy) * nz + iz;
+    const float x = (float(ix) - .5f * (nx - 1)) * dx;
+    const float y = (float(iy) - .5f * (ny - 1)) * dy;
+
+    float axial_v[Depth], values[Depth];
+    #pragma unroll
+    for (int i = 0; i < Depth; ++i) {
+        const long long local_z = static_cast<long long>(iz) + i * Step;
+        const float z = (float(local_z + z_start) - .5f * (total_z - 1)) * dz;
+        axial_v[i] = z * inv_dv;
+        values[i] = 0.f;
+        if (local_z < nz) {
+            if (Adjoint)
+                values[i] = input[index + i * Step];
+            else if (accumulate)
+                values[i] = output[index + i * Step];
+        }
+    }
 
     for (int angle = 0; angle < views; ++angle) {
         const float cos_a = cosine[angle];
@@ -264,32 +272,98 @@ TACTOMO_DEVICE void fdk_voxel(
         const float magnification = sdd * inv_axial;
         const float tangent = fmaf(-x, sin_a, y * cos_a);
         const float u = fmaf(tangent * inv_du, magnification, u_center);
-        const float v = fmaf(axial_v, magnification, v_center);
-        if (u < -.5f || u > nu - .5f || v < -.5f || v > nv - .5f)
+        if (u < -.5f || u > nu - .5f)
             continue;
-
         const Interpolation iu = neighbors(u, nu);
-        Interpolation iv = neighbors(v, nv);
-        if (CropDetectorV) {
-            // Keep the interpolation fractions in original detector coordinates.
-            iv.lower -= v_start;
-            iv.upper -= v_start;
-            if (iv.lower < 0 || iv.upper >= stored_nv)
-                continue;
-        }
         const float angular_weight =
             angle == 0 ? first_weight : (angle == views - 1 ? last_weight : inner_weight);
         const float distance_weight = source * inv_axial;
         const float weight = angular_weight * distance_weight * distance_weight;
         const long long offset = (batch * views + angle) * pixels;
-        if (Adjoint) {
-            scatter_bilinear(output + offset, stored_nv, 1, iu, iv, weight * voxel_value);
-        } else {
-            sum = fmaf(weight, gather_bilinear(input + offset, stored_nv, 1, iu, iv), sum);
+
+        #pragma unroll
+        for (int i = 0; i < Depth; ++i) {
+            const float v = fmaf(axial_v[i], magnification, v_center);
+            const bool inside = v >= -.5f && v <= nv - .5f;
+            if ((Depth == 1 || Adjoint) && !inside)
+                continue;
+            Interpolation iv = neighbors(v, nv);
+            if (CropDetectorV) {
+                // Keep fractions in the coordinates of the original detector.
+                iv.lower -= v_start;
+                iv.upper -= v_start;
+                if (iv.lower < 0 || iv.upper >= stored_nv)
+                    continue;
+            }
+            if (Adjoint) {
+                if (i * Step < nz - iz)
+                    scatter_bilinear(output + offset, stored_nv, 1, iu, iv, weight * values[i]);
+            } else {
+                // Clamped neighbors are safe even for unused lanes. Keep the
+                // multiply-add predicated to avoid splitting warps at a V edge.
+                const float sample = gather_bilinear(input + offset, stored_nv, 1, iu, iv);
+                if (inside)
+                    values[i] = fmaf(weight, sample, values[i]);
+            }
         }
     }
-    if (!Adjoint)
-        output[index] = sum;
+    if (!Adjoint) {
+        #pragma unroll
+        for (int i = 0; i < Depth; ++i)
+            if (i * Step < nz - iz)
+                output[index + i * Step] = values[i];
+    }
+}
+
+template <bool Adjoint, bool CropDetectorV = false>
+TACTOMO_DEVICE void fdk_backproject(
+    const float* input, float* output, int batch,
+    const float* cosine, const float* sine, int views, int nu, int nv,
+    int nx, int ny, int nz, float inv_du, float inv_dv, float u_center, float v_center,
+    float source, float sdd, float dx, float dy, float dz,
+    float first_weight, float inner_weight, float last_weight,
+    int z_start, int total_z, bool accumulate TACTOMO_CPU_PARAM, int v_start = 0, int cropped_nv = 0)
+{
+#ifdef __CUDACC__
+    // Consecutive blocks cover a narrow Z range so adjacent XY tiles
+    // read nearby areas of the current projection. All depths handled by
+    // one thread share the U coordinate, scale and angular weight. Spread
+    // adjacent scatter lanes over more V rows to reduce atomic contention.
+    constexpr int tx = Adjoint ? 2 : 8, ty = 4, tz = Adjoint ? 16 : 4;
+    constexpr int depth = Adjoint ? 2 : 4;
+    // Keep small volumes and thin streaming slabs on the scalar path.
+    constexpr int min_voxels = Adjoint ? (1 << 21) : (1 << 18);
+    if (nz >= tz * depth && static_cast<long long>(nx) * ny * nz >= min_voxels) {
+        constexpr int threads = tx * ty * tz;
+        const long long tiles_x = 1 + (nx - 1) / tx;
+        const long long tiles_y = 1 + (ny - 1) / ty;
+        const long long tiles_z = 1 + (nz - 1) / (tz * depth);
+        const long long count = batch * tiles_x * tiles_y * tiles_z * threads;
+        TACTOMO_LOOP(index, count) {
+            const long long tile = index / threads;
+            const int ix = (tile / tiles_y % tiles_x) * tx + (index / tz / ty % tx);
+            const int iy = (tile % tiles_y) * ty + (index / tz % ty);
+            const int iz = (tile / tiles_y / tiles_x % tiles_z) * tz * depth + index % tz;
+            if (ix >= nx || iy >= ny || iz >= nz)
+                continue;
+            const long long b = tile / tiles_y / tiles_x / tiles_z;
+            fdk_column<Adjoint, CropDetectorV, depth, tz>(
+                input, output, b, ix, iy, iz, cosine, sine, views, nu, nv, nx, ny, nz,
+                inv_du, inv_dv, u_center, v_center, source, sdd, dx, dy, dz,
+                first_weight, inner_weight, last_weight, z_start, total_z, accumulate, v_start, cropped_nv);
+        }
+        return;
+    }
+#endif
+    const long long count = static_cast<long long>(batch) * nx * ny * nz;
+    TACTOMO_FOR(index, count, views, Adjoint, batch) {
+        const long long column = index / nz;
+        fdk_column<Adjoint, CropDetectorV>(
+            input, output, column / ny / nx, column / ny % nx, column % ny, index % nz,
+            cosine, sine, views, nu, nv, nx, ny, nz,
+            inv_du, inv_dv, u_center, v_center, source, sdd, dx, dy, dz,
+            first_weight, inner_weight, last_weight, z_start, total_z, accumulate, v_start, cropped_nv);
+    }
 }
 
 }  // namespace
@@ -298,10 +372,10 @@ extern "C" TACTOMO_GLOBAL void cone_project(
     const float* volume, float* projections, const float* cosine, const float* sine,
     int batch, int views, int nu, int nv, int nx, int ny, int nz,
     float du, float dv, float u0, float v0, float source, float detector,
-    float dx, float dy, float dz)
+    float dx, float dy, float dz TACTOMO_CPU_PARAM)
 {
     const long long count = static_cast<long long>(batch) * views * nu * nv;
-    TACTOMO_LOOP(index, count) {
+    TACTOMO_FOR(index, count, nx, false, batch) {
         trace_ray<false>(volume, projections, index, cosine, sine, views, nu, nv,
                         nx, ny, nz, du, dv, u0, v0, source, detector, dx, dy, dz);
     }
@@ -311,10 +385,10 @@ extern "C" TACTOMO_GLOBAL void cone_project_transpose(
     const float* projections, float* volume, const float* cosine, const float* sine,
     int batch, int views, int nu, int nv, int nx, int ny, int nz,
     float du, float dv, float u0, float v0, float source, float detector,
-    float dx, float dy, float dz)
+    float dx, float dy, float dz TACTOMO_CPU_PARAM)
 {
     const long long count = static_cast<long long>(batch) * views * nu * nv;
-    TACTOMO_LOOP(index, count) {
+    TACTOMO_FOR(index, count, nx, true, batch) {
         trace_ray<true>(projections, volume, index, cosine, sine, views, nu, nv,
                        nx, ny, nz, du, dv, u0, v0, source, detector, dx, dy, dz);
     }
@@ -325,10 +399,10 @@ extern "C" TACTOMO_GLOBAL void cone_focal_rays(
     int batch, int views, int nu, int nv, int nx, int ny, int nz,
     float du, float dv, float u0, float v0, float source, float detector,
     float dx, float dy, float dz, float focus_u, float focus_v, float focus_radial,
-    int transpose)
+    int transpose TACTOMO_CPU_PARAM)
 {
     const long long count = static_cast<long long>(batch) * views * nu * nv;
-    TACTOMO_LOOP(index, count) {
+    TACTOMO_FOR(index, count, nx, transpose, batch) {
         if (transpose) {
             trace_ray<true, true>(input, output, index, cosine, sine, views, nu, nv,
                                   nx, ny, nz, du, dv, u0, v0, source, detector,
@@ -344,10 +418,10 @@ extern "C" TACTOMO_GLOBAL void cone_focal_rays(
 extern "C" TACTOMO_GLOBAL void cone_calibrated_rays(
     const float* input, float* output, const float* positions, const float* detector_steps,
     int batch, int views, int nu, int nv, int nx, int ny, int nz,
-    float dx, float dy, float dz, int transpose)
+    float dx, float dy, float dz, int transpose TACTOMO_CPU_PARAM)
 {
     const long long count = static_cast<long long>(batch) * views * nu * nv;
-    TACTOMO_LOOP(index, count) {
+    TACTOMO_FOR(index, count, nx, transpose, batch) {
         if (transpose) {
             trace_calibrated_ray<true>(
                 input, output, index, positions, detector_steps, views, nu, nv, nx, ny, nz, dx, dy, dz);
@@ -362,28 +436,22 @@ extern "C" TACTOMO_GLOBAL void cone_fdk(
     const float* projections, float* volume, const float* cosine, const float* sine,
     int batch, int views, int nu, int nv, int nx, int ny, int nz,
     float inv_du, float inv_dv, float u_center, float v_center, float source, float sdd,
-    float dx, float dy, float dz, float first_weight, float inner_weight, float last_weight)
+    float dx, float dy, float dz, float first_weight, float inner_weight, float last_weight TACTOMO_CPU_PARAM)
 {
-    const long long count = static_cast<long long>(batch) * nx * ny * nz;
-    TACTOMO_LOOP(index, count) {
-        fdk_voxel<false>(projections, volume, index, cosine, sine, views, nu, nv, nx, ny, nz,
-                         inv_du, inv_dv, u_center, v_center, source, sdd, dx, dy, dz,
-                         first_weight, inner_weight, last_weight, 0, nz, false);
-    }
+    fdk_backproject<false>(projections, volume, batch, cosine, sine, views, nu, nv, nx, ny, nz,
+        inv_du, inv_dv, u_center, v_center, source, sdd, dx, dy, dz,
+        first_weight, inner_weight, last_weight, 0, nz, false TACTOMO_CPU_ARG);
 }
 
 extern "C" TACTOMO_GLOBAL void cone_fdk_transpose(
     const float* volume, float* projections, const float* cosine, const float* sine,
     int batch, int views, int nu, int nv, int nx, int ny, int nz,
     float inv_du, float inv_dv, float u_center, float v_center, float source, float sdd,
-    float dx, float dy, float dz, float first_weight, float inner_weight, float last_weight)
+    float dx, float dy, float dz, float first_weight, float inner_weight, float last_weight TACTOMO_CPU_PARAM)
 {
-    const long long count = static_cast<long long>(batch) * nx * ny * nz;
-    TACTOMO_LOOP(index, count) {
-        fdk_voxel<true>(volume, projections, index, cosine, sine, views, nu, nv, nx, ny, nz,
-                        inv_du, inv_dv, u_center, v_center, source, sdd, dx, dy, dz,
-                        first_weight, inner_weight, last_weight, 0, nz, false);
-    }
+    fdk_backproject<true>(volume, projections, batch, cosine, sine, views, nu, nv, nx, ny, nz,
+        inv_du, inv_dv, u_center, v_center, source, sdd, dx, dy, dz,
+        first_weight, inner_weight, last_weight, 0, nz, false TACTOMO_CPU_ARG);
 }
 
 extern "C" TACTOMO_GLOBAL void cone_fdk_slab(
@@ -391,14 +459,11 @@ extern "C" TACTOMO_GLOBAL void cone_fdk_slab(
     int batch, int views, int nu, int nv, int nx, int ny, int nz,
     float inv_du, float inv_dv, float u_center, float v_center, float source, float sdd,
     float dx, float dy, float dz, float first_weight, float inner_weight, float last_weight,
-    int z_start, int total_z, int accumulate)
+    int z_start, int total_z, int accumulate TACTOMO_CPU_PARAM)
 {
-    const long long count = static_cast<long long>(batch) * nx * ny * nz;
-    TACTOMO_LOOP(index, count) {
-        fdk_voxel<false>(projections, volume, index, cosine, sine, views, nu, nv, nx, ny, nz,
-                         inv_du, inv_dv, u_center, v_center, source, sdd, dx, dy, dz,
-                         first_weight, inner_weight, last_weight, z_start, total_z, accumulate != 0);
-    }
+    fdk_backproject<false>(projections, volume, batch, cosine, sine, views, nu, nv, nx, ny, nz,
+        inv_du, inv_dv, u_center, v_center, source, sdd, dx, dy, dz,
+        first_weight, inner_weight, last_weight, z_start, total_z, accumulate != 0 TACTOMO_CPU_ARG);
 }
 
 extern "C" TACTOMO_GLOBAL void cone_fdk_slab_transpose(
@@ -406,14 +471,11 @@ extern "C" TACTOMO_GLOBAL void cone_fdk_slab_transpose(
     int batch, int views, int nu, int nv, int nx, int ny, int nz,
     float inv_du, float inv_dv, float u_center, float v_center, float source, float sdd,
     float dx, float dy, float dz, float first_weight, float inner_weight, float last_weight,
-    int z_start, int total_z)
+    int z_start, int total_z TACTOMO_CPU_PARAM)
 {
-    const long long count = static_cast<long long>(batch) * nx * ny * nz;
-    TACTOMO_LOOP(index, count) {
-        fdk_voxel<true>(volume, projections, index, cosine, sine, views, nu, nv, nx, ny, nz,
-                        inv_du, inv_dv, u_center, v_center, source, sdd, dx, dy, dz,
-                        first_weight, inner_weight, last_weight, z_start, total_z, false);
-    }
+    fdk_backproject<true>(volume, projections, batch, cosine, sine, views, nu, nv, nx, ny, nz,
+        inv_du, inv_dv, u_center, v_center, source, sdd, dx, dy, dz,
+        first_weight, inner_weight, last_weight, z_start, total_z, false TACTOMO_CPU_ARG);
 }
 
 extern "C" TACTOMO_GLOBAL void cone_fdk_cropped_slab(
@@ -421,13 +483,10 @@ extern "C" TACTOMO_GLOBAL void cone_fdk_cropped_slab(
     int batch, int views, int nu, int nv, int nx, int ny, int nz,
     float inv_du, float inv_dv, float u_center, float v_center, float source, float sdd,
     float dx, float dy, float dz, float first_weight, float inner_weight, float last_weight,
-    int z_start, int total_z, int accumulate, int v_start, int cropped_nv)
+    int z_start, int total_z, int accumulate, int v_start, int cropped_nv TACTOMO_CPU_PARAM)
 {
-    const long long count = static_cast<long long>(batch) * nx * ny * nz;
-    TACTOMO_LOOP(index, count) {
-        fdk_voxel<false, true>(projections, volume, index, cosine, sine, views, nu, nv, nx, ny, nz,
-                               inv_du, inv_dv, u_center, v_center, source, sdd, dx, dy, dz,
-                               first_weight, inner_weight, last_weight, z_start, total_z,
-                               accumulate != 0, v_start, cropped_nv);
-    }
+    fdk_backproject<false, true>(projections, volume, batch, cosine, sine, views, nu, nv, nx, ny, nz,
+        inv_du, inv_dv, u_center, v_center, source, sdd, dx, dy, dz,
+        first_weight, inner_weight, last_weight, z_start, total_z,
+        accumulate != 0 TACTOMO_CPU_ARG, v_start, cropped_nv);
 }

@@ -157,7 +157,7 @@ def test_fft_chunked_vmap_and_jvp_preserve_leading_axes(device):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 def test_cuda_fft_uses_the_callers_stream_and_matches_the_torch_path(monkeypatch):
     if not _fft_cuda.available("cuda"):
-        pytest.skip("CuPy unavailable")
+        pytest.skip("Native CUDA regridding unavailable")
     wave = 7350 + 11 * np.arange(43) + np.cos(np.arange(43)) * 4.3
     calibration = OCTCalibration(wave[::-1], background=0.4, dispersion_phase_rad=np.sin(np.arange(43)))
     execution = ExecutionConfig(device="cuda", differentiable=True)
@@ -180,7 +180,7 @@ def test_cuda_fft_uses_the_callers_stream_and_matches_the_torch_path(monkeypatch
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 def test_cuda_regridding_transpose_respects_rounded_forward_fractions():
     if not _fft_cuda.available("cuda"):
-        pytest.skip("CuPy unavailable")
+        pytest.skip("Native CUDA regridding unavailable")
     fraction = np.array([0.0, 1 - 1e-8, 1.0])
     plan = _fft_cuda.CUDARegridding(np.array([0, 0, 1]), np.array([1, 1, 2]), fraction, torch.device("cuda"))
     probe = torch.tensor([[0.0, 1.0, 0.0]], device="cuda", dtype=torch.complex64)

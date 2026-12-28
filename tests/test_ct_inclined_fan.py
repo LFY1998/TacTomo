@@ -40,7 +40,6 @@ def test_inclined_fan_ray_lengths_and_linear_transforms(device, focus_u, focus_r
     if device == "cuda":
         if not torch.cuda.is_available():
             pytest.skip("requires CUDA")
-        pytest.importorskip("cupy")
     geometry = FanBeamGeometry(
         (9, 11), 7, 19, 11.8, 9.3, 1.7,
         angle_range=(0.13, 2.83), detector_offset=0.43, pixel_size=0.8,
@@ -85,7 +84,6 @@ def test_inclined_fan_near_detector_plane_retains_finite_path_lengths(device):
     if device == "cuda":
         if not torch.cuda.is_available():
             pytest.skip("requires CUDA")
-        pytest.importorskip("cupy")
     geometry = FanBeamGeometry((3, 5), 1, 3, 1e-21, 1e-21, 1.0)
     plan = _planar.make_plan(geometry)
     image = torch.ones((1, *plan.image_shape), device=device)

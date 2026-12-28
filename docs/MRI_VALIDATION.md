@@ -1,5 +1,22 @@
 # 非笛卡尔 MRI 实测与训练验证
 
+## 多线圈 NUFFT 的 CUDA 对比
+
+在一张 L40 上使用 PyTorch 2.9.1、CUDA 12.8 和 `complex64`，输入为 300×300 合成复图像、12 组线圈灵敏度和 96×512 径向样本。插值工作区设为 16 MiB。两条路径共用相同的轨迹、线圈、图像和随机复梯度。每个操作先调用一次，再同步测量 21 次取中位数。显存为操作期间额外的 PyTorch 分配峰值。首次前向包含轨迹准备、CuPy 与原生内核加载，本次为 189 ms。
+
+| 操作 | PyTorch CUDA | 融合 CUDA | PyTorch 额外峰值 | 融合后额外峰值 |
+| --- | ---: | ---: | ---: | ---: |
+| 编码 | 3.64 ms | 0.49 ms | 115.36 MiB | 74.16 MiB |
+| 伴随 | 1.98 ms | 0.97 ms | 98.88 MiB | 65.92 MiB |
+| 编码加反传 | 13.19 ms | 1.85 ms | 115.36 MiB | 74.16 MiB |
+
+两条路径的全部样本与图像梯度相对 L2 差分别为 1.04×10⁻⁷ 和 1.83×10⁻⁷。独立双精度稠密 DFT 对 24 个采样位置的编码、伴随及梯度参考误差分别为 2.63×10⁻⁴、7.26×10⁻⁶ 和 7.26×10⁻⁶。[复现脚本](../benchmark_results/benchmark_mri_noncartesian.py)
+
+```bash
+python benchmark_results/benchmark_mri_noncartesian.py --device cuda --backend nufft \
+    --size 300 --coils 12 --spokes 96 --readout 512 --workspace-mib 16 --repeats 21 --compare-torch
+```
+
 ## ISMRM 径向脑部数据
 
 ISMRM RRSG Challenge 1 的脑部数据包含 12 个接收线圈、96 条径向线和每条 512 个复样本。文件中的坐标以周期/FOV 为单位，重建网格为 300×300。TacTomo 交换坐标列以匹配 `(ky,kx)`，再除以 300 得到周期/像素。读出与线圈顺序沿用原始文件。[采集与参考代码](https://ismrm.github.io/rrsg/challenge_one/) · [RRSG 论文](https://doi.org/10.1002/mrm.28569)

@@ -83,3 +83,9 @@ def test_concurrent_first_launch_loads_the_cpu_source_once(monkeypatch, tmp_path
             torch.testing.assert_close(projection, torch.tensor([[[0.0, 2.0, 0.0]]]))
 
     assert loads == ["planar.cu"]
+
+
+@pytest.mark.parametrize("bad_shape", [(1, 2, 3), (1, 3, 2), (2, 2)])
+def test_planar_workspace_checks_transposed_shape_before_launch(bad_shape):
+    with pytest.raises(ValueError, match="transposed image workspace"):
+        _cuda.launch("planar.cu", "planar_rays", 0, _ray_args(), workspace=torch.empty(bad_shape))

@@ -1,19 +1,80 @@
 # 开发与验证
 
 ```bash
-pip install -e '.[test,viz,cuda12]'
+pip install -e '.[test,viz]'
 python -m pytest -q
 ```
 
 测试涵盖投影和伴随内积、解析重建与物理参考、输入保留、梯度、批次、自定义算子注册、完整图编译、非默认 CUDA 流和迭代重建。CUDA 用例在没有 CUDA 设备时跳过。自动测试位于 `tests/`，`unit_test/` 中是历史演示与外部库对比脚本，部分需要扫描数据、图形环境或 ASTRA/ODL。
 
-增加原生算子时，在 `src/tactomo/ct/kernels/` 中放置 `.cu` 源码，使用 `_portability.h` 的编译宏，以同签名导出 CPU 和 CUDA 算子。在 Python 算子层提供形状推导、设备实现和对应转置，用 `torch.library.opcheck` 验证注册约定。原生执行层会核对指针与标量参数。修改离散投影的采样或插值后，同时验证离散转置的内积关系。
+增加原生算子时，在 `src/tactomo/ct/kernels/` 中放置 `.cu` 源码，使用 `_portability.h` 的编译宏，共享 CPU 和 CUDA 实现。CPU 入口通过 `TACTOMO_CPU_PARAM` 追加线程预算，CUDA 入口保留原参数。只有写入互不重叠的输出才能并行，散射写入按独立批次划分。在 Python 算子层提供形状推导、设备实现和对应转置，用 `torch.library.opcheck` 验证注册约定。原生执行层会核对指针与标量参数。修改离散投影的采样或插值后，同时验证离散转置的内积关系。
 
 CUDA 基准应分别记录冷启动和充分预热后的耗时，预热后报告值使用同步计时。使用[对比脚本](../benchmark_results/compare_backends.py)比较旧版时，分别启动 Python 进程，保证设备、几何、输入及 PyTorch 环境一致。
+
+## CUDA 内核实测
+
+[冷启动与小算子复测](../benchmark_results/startup_and_sparse.md)记录了按需编译、并行预热和减少反传临时分配的效果。较早的[自适应执行对照](../benchmark_results/adaptive_runtime.md)使用 NVRTC 版本作基线，覆盖二维 CT、完整 FDK、CT 与 MRI 的 CGLS、峰值显存和冷启动。开发新调优分支时，将硬件默认配置放在首位，只使用可安全重复执行的候选。分别验证每个候选、通用路径和伴随，尤其要在每次试算后恢复私有累加缓冲区。
+
+若关注重复调用的调度成本，可单独测量[普通 CT 的参数处理](../benchmark_results/eager_dispatch.md)和[固定几何的 CUDA Graph 重放](../benchmark_results/prepared_performance.md)。后者分别列出准备耗时、常驻显存、活跃分配与保留显存的差异。[六模态执行计划验收](../benchmark_results/validate_prepared_systems.py)覆盖组合采样、缺测 CGLS 和分段反传。
+
+以下报告使用同一张 NVIDIA L40，对照本轮优化前的工作区快照。耗时采用数据已驻留 GPU 的公开接口中位数，包含 Python 调用和设备同步。各报告给出输入、复现命令、误差、小规模结果和显存口径。
+
+| 工作负载 | 优化前 → 优化后 | 计算方式 |
+| --- | ---: | --- |
+| [二维扇束 CT，512²，1200×912，投影损失与反传](../benchmark_results/kernel_planar.md) | 10.29 → 7.43 ms | 按射线主轴选择内存布局 |
+| [锥束 CT，320²×160，完整 FDK](../benchmark_results/kernel_cone.md) | 120.71 → 40.58 ms | 同一条 Z 轴上复用投影坐标和权重 |
+| [径向 MRI，256²，16 线圈，NUFFT 编码与反传](../benchmark_results/kernel_mri.md) | 6.90 → 1.75 ms | 共享内存合并邻近采样的写入 |
+| [平面波超声，256²，31 次发射，DAS 包络](../benchmark_results/kernel_ultrasound.md) | 17.58 → 6.77 ms | 复用接收路径及 I/Q 插值 |
+
+四组结果对应不同物理任务。首次编译、轨迹规划、主机传输和小批次调度均会影响实际收益。上述历史基准使用 CuPy 调度。当前默认通过 NVRTC 与 CUDA Driver API 调用内核，继续使用 PyTorch 张量和当前流。参见[即时编译与调度复测](../benchmark_results/native_runtime.md)。
 
 ## 多模态体模
 
 [体模脚本](../examples/multimodal_phantoms.py) 运行光谱 CT、多线圈 MRI、SPECT、PET、超声和频域 OCT 的仿真与重建。脚本报告测量轴形状及对各自体模的 RMSE。通过 `--verify` 校验数值与输出约定，通过 `--figure` 保存参考与重建的对照图。
+
+### 可微训练验收
+
+在仓库根目录运行[训练验收脚本](../benchmark_results/validate_multimodal_training.py)。每个系统均接受三组检查。
+
+1. 用公开的[算子检查](OPERATOR_VALIDATION.md)核对前向与伴随的线性、内积恒等式及双向梯度，各误差上限为 1e-4。
+2. 在指定采集轴上用固定种子选择一半的测量，重复其中一项，加上非均匀增益，沿最后一轴每九个位置屏蔽一个。检查预测与实测配对，执行 5 轮带掩膜 CGLS，每 2 轮划分一个重算区间，验证有效数据残差下降和缺测位置梯度为零。
+3. 将完整测量的伴随图像送进一个 3×3 卷积层，最小化预测测量相对目标测量的归一化均方误差。复值场以实、虚两个通道表示。检查梯度有限，且 12 步 Adam 后损失降低。
+
+```bash
+python benchmark_results/validate_multimodal_training.py --device cpu
+python benchmark_results/validate_multimodal_training.py --device cuda
+```
+
+使用 PyTorch 2.9.1 和 L40 时，初始损失均为 1。六种模态的输入梯度与显式伴随的最大相对 L2 差小于 3e-7。表中的损失衡量合成测量的拟合程度。
+
+| 系统 | CPU 末步损失 | CUDA 末步损失 | 另测 CGLS 有效测量相对 L2 残差（CUDA） |
+| --- | ---: | ---: | ---: |
+| 扇束 CT | 0.238 | 0.238 | 3.03% |
+| 径向双线圈 MRI | 0.296 | 0.296 | 1.72% |
+| 平行孔 SPECT | 0.260 | 0.260 | 3.43% |
+| 环形 PET | 0.320 | 0.320 | 2.06% |
+| 脉冲回波超声 | 0.426 | 0.426 | 5.92% |
+| 光谱 OCT | 0.075 | 0.075 | 4.19% |
+
+### 部分采集的计算成本
+
+[采样基准](../benchmark_results/benchmark_selected_acquisition.py) 使用种子 105，比较先完整编码再按索引抽取和直接编码选中样本。测试在 L40、PyTorch 2.9.1 上执行，预热 3 次，记录 21 次同步计时的中位数，包含前向及对图像的一次反向传播。表格每项为耗时和该调用的额外峰值显存，常驻几何与输入已在 GPU。三种配置的前向输出逐项相同，输入梯度相对 L2 差小于 3.3×10⁻⁷。
+
+| 每批 8 张图像 | 完整编码再筛选 | 直接选择 |
+| --- | ---: | ---: |
+| 512² 扇束 CT，1,200 视角选 60，912 个探测器 | 13.57 ms / 43.67 MiB | 4.44 ms / 9.67 MiB |
+| 64² 四线圈 MRI 直接傅里叶编码，4,096 点选 256 | 9.48 ms / 19.13 MiB | 2.50 ms / 18.10 MiB |
+| 128² 四线圈 MRI NUFFT，65,536 点选 4,096 | 4.22 ms / 49.00 MiB | 2.44 ms / 36.56 MiB |
+
+小批次下调用开销可能抵消计算量的下降。单张图像时，扇束 CT 从 2.39 ms 降到 2.32 ms，额外峰值从 8.56 降到 1.42 MiB。NUFFT 仍使用完整过采样 FFT 和固定的轨迹插值表，单张耗时从 2.18 ms 增到 2.42 ms。具体收益应按实际采样数和批次大小复测。
+
+```bash
+python benchmark_results/benchmark_selected_acquisition.py --device cuda --batch-size 8 --repeats 21
+python benchmark_results/benchmark_selected_acquisition.py --device cuda --batch-size 1 --repeats 21
+python benchmark_results/benchmark_selected_acquisition.py --device cpu --batch-size 1 --repeats 3
+```
+
+固定几何的优化在同一设备上测量。分别核对插值计划的常驻显存、训练额外峰值和同步计时，并对照独立参考、配对算子或旧版输出。[螺旋 CT 分块训练](../benchmark_results/helical_rebin_report.md#固定几何的重排与反向传播) · [多线圈 MRI](MRI_VALIDATION.md) · [SPECT](SPECT.md) · [PET](PET.md) · [超声](ULTRASOUND.md) · [OCT](OCT_VALIDATION.md)
 
 非笛卡尔 MRI 的实测流程包括官方径向参考复跑、留出测量评分，以及带图像先验的 CG-SENSE 训练。300²、12 线圈的分批 FFT 与分段重算实测对照记录在 [MRI 验证](MRI_VALIDATION.md)。
 
@@ -293,3 +354,25 @@ python benchmark_results/compare_ossart.py --preset cone160 --volume-size 256 25
 实测 2DeteCT 算例将小型 `Conv2d` 的低剂量读数校正通过非负 OS-SART 接到高剂量透射损失，另留出 60 个未用于重建或训练的角度验证原始读数。[实测训练与复现](CT_RAW_VALIDATION.md#实测低剂量-os-sart-训练)
 
 新增模态的目录与验收条件见[架构说明](ARCHITECTURE.md)。
+
+## GPU 性能回归检查
+
+在同一张空闲 GPU 上分别运行基线和改动版本。每次都用相同的环境变量、线程数、驱动和电源配置。输出路径必须是新文件，脚本不会改写基线。
+
+```bash
+export PYTHONPATH="$PWD/src"
+export CUDA_VISIBLE_DEVICES=0 TACTOMO_CUDA_BACKEND=driver
+export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
+out=$(mktemp -d)
+python tools/check_gpu_regression.py --output "$out/baseline.json"
+# 切换到待测版本，保留同一组测量脚本
+python tools/check_gpu_regression.py --baseline "$out/baseline.json" --output "$out/current.json"
+```
+
+[检查脚本](../tools/check_gpu_regression.py)分别运行固定求解计划、CT 训练和按层 FDK。默认每项在独立子进程中测三轮，保存原始结果及逐项中位数。相同 GPU 型号、UUID、PyTorch、CUDA、后端设置、OMP 线程数、轮数和指标名才能比较。驱动版本、CPU 亲和性、其他进程负载及主机带宽仍应另行核对。耗时增加超过 20% 或显存增量超过基线的 10% 和 2 MiB 两个阈值时，命令以非零状态结束。可用 `--rounds`、`--time-pct`、`--memory-pct` 和 `--memory-slack-mib` 设置检查条件。计时异常时先看各轮原始样本，再在隔离环境复测。单次检查不衡量数值精度和冷启动。
+
+新版本加入二次正则的展开迭代、分段重算和隐式反传各两项指标，合计 38 项。旧的 32 项基线会被拒绝，需在相同的基准脚本版本上重新测量。数值和训练验证见[流式重建与标定报告](../benchmark_results/streamed_training.md)。
+
+仓库提供 `.github/workflows/gpu-regression.yml`，仅支持从默认分支手动触发。配置变量 `TACTOMO_GPU_RUNNER` 指向受信任的专用运行器标签，运行器需提前备好 Python、PyTorch CUDA、测试和可视化依赖及编译环境。未配置标签时跳过。可选变量 `TACTOMO_GPU_BASELINE` 填写运行器可读的基线 JSON 路径。未提供基线时只测量。结果写入运行日志及临时目录，需长期使用的基线应另行保存。此工作流不会从外部 PR 启动自托管计算。
+
+[逆问题、标定、流式计算与部署验证](../benchmark_results/inverse_platform.md)

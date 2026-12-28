@@ -1,10 +1,39 @@
 include README.md README.zh-CN.md
 include LICENSE
 include pyproject.toml
+include tools/build_cuda_images.py
+include tools/check_gpu_regression.py
+include examples/implicit_training.py examples/poisson_reconstruction.py
+include examples/refine_mri_trajectory.py examples/robust_ct_calibration.py
+include benchmark_results/validate_2detect_calibration.py benchmark_results/validate_2detect_streamed.py
+include benchmark_results/validate_mri_bonn_calibration.py
+include benchmark_results/benchmark_implicit_ridge.py benchmark_results/benchmark_streamed_inverse.py
+include benchmark_results/streamed_training.md
+include .github/workflows/gpu-regression.yml
+include benchmark_results/benchmark_fdk_pipeline.py benchmark_results/benchmark_fdk_out_of_core.py
+include benchmark_results/validate_2detect_inverse.py benchmark_results/inverse_platform.md
+include examples/regularized_reconstruction.py examples/refine_discrete_ct.py
+include benchmark_results/benchmark_native_cpu.py benchmark_results/native_runtime.md
+include benchmark_results/benchmark_iterative_runtime.py benchmark_results/adaptive_runtime.md
+include benchmark_results/fdk_adaptive.md
+include benchmark_results/benchmark_fdk_streamed_fusion.py benchmark_results/fdk_streamed_fusion.md
+include benchmark_results/benchmark_solve_plan.py benchmark_results/benchmark_slab_iterator.py
+include benchmark_results/packed_adjoint.md benchmark_results/scale_runtime.md
 include benchmark_results/benchmark_fdk_scale.py benchmark_results/compare_backends.py
+include benchmark_results/benchmark_planar_kernels.py benchmark_results/benchmark_cone_kernel.py
+include benchmark_results/kernel_planar.md benchmark_results/kernel_cone.md
+include benchmark_results/kernel_mri.md benchmark_results/kernel_ultrasound.md
 include benchmark_results/compare_fdk_astra.py benchmark_results/native_cuda.md
 include benchmark_results/validate_calibrated_cone.py benchmark_results/validate_calibrated_planar.py
 include benchmark_results/benchmark_ct_rebin.py
+include benchmark_results/benchmark_helical_rebin.py benchmark_results/helical_rebin_report.md
+include benchmark_results/benchmark_helical_training.py
+include benchmark_results/validate_multimodal_training.py
+include benchmark_results/benchmark_selected_acquisition.py
+include benchmark_results/benchmark_prepared.py benchmark_results/prepared_performance.md
+include benchmark_results/benchmark_ct_eager.py benchmark_results/eager_dispatch.md
+include benchmark_results/benchmark_ct_startup.py benchmark_results/startup_and_sparse.md
+include benchmark_results/validate_prepared_systems.py
 include benchmark_results/compare_ossart.py
 include benchmark_results/benchmark_mri_noncartesian.py benchmark_results/benchmark_spectral_ct.py
 include benchmark_results/benchmark_mri_cg_sense.py benchmark_results/validate_mri_rrsg.py
@@ -60,12 +89,17 @@ include benchmark_results/data/li_ct_bowtie_transmission.json benchmark_results/
 recursive-include docs *.md
 include docs/assets/tactomo-gallery.png
 include examples/multimodal_phantoms.py examples/spectral_ct_physics.py
+include examples/coded_camera.py
+include examples/prepared_training.py
+include examples/stream_fdk.py examples/refine_ct_geometry.py examples/graph_ct_training.py
+include examples/autotune_ct.py
 include examples/ct_focal_training.py
 include examples/helical_ct.py
 include examples/masked_ct_rebin.py
 include examples/ct_artifact_simulation.py examples/data/tungsten_120kvp_rqr9.json
 include examples/ct_continuous_field.py
 recursive-include src/tactomo/ct/kernels *.cu *.h
+recursive-include src/tactomo/mri *.cu
 recursive-include src/tactomo/oct *.cu
 recursive-include src/tactomo/ultrasound *.cu
 recursive-include tests *.py

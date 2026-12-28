@@ -52,3 +52,21 @@ python benchmark_results/validate_oct_uribe_mirror.py /tmp/oct-polygon-ch1.npz \
 [自动测试](../tests/test_oct_calibrated_fft.py) 用独立 NumPy 物理深度求和验证非均匀波数重采样、复幅值和原始光谱梯度，并覆盖反序采集、奇偶 FFT 长度、零填充与 PyTorch 批变换。独立合成镜面用于验证色散的仿射相位约定以及标定到其他深度的迁移。
 
 [FFT 与缓存矩阵的耗时、显存和训练对比](DEVELOPMENT_GUIDE.md#多模态体模)
+
+## 匹配网格下的光谱仿真和弱干涉反演
+
+在 128 条横向线、1,024 个均匀波数样本、384 个正深度频率、固定参考场和单位样品响应的模拟中，按同一基准与 `c9d256d` 对比。设备为 L40，PyTorch 2.9.1，复样品使用 `complex64`。模型构造后、首次调用前测量常驻显存。先运行复场和干涉图仿真，再单独记录弱干涉反演的首次调用，热运行取三次预热后 11 次同步计时的中位数。
+
+| 指标 | 相位矩阵及 SVD | 匹配 FFT |
+| --- | ---: | ---: |
+| 模型常驻显存 | 9.023 MiB | 0.035 MiB |
+| 首次弱干涉反演 | 474.34 ms | 21.36 ms |
+| 热运行弱干涉反演 | 0.745 ms | 0.294 ms |
+| 热运行弱干涉反演额外分配峰值 | 3.88 MiB | 4.02 MiB |
+| 复场仿真加输入反传 | 0.309 ms | 0.320 ms |
+
+新路径各输出的 CPU/CUDA 相对 L2 差最大为 7.20×10⁻⁷，弱干涉模型对含样品自干涉项的体模重建误差保持约 0.99%。[解析参考测试](../tests/test_oct.py) 用独立逐波数求和校验相位、复场与梯度，并覆盖逆序采集、奇数长度、不连续的深度频率和非均匀采样。
+
+```bash
+PYTHONPATH=src python benchmark_results/benchmark_other_modalities.py --device both --modalities oct_matched --warmup 3 --repeats 11
+```

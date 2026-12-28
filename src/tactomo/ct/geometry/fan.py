@@ -166,13 +166,7 @@ class FanBeamGeometry(CTGeometry):
         finite_real("source-to-detector distance", self.source_distance + self.detector_distance, positive=True)
 
     def get_compatible_methods(self) -> List[ReconstructionMethod]:
-        if self.is_calibrated:
-            return [ReconstructionMethod.SART, ReconstructionMethod.CGLS]
-        return [
-            ReconstructionMethod.FBP,
-            ReconstructionMethod.SART,
-            ReconstructionMethod.CGLS,
-        ]
+        return self._compatible_methods(ReconstructionMethod.FBP)
 
     @property
     def img_size_2d(self) -> Tuple[int, int]:

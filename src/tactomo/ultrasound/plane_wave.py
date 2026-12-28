@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import math
 from typing import Literal, Sequence
 
 import torch
 import torch.nn.functional as F
 
-from ..core import ExecutionConfig, LinearImagingSystem, TensorType
+from ..core import ExecutionConfig, TensorLinearSystem, TensorType
 from ..core._linear import MatchedLinearTransform
-from ..core.tensors import prepare_tensor, restore_tensor
+from ..core.tensors import restore_tensor
+from . import _plane_wave_cuda
 from ._plane_wave_delays import PlaneWaveCoordinates, PlaneWaveDelay, pulse_energy_coefficients
-from ._signals import ChannelQuadrature, dense_real, fixed_pulse
+from ._signals import ChannelQuadrature, fixed_pulse
 from .geometry import PlaneWaveGeometry, _finite
 
 
@@ -32,6 +34,11 @@ class _PlaneWaveRF:
         length = self.delay.samples if transpose else self.samples
         if not traces.numel():
             return traces.new_empty((*traces.shape[:-1], length))
+        if (
+            traces.is_cuda and traces.is_contiguous() and taps <= 128
+            and _plane_wave_cuda.available(True, traces.device.index)
+        ):
+            return _plane_wave_cuda.filter_pulse(traces, self.pulse, length, transpose)
         rows = traces.reshape(-1, 1, traces.shape[-1])
         result = traces.new_empty((rows.shape[0], 1, length))
         # Give the filter a bounded input tile even when channel data is large.
@@ -51,13 +58,39 @@ class _PlaneWaveRF:
             return self._filter(self.delay.evaluate(data, False), False)
 
 
-class PlaneWaveUltrasound(LinearImagingSystem[TensorType, TensorType]):
+class _AnalyticDAS:
+    """Beamform both components in a single traversal of the delay tables."""
+
+    def __init__(self, delay):
+        self.delay = delay
+
+    def evaluate(self, data, transpose):
+        if transpose:
+            self.delay._record_geometry()
+            prefix = data.shape[:-3]
+            if not data.numel():
+                return data.new_empty((*prefix, 2, *self.delay.shape))
+            quadrature = ChannelQuadrature.evaluate(data, False)
+            output = _plane_wave_cuda.evaluate_cuda(self.delay, data, True, math.prod(prefix), quadrature=quadrature)
+            return output.reshape(*prefix, 2, *self.delay.shape)
+        real, imaginary = data.unbind(-3)
+        # For D the RF gather and H the trace Hilbert transform the
+        # transpose of (D, DH) is D* u + H* D* v.
+        return self.delay.evaluate(real, False) + ChannelQuadrature.evaluate(
+            self.delay.evaluate(imaginary, False), True,
+        )
+
+
+class PlaneWaveUltrasound(TensorLinearSystem):
     """Two-dimensional homogeneous plane-wave RF and delay-and-sum imaging.
 
     The simulator sums shifted effective RF pulses from point scatterers.
     ``adjoint`` uses the same pulse and recording window. ``beamform``
     operates directly on channel RF using an optional dynamic aperture.
     """
+
+    supports_cuda_graph = True
+    _fixed_dtype = torch.float32
 
     @torch.inference_mode(False)
     def __init__(
@@ -146,31 +179,21 @@ class PlaneWaveUltrasound(LinearImagingSystem[TensorType, TensorType]):
             energy.record_stream(torch.cuda.current_stream(energy.device))
         return energy
 
-    def _prepare(self, data, *, measurement):
-        shape = self.measurement_shape if measurement else self.image_shape
-        layout = self.measurement_layout if measurement else self.layout
-        name = "RF measurements" if measurement else "Reflectivity"
-        tensor = dense_real(data, name)
-        if tensor.ndim != len(layout) or tuple(tensor.shape[-len(shape):]) != shape:
-            raise ValueError(f"{name} in {layout} layout requires trailing shape {shape}, got {tuple(tensor.shape)}.")
-        output_device = tensor.device if isinstance(data, torch.Tensor) else self.device
-        return prepare_tensor(tensor, self._execution, device=self.device, dtype=torch.float32), output_device
-
     def simulate(self, reflectivity: TensorType) -> TensorType:
         """Sum delayed pulse echoes into one trace per transmit and receiver."""
-        data, output_device = self._prepare(reflectivity, measurement=False)
+        data, output_device = self.prepare_input(reflectivity, name="Reflectivity")
         rf = MatchedLinearTransform.apply(data, self._operator, False)
         return restore_tensor(rf, self._execution, device=output_device)
 
     def adjoint(self, measurements: TensorType) -> TensorType:
         """Apply the exact transpose of the sampled pulse and delay operator."""
-        data, output_device = self._prepare(measurements, measurement=True)
+        data, output_device = self.prepare_input(measurements, measurement=True, name="RF measurements")
         image = MatchedLinearTransform.apply(data, self._operator, True)
         return restore_tensor(image, self._execution, device=output_device)
 
     def reconstruct(self, measurements: TensorType) -> TensorType:
         """Normalize the matched adjoint by each pixel's recorded echo energy."""
-        data, output_device = self._prepare(measurements, measurement=True)
+        data, output_device = self.prepare_input(measurements, measurement=True, name="RF measurements")
         image = MatchedLinearTransform.apply(data, self._operator, True)
         if image.numel():
             energy = self._response_energy()
@@ -203,13 +226,18 @@ class PlaneWaveUltrasound(LinearImagingSystem[TensorType, TensorType]):
             raise TypeError("envelope must be a bool.")
         if not isinstance(normalize, bool):
             raise TypeError("normalize must be a bool.")
-        data, output_device = self._prepare(measurements, measurement=True)
+        data, output_device = self.prepare_input(measurements, measurement=True, name="RF measurements")
         delay = PlaneWaveDelay(
             self._coordinates, normalize=normalize, f_number=receive_f_number, window=receive_window,
         )
-        image = MatchedLinearTransform.apply(data, delay, True)
         if envelope and data.numel():
-            trace_quadrature = MatchedLinearTransform.apply(data, ChannelQuadrature, False)
-            quadrature = MatchedLinearTransform.apply(trace_quadrature, delay, True)
+            if data.is_cuda and _plane_wave_cuda.available(True, data.device.index):
+                image, quadrature = MatchedLinearTransform.apply(data, _AnalyticDAS(delay), True).unbind(-3)
+            else:
+                image = MatchedLinearTransform.apply(data, delay, True)
+                trace_quadrature = MatchedLinearTransform.apply(data, ChannelQuadrature, False)
+                quadrature = MatchedLinearTransform.apply(trace_quadrature, delay, True)
             image = torch.complex(image, quadrature).abs()
+        else:
+            image = MatchedLinearTransform.apply(data, delay, True)
         return restore_tensor(image, self._execution, device=output_device)

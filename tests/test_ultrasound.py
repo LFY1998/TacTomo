@@ -140,6 +140,33 @@ def test_array_localizes_an_isolated_reflector(device):
     assert image[index].item() == pytest.approx(0.8, rel=3e-6)
 
 
+def test_pulse_echo_delay_pair_supports_jvp_vmap_and_hessian(device):
+    geometry = PulseEchoGeometry(
+        image_shape=(3, 4), pixel_spacing=(0.0007, 0.0009), image_origin=(-0.001, 0.002),
+        transmit_positions=((-0.001, 0.0), (0.001, 0.0)), sample_rate=2e6, n_samples=13,
+        receive_delay=(0.13e-6, -0.19e-6),
+    )
+    pulse = (1.0, -0.35, 0.15)
+    model = PulseEchoUltrasound(
+        geometry, pulse, layout="HW", execution=ExecutionConfig(device=device, differentiable=True),
+    )
+    reference = _reference_matrix(geometry, pulse, 0.0).to(device)
+    generator = torch.Generator(device=device).manual_seed(401)
+    images = torch.randn((2, *geometry.image_shape), generator=generator, device=device)
+    measured = torch.func.vmap(model.simulate)(images)
+    expected = images.flatten(1) @ reference.T
+    torch.testing.assert_close(measured.flatten(1), expected)
+    torch.testing.assert_close(torch.func.vmap(model.adjoint)(measured).flatten(1), expected @ reference)
+
+    image, direction = images.unbind()
+    image = image.detach().requires_grad_()
+    _, tangent = torch.func.jvp(model.simulate, (image,), (direction,))
+    torch.testing.assert_close(tangent.flatten(), expected[1])
+    gradient, = torch.autograd.grad(0.5 * model(image).square().sum(), image, create_graph=True)
+    curvature, = torch.autograd.grad((gradient * direction).sum(), image)
+    torch.testing.assert_close(curvature.flatten(), expected[1] @ reference)
+
+
 def test_numpy_output_empty_batches_and_fixed_pulse():
     geometry = PulseEchoGeometry(
         image_shape=(2, 3), pixel_spacing=(0.001, 0.001),

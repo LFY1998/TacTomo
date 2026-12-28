@@ -8,7 +8,7 @@
 
 ## 在 CPU 和 GPU 之间切换
 
-CT 的图像、投影和计算缓冲区使用 PyTorch 张量，CPU 和 CUDA 路径都以 `float32` 计算。NumPy 输入会在入口转换。CUDA 的 CuPy 依赖负责内核编译和启动，算子在 PyTorch 当前 CUDA 流上读取和写入张量。
+CT 的图像、投影和计算缓冲区使用 PyTorch 张量，CPU 和 CUDA 路径都以 `float32` 计算。NumPy 输入会在入口转换。CUDA 默认使用 NVRTC 即时编译并缓存内核，通过驱动在 PyTorch 当前 CUDA 流上读写张量。
 
 ```python
 from tactomo import ExecutionConfig

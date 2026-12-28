@@ -11,7 +11,7 @@ from tactomo.core import TensorType
 from ..components.filters import FDKFilter, FanBeamFilter, ParallelBeamFilter, _validate_fdk_scan
 from ..components.projectors import ConeBeamProjector, ProjectionOperator
 from ..config.reconstruction import FDKConfig, DEFAULT_FDK_WORKSPACE_BYTES
-from ..geometry import ConeBeamGeometry, FanBeamGeometry, ParallelBeamGeometry
+from ..geometry import FanBeamGeometry
 from ..types import FilterType, ReconstructionMethod
 from ._fdk_streaming import StreamedFDK, StreamingFDKPlan, full_fdk_fits, host_fdk_prefers_stream
 from .base import ReconstructionAlgorithm
@@ -25,6 +25,30 @@ class AnalyticalReconstruction(ReconstructionAlgorithm):
     ):
         super().__init__(projector)
         self.filter = ParallelBeamFilter(filter_type, projector.execution.output)
+        self._fitted_projector = None
+
+    @property
+    def analytic_projector(self) -> ProjectionOperator:
+        """Parameterized projector for filtering and pixel backprojection only."""
+        return self.projector if self._fitted_projector is None else self._fitted_projector
+
+    def _configure_analytical(self, method: ReconstructionMethod) -> None:
+        if self.geometry.is_calibrated:
+            try:
+                fitted = self.geometry.as_parametric()
+            except ValueError as exc:
+                requirement = (
+                    "FBP requires a parameterized scan" if method == ReconstructionMethod.FBP
+                    else "FDK requires a circular scan model"
+                )
+                raise ValueError(f"{requirement}. {exc}") from exc
+            self.validate_compatibility(method)
+            # Keep project() and adjoint() on the original measured rays.
+            self._fitted_projector = type(self.projector)(
+                fitted, layout=self.projector.layout, execution=self.projector.execution,
+            )
+        else:
+            self.validate_compatibility(method)
 
 
 class FBPReconstructor(AnalyticalReconstruction):
@@ -34,21 +58,20 @@ class FBPReconstructor(AnalyticalReconstruction):
         self, projector: ProjectionOperator, filter_type: FilterType = FilterType.RAMP
     ):
         super().__init__(projector, filter_type)
-        if isinstance(self.geometry, (ParallelBeamGeometry, FanBeamGeometry)) and self.geometry.is_calibrated:
-            raise ValueError("FBP requires a parameterized scan. Use OSSARTConfig with per-view calibrations.")
-        self.validate_compatibility(ReconstructionMethod.FBP)
+        self._configure_analytical(ReconstructionMethod.FBP)
         if isinstance(self.geometry, FanBeamGeometry):
             self.filter = FanBeamFilter(filter_type, projector.execution.output)
 
     def reconstruct(self, sinogram: TensorType) -> TensorType:
-        sino, meta = self.projector._prepare_sinogram_input(sinogram)
+        projector = self.analytic_projector
+        sino, meta = projector._prepare_sinogram_input(sinogram)
         filter_geometry = (
-            self.geometry if isinstance(self.geometry, FanBeamGeometry)
-            else self.geometry.detector_spacing
+            projector.geometry if isinstance(projector.geometry, FanBeamGeometry)
+            else projector.geometry.detector_spacing
         )
         filtered = self.filter(sino, filter_geometry, return_torch=True)
-        reconstruction = self.projector._filtered_backproject_norm(filtered)
-        return self.projector._restore_output(reconstruction, meta)
+        reconstruction = projector._filtered_backproject_norm(filtered)
+        return projector._restore_output(reconstruction, meta)
 
 
 class FDKReconstructor(AnalyticalReconstruction):
@@ -68,9 +91,7 @@ class FDKReconstructor(AnalyticalReconstruction):
         super().__init__(projector, config.filter_type)
         if config.output_device == "compute" and projector.execution.output != "torch":
             raise ValueError("FDK output_device='compute' requires Torch output.")
-        if isinstance(self.geometry, ConeBeamGeometry) and self.geometry.is_calibrated:
-            raise ValueError("FDK requires a circular scan model. Use OSSARTConfig for helical or measured view poses.")
-        self.validate_compatibility(ReconstructionMethod.FDK)
+        self._configure_analytical(ReconstructionMethod.FDK)
         self.filter = FDKFilter(
             config.filter_type, projector.execution.output, workspace_bytes=config.workspace_bytes
         )
@@ -79,42 +100,44 @@ class FDKReconstructor(AnalyticalReconstruction):
         self.output_device = config.output_device
 
     def _reconstruct_full(self, projection: TensorType) -> TensorType:
-        projections, meta = self.projector._prepare_sinogram_input(projection)
-        filtered = self.filter(projections, self.geometry, return_torch=True)
-        reconstruction = self.projector._filtered_backproject_norm(filtered)
-        output_device = self.projector.device if self.output_device == "compute" else None
-        return self.projector._restore_output(reconstruction, meta, output_device=output_device)
+        projector = self.analytic_projector
+        projections, meta = projector._prepare_sinogram_input(projection)
+        filtered = self.filter(projections, projector.geometry, return_torch=True)
+        reconstruction = projector._filtered_backproject_norm(filtered)
+        output_device = projector.device if self.output_device == "compute" else None
+        return projector._restore_output(reconstruction, meta, output_device=output_device)
 
     def reconstruct(self, projection: TensorType) -> TensorType:
-        _validate_fdk_scan(self.geometry)
+        projector = self.analytic_projector
+        _validate_fdk_scan(projector.geometry)
         use_auto = self.memory_mode == "auto" and not self.offload_output
         if self.memory_mode == "full" or (
-            use_auto and (torch.compiler.is_compiling() or self.projector.device.type == "cpu")
+            use_auto and (torch.compiler.is_compiling() or projector.device.type == "cpu")
         ):
             return self._reconstruct_full(projection)
         if torch.compiler.is_compiling():
             raise RuntimeError("Streamed FDK uses eager execution. Use memory_mode='full' when compiling.")
 
-        projections, meta = self.projector._prepare_sinogram_input(projection, prepare_storage=False)
+        projections, meta = projector._prepare_sinogram_input(projection, prepare_storage=False)
         output_device = meta.device
-        if self.offload_output or self.projector.execution.output == "numpy":
+        if self.offload_output or projector.execution.output == "numpy":
             output_device = torch.device("cpu")
         elif self.output_device == "compute":
-            output_device = self.projector.device
+            output_device = projector.device
         plan = StreamingFDKPlan(
-            self.geometry, self.projector._plan, self.filter.filter_type,
+            projector.geometry, projector._plan, self.filter.filter_type,
             self.filter.workspace_bytes,
         )
         if (
             use_auto
-            and not host_fdk_prefers_stream(projections, plan, self.projector.device, output_device)
-            and full_fdk_fits(projections, self.projector, self.filter.workspace_bytes)
+            and not host_fdk_prefers_stream(projections, plan, projector.device, output_device)
+            and full_fdk_fits(projections, projector, self.filter.workspace_bytes)
         ):
             try:
                 return self._reconstruct_full(projection)
             except torch.OutOfMemoryError:
                 # Stream after releasing temporaries from the failed full call.
                 pass
-        cosine, sine = self.projector._angle_tensors()
+        cosine, sine = projector._angle_tensors()
         result = StreamedFDK.apply(projections, cosine, sine, plan, output_device)
-        return self.projector._restore_output(result, meta, output_device=output_device)
+        return projector._restore_output(result, meta, output_device=output_device)

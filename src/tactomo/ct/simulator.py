@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import torch
 
-from tactomo.core import ExecutionConfig, LinearImagingSystem, TensorType
+from tactomo.core import ExecutionConfig, TensorLinearSystem, TensorType
 
 from .components.projectors import (
     ConeBeamProjector,
@@ -33,8 +33,11 @@ _GEOMETRY_IMPLEMENTATIONS = (
 )
 
 
-class CTSimulator(LinearImagingSystem[TensorType, TensorType]):
+class CTSimulator(TensorLinearSystem):
     """A CT module configured by scanner geometry, tensor layout, and execution."""
+
+    supports_cuda_graph = True
+    _fixed_dtype = torch.float32
 
     def __init__(
         self,
@@ -100,6 +103,14 @@ class CTSimulator(LinearImagingSystem[TensorType, TensorType]):
         return self.projector.projection_shape
 
     @property
+    def measurement_layout(self) -> str:
+        return self.projection_layout
+
+    @property
+    def measurement_shape(self) -> tuple[int, ...]:
+        return self.projection_shape
+
+    @property
     def reconstruction_config(self) -> ReconstructionConfig:
         """Return a snapshot of the configured reconstruction settings."""
         return replace(self._reconstruction_config)
@@ -124,6 +135,17 @@ class CTSimulator(LinearImagingSystem[TensorType, TensorType]):
     def adjoint(self, sinogram: TensorType) -> TensorType:
         """Apply the discrete transpose of the forward projector."""
         return self.projector.adjoint(sinogram)
+
+    partition_axes = ("A",)
+
+    def _apply_selection(self, data, axis, indices, *, transpose):
+        if axis != "A" or type(self) is not CTSimulator:
+            return None
+        # Slice both calibrated and ideal view tables before launching rays.
+        # Repeated views remain separate rows of the linear operator.
+        projector = self.projector
+        views = tuple(table.index_select(0, indices) for table in projector._ray_view_tensors())
+        return projector._rays(data, transpose=transpose, views=views)
 
     def reconstruct(self, sinogram: TensorType, *, weights: TensorType | None = None) -> TensorType:
         """Reconstruct the projection using the configured algorithm."""

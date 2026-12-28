@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from tactomo.ct import ConeBeamGeometry, FanBeamGeometry, ParallelBeamGeometry
-from tactomo.ct.tools import helical_to_fan_slice, helical_to_parallel_slice
+from tactomo.ct.tools import HelicalRebinPlan, helical_to_fan_slice, helical_to_parallel_slice
 
 
 def _line_integrals(origin, direction):
@@ -101,6 +101,49 @@ def test_consistency_keeps_direct_result_when_both_transverse_edges_are_truncate
     np.testing.assert_array_equal(corrected_coverage, coverage)
     assert coverage.all()
     np.testing.assert_array_equal(corrected, direct)
+
+
+@pytest.mark.parametrize("device", [
+    "cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")),
+])
+def test_plan_rechecks_air_boundaries_on_strided_scans(high_pitch, device):
+    source, _, target, samples = high_pitch
+    options = dict(z=12.0, method="cone-consistency")
+    plan = HelicalRebinPlan(source, target, ray_chunk_size=2048, device=device, **options)
+    for baseline in (0.0, 0.5):
+        data = torch.from_numpy(samples).to(device) + baseline
+        # Scanners may store detector rows before columns. Preserve the view.
+        strided = data.transpose(-1, -2).contiguous().transpose(-1, -2).requires_grad_()
+        data.requires_grad_()
+        assert not strided.is_contiguous()
+        planned = plan(strided)
+        direct = helical_to_parallel_slice(data, source, target, **options)
+        torch.testing.assert_close(planned, direct)
+        grad, = torch.autograd.grad(planned.square().sum(), strided)
+        reference_grad, = torch.autograd.grad(direct.square().sum(), data)
+        torch.testing.assert_close(grad, reference_grad, atol=1e-6, rtol=1e-5)
+        # Adding a pedestal removes air at both edges and disables correction.
+        linear = helical_to_parallel_slice(data.detach(), source, target, z=12.0, method="cone-linear")
+        if baseline:
+            torch.testing.assert_close(planned, linear)
+        else:
+            assert (planned - linear).abs().max() > 1e-3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_plan_samples_a_transposed_panel_without_copying_the_scan(high_pitch):
+    source, _, target, samples = high_pitch
+    target = replace(target, n_angles=1, n_detectors=17)
+    plan = HelicalRebinPlan(source, target, z=12.0, method="cone-linear", device="cuda")
+    scan = torch.from_numpy(samples).cuda()
+    strided = scan.transpose(-1, -2).contiguous().transpose(-1, -2)
+    reference = plan(scan)
+    torch.cuda.reset_peak_memory_stats()
+    baseline = torch.cuda.memory_allocated()
+    result = plan(strided)
+    extra = torch.cuda.max_memory_allocated() - baseline
+    assert extra < scan.nbytes // 2
+    torch.testing.assert_close(result, reference)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

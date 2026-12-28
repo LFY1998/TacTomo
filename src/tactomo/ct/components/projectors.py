@@ -158,6 +158,7 @@ class ProjectionOperator(nn.Module):
         layout: str,
         device: torch.device | str | None = None,
         prepare_storage: bool = True,
+        expand_layout: bool = True,
     ) -> tuple[torch.Tensor, _OutputMetadata]:
         tensor = as_tensor(data)
         output_device = tensor.device if isinstance(data, torch.Tensor) else self.device
@@ -173,11 +174,12 @@ class ProjectionOperator(nn.Module):
         if tensor.is_complex():
             raise TypeError(f"{name} must be real-valued.")
 
-        leading_axes = self.layout.leading_axes
-        if not leading_axes:
-            tensor = tensor.unsqueeze(0).unsqueeze(0)
-        elif leading_axes == "B":
-            tensor = tensor.unsqueeze(1)
+        if expand_layout:
+            leading_axes = self.layout.leading_axes
+            if not leading_axes:
+                tensor = tensor.reshape(1, 1, *tensor.shape)
+            elif leading_axes == "B":
+                tensor = tensor.unsqueeze(1)
         if prepare_storage:
             tensor = prepare_tensor(
                 tensor,
@@ -188,9 +190,6 @@ class ProjectionOperator(nn.Module):
         elif not self.execution.differentiable:
             tensor = tensor.detach()
         return tensor, _OutputMetadata(output_device)
-
-    def _prepare_image_input(self, data: TensorType) -> tuple[torch.Tensor, _OutputMetadata]:
-        return self._prepare_input(data, self.image_shape, name="Image", layout=self.layout.value)
 
     def _prepare_sinogram_input(
         self,
@@ -208,9 +207,11 @@ class ProjectionOperator(nn.Module):
         self, data: torch.Tensor, meta: _OutputMetadata, *, output_device: torch.device | str | None = None
     ) -> TensorType:
         if not self.layout.leading_axes:
-            data = data[0, 0]
+            # Removing only singleton axes is a view. Integer indexing
+            # would allocate zeroed select_backward buffers on each call.
+            data = data.reshape(data.shape[2:])
         elif self.layout.leading_axes == "B":
-            data = data[:, 0]
+            data = data.squeeze(1)
         return restore_tensor(
             data, self.execution, device=meta.device if output_device is None else output_device
         )
@@ -228,12 +229,25 @@ class ProjectionOperator(nn.Module):
         return self._angle_tensors()
 
     def _run_norm(self, data, operator, parameters, *, transpose=False, views=None):
+        # The native ABI has one batch axis. In particular HW and BHW
+        # need no intermediate BCHW tensor or channel-index backward.
         views = self._ray_view_tensors() if views is None else views
+        leading = data.ndim - len(self._plan.image_shape)
+        if leading == 0:
+            flat = data.unsqueeze(0)
+        elif leading == 1:
+            flat = data
+        else:
+            flat = data.flatten(0, 1)
         result = apply_linear(
-            operator, data.flatten(0, 1).contiguous(),
+            operator, flat.contiguous(),
             (self._plan.image_shape, self._plan.detector_shape, parameters), transpose,
             *views,
         )
+        if leading == 0:
+            return result.squeeze(0)
+        if leading == 1:
+            return result
         return result.reshape(*data.shape[:2], *result.shape[1:])
 
     def _project_norm(self, image, views=None):
@@ -248,18 +262,28 @@ class ProjectionOperator(nn.Module):
         self.geometry._require_parametric()
         return self._run_norm(sinogram, self._pixel_operation, self._plan.pixel_parameters)
 
+    def _rays(self, data, *, transpose=False, views=None):
+        if transpose:
+            shape = self.projection_shape if views is None else (views[0].shape[0], *self._plan.detector_shape)
+            name, layout = "Projection", self.projection_layout
+        else:
+            shape, name, layout = self.image_shape, "Image", self.layout.value
+        tensor, meta = self._prepare_input(data, shape, name=name, layout=layout, expand_layout=False)
+        result = self._run_norm(
+            tensor, self._ray_operation, self._plan.ray_parameters, transpose=transpose, views=views,
+        )
+        return restore_tensor(result, self.execution, device=meta.device)
+
     def project(self, image: TensorType) -> TensorType:
         """Compute the discrete line-integral projection."""
-        data, layout = self._prepare_image_input(image)
-        return self._restore_output(self._project_norm(data), layout)
+        return self._rays(image)
 
     def forward(self, image: TensorType) -> TensorType:
         return self.project(image)
 
     def adjoint(self, sinogram: TensorType) -> TensorType:
         """Apply the exact transpose of the discrete forward projector."""
-        data, layout = self._prepare_sinogram_input(sinogram)
-        return self._restore_output(self._adjoint_norm(data), layout)
+        return self._rays(sinogram, transpose=True)
 
     def filtered_backproject(self, sinogram: TensorType) -> TensorType:
         """Apply the analytical backprojection to already weighted and filtered data.

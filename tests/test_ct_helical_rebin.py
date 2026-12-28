@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from tactomo.ct import ConeBeamGeometry, FanBeamGeometry, ParallelBeamGeometry
-from tactomo.ct.tools import helical_to_fan_slice, helical_to_parallel_slice
+from tactomo.ct.tools import HelicalRebinPlan, helical_to_fan_slice, helical_to_parallel_slice
 
 
 _CUDA = pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"))
@@ -241,3 +241,38 @@ def test_helical_rebin_reports_unmeasured_rays_and_checks_units_and_axis_order(n
         helical_to_fan_slice(data.swapaxes(-1, -2), narrow_helix, target, z=6.0)
     with pytest.raises(ValueError, match="finite|z|Z"):
         helical_to_fan_slice(data, narrow_helix, target, z=np.nan)
+
+
+@pytest.mark.parametrize("device", ["cpu", _CUDA])
+@pytest.mark.parametrize("method", ["180li", "360li", "cone-linear", "cone-consistency"])
+def test_repeated_plan_reuses_only_geometry_and_supports_higher_gradients(narrow_helix, device, method):
+    target = FanBeamGeometry((10, 12), 14, 17, 27.0, 14.0, image_center=(1.8, -0.5))
+    options = dict(z=6.17, method=method)
+    with torch.inference_mode():
+        plan = HelicalRebinPlan(narrow_helix, target, device=device, ray_chunk_size=89, **options)
+    shape = (2, narrow_helix.n_views, *narrow_helix.detector_size)
+    for dtype in (torch.float32, torch.float64):
+        samples = torch.randn(*shape, device=device, dtype=dtype).requires_grad_()
+        output, mask = plan(samples, fill_value=0, return_mask=True)
+        expected, coverage = helical_to_fan_slice(
+            samples.detach(), narrow_helix, target, fill_value=0, return_mask=True, **options,
+        )
+        torch.testing.assert_close(output, expected)
+        torch.testing.assert_close(mask, coverage)
+        mask.fill_(False)
+        assert plan(samples, fill_value=0, return_mask=True)[1].any()
+        derivative, = torch.autograd.grad(output.square().sum() / 2, samples, create_graph=True)
+        hessian_product, = torch.autograd.grad(derivative, samples, samples.detach())
+        torch.testing.assert_close(hessian_product, derivative)
+        torch.testing.assert_close((derivative * samples).sum(), output.square().sum())
+    with pytest.raises(ValueError, match="coverage"):
+        plan(samples)
+
+
+def test_helical_plan_preserves_numpy_dispatch_and_zero_length_batch(narrow_helix):
+    target = ParallelBeamGeometry((10, 12), 11, 13, image_center=(1.8, -0.5))
+    plan = HelicalRebinPlan(narrow_helix, target, z=6)
+    samples = np.zeros((0, narrow_helix.n_views, *narrow_helix.detector_size), np.float32)
+    output, mask = plan(samples, fill_value=0, return_mask=True)
+    assert isinstance(output, np.ndarray) and output.shape == (0, 11, 13)
+    assert isinstance(mask, np.ndarray) and mask.shape == (11, 13)

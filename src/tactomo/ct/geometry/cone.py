@@ -288,9 +288,7 @@ class ConeBeamGeometry(CTGeometry):
         finite_real("source-to-detector distance", self.source_distance + self.detector_distance, positive=True)
 
     def get_compatible_methods(self) -> List[ReconstructionMethod]:
-        if self.is_calibrated:
-            return [ReconstructionMethod.SART, ReconstructionMethod.CGLS]
-        return [ReconstructionMethod.FDK, ReconstructionMethod.SART, ReconstructionMethod.CGLS]
+        return self._compatible_methods(ReconstructionMethod.FDK)
 
     @property
     def detector_center(self) -> Tuple[float, float]:

@@ -2,10 +2,25 @@
 
 from __future__ import annotations
 
+import inspect
 import warnings
 from typing import NamedTuple
 
 import torch
+
+
+# Use the registered Python implementation directly only for ordinary eager
+# tensors. Torch control modes, subclasses and tracing need the dispatcher.
+_EAGER = {}
+
+
+def _ordinary(data, constants):
+    return (
+        type(data) is torch.Tensor and all(type(t) is torch.Tensor for t in constants)
+        and not torch._C._len_torch_dispatch_stack()
+        and not torch._C._is_torch_function_mode_enabled()
+        and not torch._C._are_functorch_transforms_active()
+    )
 
 
 class OperatorPlan(NamedTuple):
@@ -19,7 +34,7 @@ class OperatorPlan(NamedTuple):
 
 def apply_linear(operation, data, settings, transpose, *constants):
     """Apply a native linear transform with fixed acquisition metadata."""
-    if torch.compiler.is_compiling():
+    if torch.compiler.is_compiling() or torch.jit.is_tracing():
         # The dispatcher handles reverse-mode compilation. Supply the forward
         # tangent explicitly because a custom op has no forward AD rule.
         primal, direction = torch.autograd.forward_ad.unpack_dual(data)
@@ -28,14 +43,43 @@ def apply_linear(operation, data, settings, transpose, *constants):
             tangent = operation(direction.contiguous(), *constants, *settings, transpose)
             return torch.autograd.forward_ad.make_dual(result, tangent)
         return result
+    if (operation in _EAGER and _ordinary(data, constants)
+            and getattr(torch.autograd.forward_ad, "_current_level", 0) == -1):
+        if not data.requires_grad or not torch.is_grad_enabled():
+            return _EAGER[operation](data, *constants, *settings, transpose)
+        return _EagerLinear.apply(operation, data, settings, transpose, *constants)
     if torch.is_inference_mode_enabled():
         return operation(data, *constants, *settings, transpose)
     return _LinearTransform.apply(operation, data, settings, transpose, *constants)
 
 
+class _EagerLinear(torch.autograd.Function):
+    """Plain tensors outside Torch transforms need only the reverse rule."""
+
+    @staticmethod
+    def forward(ctx, operation, data, settings, transpose, *constants):
+        ctx.operation, ctx.settings, ctx.transpose = operation, settings, transpose
+        ctx.save_for_backward(*constants)
+        ctx.set_materialize_grads(False)
+        return _EAGER[operation](data, *constants, *settings, transpose)
+
+    @staticmethod
+    def backward(ctx, gradient):
+        constants = ctx.saved_tensors
+        if gradient is not None:
+            # Re-evaluate dispatch and grad mode. Ordinary first-order calls
+            # avoid a second Function, higher derivatives still build a graph.
+            gradient = apply_linear(
+                ctx.operation, gradient.contiguous(), ctx.settings, not ctx.transpose, *constants,
+            )
+        return None, gradient, None, None, *((None,) * len(constants))
+
+
 class _LinearTransform(torch.autograd.Function):
     @staticmethod
     def forward(operation, data, settings, transpose, *constants):
+        if operation in _EAGER and _ordinary(data, constants):
+            operation = _EAGER[operation]
         return operation(data, *constants, *settings, transpose)
 
     @staticmethod
@@ -76,6 +120,12 @@ class _LinearTransform(torch.autograd.Function):
             operation, data.flatten(0, 1).contiguous(), settings, transpose, *constants,
         )
         return result.reshape(*data.shape[:2], *result.shape[1:]), 0
+
+
+# Function.apply binds the forward arguments on every call when using
+# setup_context. The signature is fixed; cache only this function's metadata
+# (PEP 362), including for reverse-mode and forward-mode reapplication.
+_LinearTransform.forward.__signature__ = inspect.signature(_LinearTransform.forward)
 
 
 def check_scatter_determinism(operation: str) -> None:
@@ -151,4 +201,5 @@ def register_linear(name, kernel, *, image_rank, parameter_count, projects, view
         return grad, None, None, None, None, None, None
 
     op.register_autograd(backward, setup_context=setup_context)
+    _EAGER[op] = run
     return op

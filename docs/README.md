@@ -1,6 +1,17 @@
 # TacTomo 文档
 
 - [架构与新增模态](ARCHITECTURE.md)
+- [组合算子、采样和增益](OPERATORS.md) · [通用加权 CGLS 重建](SOLVERS.md)
+- [PDHG、FISTA 与 TV、L1 正则重建](INVERSE_PROBLEMS.md) · [实测数据及大规模验证](../benchmark_results/inverse_platform.md)
+- [带已知背景的 Poisson 计数重建](POISSON_SOLVER.md) · [隐式微分与可训练先验](IMPLICIT_RIDGE.md)
+- [磁盘迭代重建](STREAMING_DATA.md#从磁盘迭代重建) · [四方向实验报告](../benchmark_results/streamed_training.md)
+- [按块读取观测和计算梯度](STREAMING_DATA.md) · [异步 FDK 与双卡实测](FDK_PIPELINE.md)
+- [分块、多 GPU 和逐层 FDK](SCALING.md) · [性能与压力测试](../benchmark_results/scale_runtime.md)
+- [标定表与 FBP、FDK](CT_ANALYTIC_CALIBRATION.md) · [二维连续场和可微几何](CT_CONTINUOUS.md)
+- [离散 CT 图像与逐视角位姿联合求导](DIFFERENTIABLE_CT.md)
+- [CT 鲁棒标定](CT_POSE_FIT.md) · [可微 MRI 轨迹和线圈](MRI_DIFFERENTIABLE.md)
+- [CUDA 调优与执行计划](ACCELERATION.md) · [冷启动与小算子实测](../benchmark_results/startup_and_sparse.md) · [自适应执行实测](../benchmark_results/adaptive_runtime.md) · [稀疏与完整 CT 训练](../examples/prepared_training.py) · [性能和显存](../benchmark_results/prepared_performance.md)
+- [检查线性、伴随与梯度](OPERATOR_VALIDATION.md) · [库外单像素相机示例](../examples/coded_camera.py)
 - [六模态实测标定入口](ARCHITECTURE.md#理想采集与实测标定)
 - [CT 快速上手](QUICKSTART.md)
 - [CT API 与迁移](API_REFERENCE.md)
@@ -25,3 +36,4 @@
 - [安装与打包](PACKAGING.md)
 - [发布候选验收](RELEASE_VALIDATION.md)
 - [CT 算子基准](../benchmark_results/native_cuda.md)
+- [CUDA 内核优化实测](DEVELOPMENT_GUIDE.md#cuda-内核实测)

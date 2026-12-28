@@ -14,7 +14,6 @@ def device(request):
     if request.param == "cuda":
         if not torch.cuda.is_available():
             pytest.skip("requires CUDA")
-        pytest.importorskip("cupy")
     return request.param
 
 

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 from numbers import Complex
 from typing import Literal, NamedTuple, Sequence
 
+import numpy as np
 import torch
 
-from ..core import ExecutionConfig, LinearImagingSystem, TensorType
+from ..core import ExecutionConfig, TensorLinearSystem, TensorType
 from ..core.tensors import as_tensor, prepare_tensor, restore_tensor
 from .geometry import OCTCalibration, SpectralGeometry, _spectral_vector
 
@@ -46,6 +48,30 @@ def _amplitude_spectrum(values, spectral_size, name, *, device):
     return field.real
 
 
+def _matched_bins(geometry, reference, transfer):
+    """Find distinct, resolvable Fourier bins on a uniform detector grid."""
+    count = geometry.n_wavenumbers
+    # Small operators fit in a dense table and avoid the FFT setup overhead.
+    if count * geometry.n_depths < 65536 or 2 * geometry.n_depths >= count:
+        return None
+    k = np.asarray(geometry.wavenumbers)
+    depths = np.asarray(geometry.depths)
+    dk = (k[-1] - k[0]) / (count - 1)
+    phase_step = 2 * geometry.refractive_index * dk * depths
+    bins = np.rint(phase_step * (count / math.tau))
+    if np.any(bins == 0) or np.any(2 * np.abs(bins) >= count) or np.any(np.diff(bins) == 0):
+        return None
+    # Bound the phase error over the full band, including detector jitter.
+    residual = np.max(np.abs(phase_step - bins * (math.tau / count))) * (count - 1)
+    jitter = np.max(np.abs(k - (k[0] + dk * np.arange(count))))
+    if residual + 2 * geometry.refractive_index * depths[-1] * jitter > 1e-10:
+        return None
+    flat = (transfer == transfer[0]).all() & (reference == reference[0]).all()
+    if not bool(flat & (transfer[0] != 0) & (reference[0] != 0)):
+        return None
+    return torch.as_tensor(bins.astype(np.int64) % count, device=transfer.device)
+
+
 class _InterferogramPlan(NamedTuple):
     basis: torch.Tensor
     reference: torch.Tensor
@@ -56,7 +82,7 @@ class _InterferogramPlan(NamedTuple):
     ready: torch.cuda.Event | None
 
 
-class SpectralDomainOCT(LinearImagingSystem[TensorType, TensorType]):
+class SpectralDomainOCT(TensorLinearSystem):
     """Single-scattering spectral-domain OCT with independent lateral samples.
 
     The linear operator predicts the complex sample spectrum. Interferogram
@@ -65,6 +91,9 @@ class SpectralDomainOCT(LinearImagingSystem[TensorType, TensorType]):
     gain and phase in the sample arm. An explicit background is the zero-sample
     detector readout, including reference power and electronic offset.
     """
+
+    supports_cuda_graph = True
+    is_complex = True
 
     @torch.inference_mode(False)
     def __init__(
@@ -92,11 +121,18 @@ class SpectralDomainOCT(LinearImagingSystem[TensorType, TensorType]):
         self.register_buffer("_placement", torch.empty(0, device=device, dtype=torch.bool), persistent=False)
         wavenumbers = torch.tensor(geometry.wavenumbers, dtype=torch.float64, device=device)
         depths = torch.tensor(geometry.depths, dtype=torch.float64, device=device)
-        round_trip = 2 * geometry.refractive_index * wavenumbers
-        basis = torch.polar(wavenumbers.new_ones(()), round_trip[:, None] * depths)
         reference = _spectral_field(reference, geometry.n_wavenumbers, "Reference field", device=device)
         transfer = _spectral_field(sample_transfer, geometry.n_wavenumbers, "Sample transfer", device=device)
-        basis.mul_(transfer[:, None])
+        self._bins = _matched_bins(geometry, reference, transfer)
+        round_trip = 2 * geometry.refractive_index * wavenumbers
+        if self._bins is None:
+            basis = torch.polar(wavenumbers.new_ones(()), round_trip[:, None] * depths)
+            basis.mul_(transfer[:, None])
+        else:
+            # On a matched Fourier grid only the phase at the first detector
+            # sample remains after factoring out the inverse FFT.
+            basis = torch.polar(wavenumbers.new_ones(()), round_trip[0] * depths)
+            basis.mul_(transfer[0])
         # Preserve complex constants when the surrounding module moves devices
         # or requests an unrelated real parameter dtype.
         self._basis = basis.to(torch.complex64), basis
@@ -182,6 +218,8 @@ class SpectralDomainOCT(LinearImagingSystem[TensorType, TensorType]):
     @torch.inference_mode(False)
     def _apply(self, fn, recurse=True):
         super()._apply(fn, recurse=recurse)
+        if self._bins is not None:
+            self._bins = self._bins.to(self.device)
         self._basis = tuple(value.to(self.device) for value in self._basis)
         self._reference = tuple(value.to(self.device) for value in self._reference)
         if self._background is not None:
@@ -227,12 +265,8 @@ class SpectralDomainOCT(LinearImagingSystem[TensorType, TensorType]):
 
     def _prepare(self, data, *, measured=False, intensity=False):
         tensor = _dense_tensor(data, "Interferogram" if intensity else "OCT data")
-        layout, shape = (
-            (self.measurement_layout, self.measurement_shape)
-            if measured else (self.layout, self.image_shape)
-        )
-        if tensor.ndim != len(layout) or tuple(tensor.shape[-1:]) != shape:
-            raise ValueError(f"Data in {layout} layout require trailing shape {shape}, got {tuple(tensor.shape)}.")
+        spec = self.measurement_spec if measured else self.image_spec
+        spec.validate_shape(tensor, name="Data")
         if intensity:
             if tensor.is_complex():
                 raise TypeError("An interferogram must be real-valued.")
@@ -244,32 +278,58 @@ class SpectralDomainOCT(LinearImagingSystem[TensorType, TensorType]):
                 raise ValueError(f"An interferogram must be {requirement}.")
         original_device = tensor.device if isinstance(data, torch.Tensor) else self.device
         double_precision = tensor.dtype in (torch.float64, torch.complex128)
-        dtype = torch.float64 if intensity else (torch.complex128 if double_precision else torch.complex64)
+        dtype = torch.float64 if intensity else self.compute_dtype(tensor.dtype)
         tensor = prepare_tensor(tensor, self._execution, device=self.device, dtype=dtype)
         return tensor, original_device, int(double_precision)
+
+    def _encode(self, scatterers, precision):
+        basis = self._basis[precision]
+        if self._bins is None:
+            return scatterers @ basis.T
+        packed = scatterers.new_zeros((*scatterers.shape[:-1], self.geometry.n_wavenumbers))
+        if not scatterers.numel():
+            return packed + scatterers.sum()
+        packed.index_copy_(-1, self._bins, scatterers * basis)
+        return torch.fft.ifft(packed, norm="forward")
+
+    def _frequency_bins(self, measurements):
+        if not measurements.numel():
+            return measurements.index_select(-1, self._bins)
+        if measurements.is_complex():
+            return torch.fft.fft(measurements).index_select(-1, self._bins)
+        spectrum = torch.fft.rfft(measurements)
+        if self.geometry.wavenumbers[0] > self.geometry.wavenumbers[-1]:
+            return spectrum.index_select(-1, self.geometry.n_wavenumbers - self._bins).conj()
+        return spectrum.index_select(-1, self._bins)
+
+    def _adjoint(self, measurements, precision):
+        basis = self._basis[precision]
+        if self._bins is None:
+            return measurements @ basis.conj()
+        return self._frequency_bins(measurements) * basis.conj()
 
     def simulate(self, reflectivity: TensorType) -> TensorType:
         """Encode the complex sample field at the calibrated wavenumbers."""
         scatterers, device, precision = self._prepare(reflectivity)
-        spectrum = scatterers @ self._basis[precision].T
+        spectrum = self._encode(scatterers, precision)
         return restore_tensor(spectrum, self._execution, device=device)
 
     def adjoint(self, spectrum: TensorType) -> TensorType:
         """Apply the Euclidean Hermitian adjoint of the complex field transform."""
         measurements, device, precision = self._prepare(spectrum, measured=True)
-        image = measurements @ self._basis[precision].conj()
+        image = self._adjoint(measurements, precision)
         return restore_tensor(image, self._execution, device=device)
 
     def reconstruct(self, spectrum: TensorType) -> TensorType:
         """Reconstruct a depth profile by the normalized matched filter."""
         measurements, device, precision = self._prepare(spectrum, measured=True)
-        image = (measurements @ self._basis[precision].conj()) / self.geometry.n_wavenumbers
+        image = self._adjoint(measurements, precision) / self.geometry.n_wavenumbers
         return restore_tensor(image, self._execution, device=device)
 
     def interferogram(self, reflectivity: TensorType) -> TensorType:
         """Return the detector readout for interfering sample and reference fields."""
         scatterers, device, precision = self._prepare(reflectivity)
-        field = scatterers @ self._basis[precision].T
+        field = self._encode(scatterers, precision)
         reference = self._reference[precision]
         if self._background is None:
             intensity = _power(field + reference)
@@ -284,6 +344,16 @@ class SpectralDomainOCT(LinearImagingSystem[TensorType, TensorType]):
         if self.geometry.n_wavenumbers < 2 * depths:
             raise ValueError("Interferogram reconstruction requires at least two wavenumbers per depth.")
 
+        dtype = torch.complex128 if precision else torch.complex64
+        if self._bins is not None:
+            # Neither DC nor a reflected depth frequency overlaps a selected
+            # bin. The real least-squares columns are orthogonal and equal norm.
+            reference = self._reference[1]
+            background = _power(reference) if self._background is None else self._background[1]
+            gain = self.geometry.n_wavenumbers * reference[0].conj() * self._basis[1]
+            image = self._frequency_bins(measured - background) / gain
+            return restore_tensor(image.to(dtype), self._execution, device=device)
+
         plan = self._interferogram_plan()
         if not plan.resolved_precisions[precision]:
             raise ValueError("Interferogram geometry and reference must resolve both reflectivity quadratures.")
@@ -291,5 +361,4 @@ class SpectralDomainOCT(LinearImagingSystem[TensorType, TensorType]):
         centered = measured - background
         coefficients = ((centered @ left) / singular) @ right
         image = torch.complex(coefficients[..., :depths], coefficients[..., depths:])
-        dtype = torch.complex128 if precision else torch.complex64
         return restore_tensor(image.to(dtype), self._execution, device=device)

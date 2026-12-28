@@ -1,5 +1,7 @@
 # MRI
 
+训练轨迹或线圈参数可使用 [`encode_with_trajectory`](MRI_DIFFERENTIABLE.md)。网络先验与 k 空间数据一致性的联合训练见 [`ridge`](IMPLICIT_RIDGE.md)。
+
 ## Cartesian MRI
 
 `CartesianMRI(image_shape, *, layout="BCHW", sampling_mask=None, execution=None)` 提供理想单线圈二维 Cartesian 仿真。图像和 k 空间使用相同的 `HW` 或 `BCHW` 轴顺序，批次和通道独立计算。默认保留全部频点。可传入与 `(H, W)` 等大的二值 `sampling_mask`，它与图像相同地使用中心坐标约定，直流分量位于 `(H // 2, W // 2)`。[PyTorch FFT 坐标约定](https://docs.pytorch.org/docs/stable/generated/torch.fft.fftshift.html)
@@ -112,9 +114,11 @@ reconstruction = mri.reconstruct(measurements, iterations=12, regularization=1e-
 
 `direct` 适合精度基准和小型仿真，计算量随采样数和像素数的乘积增长。`workspace_bytes` 约束每个傅里叶块的相位、幅值和复数基底。正向和伴随的反传重新生成傅里叶块。
 
-`nufft` 在两个空间轴上均使用两倍过采样 FFT、宽度为六的可分离 Kaiser–Bessel 插值和图像域去卷积因子。同一组插值权重用于前向采样和伴随扩散。`workspace_bytes` 约束插值分块的索引、权重和数据临时量。FFT 网格和 FFT 内部工作区单独占用内存。构造时设置 `coil_batch_size` 可限制同一批 FFT 的线圈数。迭代中的正规算子逐批完成前向和伴随，再累加图像域贡献。CPU 和 CUDA 均使用 PyTorch 运算。[Kaiser–Bessel 网格化](https://doi.org/10.1109/TMI.2005.848376) · [非均匀 FFT](https://doi.org/10.1109/TSP.2002.807005)
+`nufft` 在两个空间轴上均使用两倍过采样 FFT、宽度为六的可分离 Kaiser–Bessel 插值和图像域去卷积因子。同一组插值权重用于前向采样和伴随扩散。`workspace_bytes` 约束插值分块的索引、权重和数据临时量。FFT 网格和 FFT 内部工作区单独占用内存。构造时设置 `coil_batch_size` 可限制同一批 FFT 的线圈数。迭代中的正规算子逐批完成前向和伴随，再累加图像域贡献。CPU 与 CUDA 的 FFT 均由 PyTorch 执行。[Kaiser–Bessel 网格化](https://doi.org/10.1109/TMI.2005.848376) · [非均匀 FFT](https://doi.org/10.1109/TSP.2002.807005)
 
 两种后端都把轨迹和灵敏度图作为固定标定量。启用 `differentiable=True` 后可对输入图像、测量和 `prior_image` 求导。训练时可设置 `checkpoint_interval=4` 等选项，在反传时重新计算每组 CG 迭代，保存分段边界。该选项适用于普通 PyTorch eager 反传。省略时保留展开的迭代图。[实测留出与训练基准](MRI_VALIDATION.md)
+
+在 CUDA 上，有可用的原生 CUDA 后端时，`nufft` 会自动融合中心化、去卷积因子与补零或裁剪，并在插值和扩散时直接访问每个采样点的 6×6 邻域。插值权重、FFT 和输出张量由 PyTorch 管理。缺少可用的原生后端时自动使用 PyTorch 运算。原生扩散使用原子加法，启用 `torch.use_deterministic_algorithms(True)` 时扩散改由 PyTorch 执行。[同一 GPU 的性能与梯度对比](MRI_VALIDATION.md#多线圈-nufft-的-cuda-对比)
 
 ### 非笛卡尔密度补偿
 

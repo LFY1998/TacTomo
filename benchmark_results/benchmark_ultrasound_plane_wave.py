@@ -76,8 +76,8 @@ def relative_l2(actual, reference):
 
 
 @torch.inference_mode()
-def benchmark(system, image, probe, device, warmup, runs, compare_torch):
-    native = device.type == "cuda" and _plane_wave_cuda.available(False)
+def benchmark(system, image, probe, device, warmup, runs, compare_torch, save_outputs=None, reference_file=None):
+    native = device.type == "cuda" and _plane_wave_cuda.available(False, device.index)
     backends = ("native_cuda", "torch") if compare_torch else ("native_cuda" if native else "torch",)
     operations = {
         "simulate": lambda: system.simulate(image),
@@ -102,6 +102,17 @@ def benchmark(system, image, probe, device, warmup, runs, compare_torch):
         record = {"backend": backend, "timings": timings, "relative_adjoint_dot_error": float(error)}
         if reference is None:
             reference = outputs
+            if save_outputs:
+                np.savez(save_outputs, **{name: value.numpy() for name, value in outputs.items()})
+            if reference_file:
+                with np.load(reference_file) as stored:
+                    errors = {}
+                    for name, value in outputs.items():
+                        expected = torch.from_numpy(stored[name])
+                        if expected.shape != value.shape:
+                            raise ValueError(f"Reference shape mismatch for {name}.")
+                        errors[name] = relative_l2(value, expected)
+                record["relative_l2_against_file"] = errors
         else:
             record["relative_l2_against_native"] = {
                 name: relative_l2(actual, reference[name]) for name, actual in outputs.items()
@@ -194,6 +205,9 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--training-steps", type=int, default=25)
+    files = parser.add_mutually_exclusive_group()
+    files.add_argument("--save-outputs", metavar="FILE.npz", help="Save primary backend outputs for comparison.")
+    files.add_argument("--reference", metavar="FILE.npz", help="Compare outputs from the same seeded geometry.")
     parser.add_argument(
         "--compare-torch", action="store_true", help="Time the PyTorch fallback on the same CUDA device.",
     )
@@ -205,7 +219,7 @@ def main():
     device = torch.device(args.device)
     if device.type not in ("cpu", "cuda") or (device.type == "cuda" and not torch.cuda.is_available()):
         parser.error("Choose CPU or an available CUDA device.")
-    if args.compare_torch and (device.type != "cuda" or not _plane_wave_cuda.available(False)):
+    if args.compare_torch and (device.type != "cuda" or not _plane_wave_cuda.available(False, device.index)):
         parser.error("--compare-torch requires native CUDA plane-wave dispatch.")
     torch.set_num_threads(args.threads)
     geometry = benchmark_geometry(args.size, args.transmits, args.receivers, args.samples)
@@ -227,7 +241,9 @@ def main():
         "warmup": args.warmup,
         "runs": args.runs,
         "memory_metric": "PyTorch CUDA allocator peak above live allocations at operation start",
-        "measurements": benchmark(system, image, probe, device, args.warmup, args.runs, args.compare_torch),
+        "measurements": benchmark(
+            system, image, probe, device, args.warmup, args.runs, args.compare_torch, args.save_outputs, args.reference,
+        ),
     }
     if args.training_steps:
         report["training"] = train(device, args.training_steps)

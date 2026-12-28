@@ -30,6 +30,8 @@
 
 ## 精度、速度和训练内存
 
+- v0.3.0 的[磁盘重建与训练对照](../benchmark_results/streamed_training.md)覆盖 2DeteCT 实测观测分块、双卡预取、隐式求解的梯度与峰值显存，以及 CT 和 MRI 标定的留出误差。[大体积 FDK 和多 GPU 测试](../benchmark_results/inverse_platform.md)另列出内存上限与适用条件。
+
 - CT 用独立 ASTRA FDK 和解析体模验证精度。大体积基准区分 CPU/CUDA 输出、主机传输、自动分块及额外显存。原生 CUDA 也与历史 Taichi 做了同几何、同输入的对照。 [FDK 精度与显存](DEVELOPMENT_GUIDE.md#fdk-数值基线) · [Taichi 基线](../benchmark_results/native_cuda.md)
 - OS-SART 基准包含 160³ 和 256³ 锥束前向、反传和适用时的二阶导数，实测 2DeteCT 实验另用隔离视角评估端到端训练。 [显存与梯度](DEVELOPMENT_GUIDE.md#os-sart-训练内存) · [实测训练](CT_RAW_VALIDATION.md#实测低剂量-os-sart-训练)
 - MRI、SPECT、PET、超声和 OCT 的基准分别记录主要算子耗时、CPU/CUDA 偏差、适用的梯度精度与训练结果。 [多模态基准](DEVELOPMENT_GUIDE.md#多模态体模) · [MRI 验证](MRI_VALIDATION.md)

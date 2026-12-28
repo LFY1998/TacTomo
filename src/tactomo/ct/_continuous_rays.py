@@ -32,6 +32,44 @@ def planar_ray_data(
     return vectors, center, half_extent
 
 
+def centered_planar_vectors(
+    vectors: torch.Tensor,
+    center: torch.Tensor,
+    n_views: int,
+    *,
+    fan: bool,
+) -> torch.Tensor:
+    """Validate trainable world poses once and keep the centering operation differentiable."""
+    if (
+        not isinstance(vectors, torch.Tensor) or vectors.is_nested or vectors.layout != torch.strided
+        or vectors.dtype not in (torch.float32, torch.float64)
+    ):
+        raise TypeError("view_vectors must be a dense float32 or float64 Torch tensor.")
+    if vectors.shape != (n_views, 6):
+        raise ValueError(f"view_vectors must have shape ({n_views}, 6) in acquisition order.")
+
+    primary, detector, step = vectors.to(center).split(2, dim=-1)
+    detector = detector - center
+    if fan:
+        primary = primary - center
+    centered = torch.cat((primary, detector, step), dim=-1)
+    # Use the same grazing-angle threshold as the fixed planar geometry.
+    # Combine checks so that GPU inputs need only one scalar validation.
+    with torch.no_grad():
+        delta = detector - primary if fan else primary
+        axis = delta / torch.linalg.vector_norm(delta, dim=-1, keepdim=True)
+        tangent = step / torch.linalg.vector_norm(step, dim=-1, keepdim=True)
+        crossing = (axis[:, 0] * tangent[:, 1] - axis[:, 1] * tangent[:, 0]).abs()
+        valid = torch.isfinite(centered).all(dim=-1) & torch.isfinite(crossing)
+        valid &= crossing > 32 * torch.finfo(torch.float32).eps
+        if not bool(valid.all()):
+            raise ValueError(
+                "view_vectors must be finite, with nonzero ray directions and U steps "
+                "and each ray axis crossing its detector line."
+            )
+    return centered
+
+
 def clip_planar_rays(
     vectors: torch.Tensor,
     half_extent: torch.Tensor,

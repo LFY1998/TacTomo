@@ -49,7 +49,6 @@ def device(request):
     if request.param == "cuda":
         if not torch.cuda.is_available():
             pytest.skip("CUDA is unavailable")
-        pytest.importorskip("cupy")
     return torch.device(request.param)
 
 
@@ -191,7 +190,6 @@ def test_inference_mode_construction_allows_later_training(device):
 def test_cuda_training_on_non_default_stream():
     if not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
-    pytest.importorskip("cupy")
     geometry = ParallelBeamGeometry((11, 13), 17, 19)
     simulator = CTSimulator(geometry, execution=ExecutionConfig(device="cpu", differentiable=True))
     model = torch.nn.Sequential(torch.nn.Conv2d(1, 1, 3, padding=1), simulator).cuda()

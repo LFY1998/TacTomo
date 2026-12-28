@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from functools import cached_property
 import math
 from numbers import Integral, Real
 from typing import List
@@ -48,6 +49,35 @@ class CTGeometry(ABC):
     def is_calibrated(self) -> bool:
         """Whether view poses were supplied explicitly."""
         return False
+
+    @cached_property
+    def _parametric_fit(self):
+        from ._parametric import fit_parametric
+
+        try:
+            return fit_parametric(self), None
+        except ValueError as exc:
+            return None, str(exc)
+
+    def as_parametric(self) -> CTGeometry:
+        """Return the equivalent uniform scan or raise if it cannot be verified.
+
+        Explicit views must cover a full circle (parallel also accepts half
+        a turn). Both rotation directions and endpoint conventions work.
+        Already parameterized geometries are returned unchanged.
+        """
+        if not self.is_calibrated:
+            return self
+        fitted, reason = self._parametric_fit
+        if fitted is None:
+            raise ValueError(f"{reason} Use OSSARTConfig or CGLSConfig for explicit views.")
+        return fitted
+
+    def _compatible_methods(self, analytical: ReconstructionMethod) -> List[ReconstructionMethod]:
+        iterative = [ReconstructionMethod.SART, ReconstructionMethod.CGLS]
+        if self.is_calibrated and self._parametric_fit[0] is None:
+            return iterative
+        return [analytical, *iterative]
 
     def _require_parametric(self) -> None:
         if self.is_calibrated:

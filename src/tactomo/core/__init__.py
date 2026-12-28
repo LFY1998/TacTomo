@@ -1,7 +1,13 @@
 """Shared interfaces for independent imaging modalities."""
 
+from ._blocks import BlockSource
 from .execution import ExecutionConfig
-from .system import ImagingSystem, LinearImagingSystem
+from .spec import TensorSpec
+from .system import ImagingSystem, LinearImagingSystem, TensorLinearSystem
 from .types import OutputFormat, TensorType
 
-__all__ = ["ExecutionConfig", "ImagingSystem", "LinearImagingSystem", "OutputFormat", "TensorType"]
+__all__ = [
+    "BlockSource",
+    "ExecutionConfig", "ImagingSystem", "LinearImagingSystem", "TensorLinearSystem",
+    "OutputFormat", "TensorSpec", "TensorType",
+]

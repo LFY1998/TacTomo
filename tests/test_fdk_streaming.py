@@ -1,4 +1,3 @@
-import importlib.util
 from dataclasses import replace
 
 import pytest
@@ -11,8 +10,8 @@ from tactomo.ct.reconstruction import _fdk_streaming
 
 
 CUDA = pytest.mark.skipif(
-    not torch.cuda.is_available() or importlib.util.find_spec("cupy") is None,
-    reason="CUDA and CuPy are required",
+    not torch.cuda.is_available(),
+    reason="CUDA is required",
 )
 
 

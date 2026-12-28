@@ -23,7 +23,6 @@ def _scanner(device, *, cone=False, output="torch", differentiable=False):
     if device == "cuda":
         if not torch.cuda.is_available():
             pytest.skip("CUDA unavailable")
-        pytest.importorskip("cupy")
     geometry = (
         ConeBeamGeometry((8, 10, 3), 12, (13, 7), (1., 1.), 30., 20.)
         if cone else FanBeamGeometry((8, 10), 12, 13, 30., 20.)
